@@ -273,14 +273,18 @@ fn verify_snapshot(
     Ok(())
 }
 
+/// Polls parking_lot's deadlock detector. Only with the `deadlock-detection`
+/// feature; without it the monitor just waits for `stop`.
 fn spawn_deadlock_monitor(
     stop: Arc<AtomicBool>,
     deadlock_seen: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
+    #[cfg(not(feature = "deadlock-detection"))]
+    let _ = &deadlock_seen;
     thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
-            let deadlocks = parking_lot::deadlock::check_deadlock();
-            if !deadlocks.is_empty() {
+            #[cfg(feature = "deadlock-detection")]
+            if !parking_lot::deadlock::check_deadlock().is_empty() {
                 deadlock_seen.store(true, Ordering::Release);
                 return;
             }
