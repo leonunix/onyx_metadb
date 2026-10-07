@@ -67,6 +67,9 @@ pub use page::{
     set_page_pool_max_free_bytes,
 };
 pub use page_store::{BlockPageDevice, PageBlockIo, PageDevice, PageStore, ReclaimOutcome};
+pub use paged::leaf_compact::{
+    LeafUnitStats, leaf_unit_reuse_enabled, leaf_unit_stats, set_leaf_unit_reuse_enabled,
+};
 pub use paged::{DiffEntry, L2pValue, PagedL2p};
 pub use tx::{ApplyOutcome, Transaction};
 pub use types::{

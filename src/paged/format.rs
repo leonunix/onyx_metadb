@@ -347,7 +347,9 @@ pub fn leaf_entry_count(page: &Page) -> u16 {
 /// counter; finds or appends the unit-dict record matching `v` and
 /// writes the 11 B per-slot record (v2 schema: unit_idx + offset + seq).
 ///
-/// If the unit dict is full when a new unit would be appended, this
+/// If the unit dict is full when a new unit would be appended, an
+/// overwrite whose old unit dies with it rewrites that dict entry in place
+/// (`leaf_compact::reuse_dead_unit_in_place`); otherwise this
 /// function runs `compact_in_place` to drop dead unit entries and
 /// retries. In v5 the payload-bound cap is `MAX_UNITS_PER_LEAF = 128`
 /// (= LEAF_ENTRY_COUNT, restored after v4 tightened it to 110
@@ -412,7 +414,9 @@ pub fn leaf_set(page: &mut Page, i: usize, v: &L2pValue) -> Result<Option<L2pVal
     // If compact still can't make room (legitimately 128 distinct
     // live units across other slots), we restore the bit and surface
     // Corruption.
-    let unit_idx = match leaf_compact::find_or_append_unit(page.payload_mut(), &unit) {
+    let unit_idx = match leaf_compact::find_or_append_unit(page.payload_mut(), &unit)
+        .or_else(|| leaf_compact::reuse_dead_unit_in_place(page.payload_mut(), i, &unit))
+    {
         Some(idx) => idx,
         None => {
             if was_set {
@@ -797,5 +801,150 @@ mod tests {
         assert_eq!(slot_in_index(idx, 2), 0xCC);
         assert_eq!(slot_in_index(idx, 3), 0xBB);
         assert_eq!(slot_in_index(idx, 4), 0xAA);
+    }
+
+    /// A unit of `lba_count` LBAs at `pba`, as onyx's writer builds it: every
+    /// per-unit field derived from `pba` so all members of one unit agree.
+    fn unit_val(pba: u64, lba_count: u16, offset: u16, seq: u64, birth: u64) -> L2pValue {
+        let mut x = [0u8; LEAF_VALUE_SIZE];
+        x[0..8].copy_from_slice(&pba.to_be_bytes());
+        x[8] = u8::from(lba_count > 1);
+        x[9..13].copy_from_slice(&(1024 + (pba as u32 & 0xFFF)).to_be_bytes());
+        x[13..17].copy_from_slice(&(u32::from(lba_count) * 4096).to_be_bytes());
+        x[17..19].copy_from_slice(&lba_count.to_be_bytes());
+        x[19..21].copy_from_slice(&offset.to_be_bytes());
+        x[21..25].copy_from_slice(&(pba as u32 ^ 0x5A5A_5A5A).to_be_bytes());
+        x[28..36].copy_from_slice(&seq.to_be_bytes());
+        x[36..44].copy_from_slice(&birth.to_be_bytes());
+        L2pValue(x)
+    }
+
+    fn slot_unit_idx(p: &Page, slot: usize) -> u8 {
+        p.payload()[leaf_compact::entry_offset(slot)]
+    }
+
+    /// The incompressible-data shape: one unit per LBA fills the dict to its
+    /// 128 cap with every unit live. An overwrite must reuse the slot's own
+    /// (now dead) dict entry instead of rebuilding the page.
+    #[test]
+    fn full_dict_overwrite_reuses_dead_unit_in_place() {
+        leaf_compact::TEST_FORCE_UNIT_REUSE.with(|f| f.set(Some(true)));
+        let mut p = mk_leaf();
+        for s in 0..LEAF_ENTRY_COUNT {
+            let s64 = s as u64;
+            leaf_set(
+                &mut p,
+                s,
+                &unit_val(10_000 + s64, 1, 0, 100 + s64, 50 + s64),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            p.payload()[LEAF_BITMAP_BYTES] as usize,
+            leaf_compact::MAX_UNITS_PER_LEAF
+        );
+        let before: Vec<_> = (0..LEAF_ENTRY_COUNT)
+            .map(|s| leaf_value_at(&p, s).unwrap())
+            .collect();
+        let idx5 = slot_unit_idx(&p, 5);
+        let reuses = leaf_compact::leaf_unit_stats().in_place_reuses;
+
+        let new = unit_val(20_000, 1, 0, 900, 800);
+        assert_eq!(leaf_set(&mut p, 5, &new).unwrap(), before[5]);
+
+        assert_eq!(leaf_value_at(&p, 5).unwrap(), Some(new));
+        assert_eq!(
+            slot_unit_idx(&p, 5),
+            idx5,
+            "a compaction would renumber slot 5"
+        );
+        assert_eq!(
+            p.payload()[LEAF_BITMAP_BYTES] as usize,
+            leaf_compact::MAX_UNITS_PER_LEAF
+        );
+        assert!(leaf_compact::leaf_unit_stats().in_place_reuses > reuses);
+        for s in (0..LEAF_ENTRY_COUNT).filter(|&s| s != 5) {
+            assert_eq!(leaf_value_at(&p, s).unwrap(), before[s], "slot {s}");
+        }
+        // A unit still shared with another live slot is not reusable: slot 6
+        // joins slot 7's unit, then slot 7 moves on — slot 6 keeps it alive.
+        let shared = before[7].unwrap();
+        leaf_set(&mut p, 6, &shared).unwrap();
+        let moved = unit_val(30_000, 1, 0, 901, 801);
+        leaf_set(&mut p, 7, &moved).unwrap();
+        assert_eq!(leaf_value_at(&p, 6).unwrap(), Some(shared));
+        assert_eq!(leaf_value_at(&p, 7).unwrap(), Some(moved));
+    }
+
+    /// Random set/clear traffic over single- and multi-LBA units, with PBAs on
+    /// both sides of the leaf's base (forcing pba rebases), checked against a
+    /// model after every op, under both arms of the reuse knob. The two arms
+    /// must decode to the same leaf.
+    #[test]
+    fn leaf_set_matches_model_with_and_without_unit_reuse() {
+        use rand::{Rng, SeedableRng};
+        let run = |reuse: bool| -> Vec<Option<L2pValue>> {
+            leaf_compact::TEST_FORCE_UNIT_REUSE.with(|f| f.set(Some(reuse)));
+            let reuses = leaf_compact::leaf_unit_stats().in_place_reuses;
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x1EAF_2EB5);
+            let mut p = mk_leaf();
+            let mut model: Vec<Option<L2pValue>> = vec![None; LEAF_ENTRY_COUNT];
+            let mut seq = 1_000u64;
+            for op in 0..20_000 {
+                seq += 1;
+                let s = rng.gen_range(0..LEAF_ENTRY_COUNT);
+                if rng.gen_range(0..16) == 0 {
+                    assert_eq!(
+                        leaf_clear(&mut p, s).unwrap(),
+                        model[s],
+                        "op {op} clear {s}"
+                    );
+                    model[s] = None;
+                    continue;
+                }
+                // 7 in 8 writes are single-LBA units (the raw-split shape);
+                // the rest a multi-LBA unit landing on a run of slots.
+                let n: u16 = if rng.gen_range(0..8) == 0 {
+                    rng.gen_range(2..=8)
+                } else {
+                    1
+                };
+                let pba = 1_000_000 + rng.gen_range(0..2_000_000u64);
+                let birth = seq / 2;
+                for k in 0..n as usize {
+                    let slot = s + k;
+                    if slot >= LEAF_ENTRY_COUNT {
+                        break;
+                    }
+                    let v = unit_val(pba, n, k as u16, seq, birth);
+                    assert_eq!(
+                        leaf_set(&mut p, slot, &v).unwrap(),
+                        model[slot],
+                        "op {op} slot {slot}"
+                    );
+                    model[slot] = Some(v);
+                }
+                if op % 512 == 0 {
+                    for t in 0..LEAF_ENTRY_COUNT {
+                        assert_eq!(leaf_value_at(&p, t).unwrap(), model[t], "op {op} slot {t}");
+                    }
+                }
+            }
+            assert_eq!(
+                leaf_entry_count(&p) as usize,
+                model.iter().flatten().count()
+            );
+            if reuse {
+                // Other tests can only add to the counter, never hide a miss.
+                assert!(leaf_compact::leaf_unit_stats().in_place_reuses > reuses + 500);
+            }
+            (0..LEAF_ENTRY_COUNT)
+                .map(|t| leaf_value_at(&p, t).unwrap())
+                .collect()
+        };
+        let off = run(false);
+        let on = run(true);
+        leaf_compact::TEST_FORCE_UNIT_REUSE.with(|f| f.set(None));
+        assert_eq!(off, on);
     }
 }

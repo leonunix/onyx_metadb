@@ -108,6 +108,10 @@ let snaps   = db.snapshots_for(vol);
 onyx_metadb::set_page_pool_enabled(false);             // every Page back on a fresh heap buffer
 onyx_metadb::set_page_pool_max_free_bytes(512 << 20);
 let pool = onyx_metadb::page_pool_stats();             // takes / fresh / releases / overflow / bypass
+
+// L2P leaf: overwrite rewrites its dead unit in place instead of compacting (default on; flips live)
+onyx_metadb::set_leaf_unit_reuse_enabled(false);       // compact on every full-dict overwrite
+let leaf = onyx_metadb::leaf_unit_stats();             // in_place_reuses / compactions
 ```
 
 ## Layout

@@ -103,6 +103,8 @@
 //! the continuation-page overflow mechanism remains the long-term
 //! mitigation for that case.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use crate::error::{MetaDbError, Result};
 use crate::paged::format::{LEAF_BITMAP_BYTES, LEAF_ENTRY_COUNT, LEAF_VALUE_SIZE};
 
@@ -883,8 +885,19 @@ pub(crate) fn find_or_append_unit(payload: &mut [u8], target: &UnitMeta) -> Opti
     if count > cap {
         return None;
     }
+    // PBA first (same decode as `UnitMeta::read_from`), full decode only on a
+    // PBA match: a raw per-block leaf holds 128 units and almost every insert
+    // misses all of them, so full decodes were most of this function's cost.
+    let base_pba = read_base_pba(payload);
     for i in 0..count {
-        if read_unit(payload, i) == *target {
+        let off = unit_offset(i);
+        let delta = u32::from_be_bytes(payload[off..off + 4].try_into().unwrap());
+        let pba = if delta == PBA_DELTA_NO_RECORD {
+            base_pba
+        } else {
+            base_pba.wrapping_add(delta as u64)
+        };
+        if pba == target.base_pba && read_unit(payload, i) == *target {
             return Some(i as u8);
         }
     }
@@ -906,13 +919,108 @@ pub(crate) fn find_or_append_unit(payload: &mut [u8], target: &UnitMeta) -> Opti
     if needs_birth_rebase(base_birth, target.birth_lsn) {
         return None;
     }
-    let base_pba = read_base_pba(payload);
     if needs_pba_rebase(base_pba, count > 0, target.base_pba) {
         return None;
     }
     write_unit(payload, count, target);
     write_unit_count(payload, (count + 1) as u8);
     Some(count as u8)
+}
+
+/// Runtime arm switch for [`reuse_dead_unit_in_place`]. `true` is the shipped
+/// behaviour; `false` restores compact-on-every-full-dict-overwrite.
+///
+/// Read per call rather than captured at open, so the A/B alternates inside
+/// ONE process (onyx IPC `metadb-leaf-reuse`).
+static UNIT_REUSE_ENABLED: AtomicBool = AtomicBool::new(true);
+static UNIT_REUSES: AtomicU64 = AtomicU64::new(0);
+static COMPACTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide leaf unit-dict counters — the knob's self-proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeafUnitStats {
+    pub reuse_enabled: bool,
+    /// Overwrites that rewrote the slot's dead unit in place.
+    pub in_place_reuses: u64,
+    /// `compact_in_place_full` runs (any caller).
+    pub compactions: u64,
+}
+
+pub fn leaf_unit_reuse_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_FORCE_UNIT_REUSE.with(|f| f.get()) {
+        return forced;
+    }
+    UNIT_REUSE_ENABLED.load(Ordering::Relaxed)
+}
+
+// Per-thread arm for unit tests, so a test comparing both arms cannot flip the
+// process-wide knob under a test running next to it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FORCE_UNIT_REUSE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Flip in-place unit reuse on a running engine. Safe at any moment: both
+/// paths leave a valid leaf with identical decoded contents; they differ only
+/// in which dict index the new unit lands on and whether other dead units are
+/// swept now or at the next compaction.
+pub fn set_leaf_unit_reuse_enabled(enabled: bool) {
+    UNIT_REUSE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn leaf_unit_stats() -> LeafUnitStats {
+    LeafUnitStats {
+        reuse_enabled: leaf_unit_reuse_enabled(),
+        in_place_reuses: UNIT_REUSES.load(Ordering::Relaxed),
+        compactions: COMPACTIONS.load(Ordering::Relaxed),
+    }
+}
+
+/// Overwrite of live `slot` with a unit that is not in the dict, when the
+/// dict cannot take an append: if the slot's OLD unit is referenced by no
+/// other live slot, it dies with this write, so rewrite that dict entry in
+/// place and return its index. `None` ⇒ the caller compacts as before.
+///
+/// Why: with one unit per LBA (incompressible data ⇒ raw single-block units)
+/// a leaf's dict sits at the 128-unit cap with every unit live, so every
+/// overwrite used to rebuild the whole page to free exactly the one unit it
+/// had just orphaned. nvme-box 2026-10-07, QD256 randrw 70/30: 102k
+/// compactions/s for 99k written LBAs/s, 100 % entered at unit_count 128,
+/// 1.9 CPU of the checkpoint pool's 3.0. This is a 128-byte reference scan.
+pub(crate) fn reuse_dead_unit_in_place(
+    payload: &mut [u8],
+    slot: usize,
+    target: &UnitMeta,
+) -> Option<u8> {
+    if !leaf_unit_reuse_enabled() || !payload_bit_set(payload, slot) {
+        return None;
+    }
+    let count = read_unit_count(payload) as usize;
+    let old_idx = payload[entry_offset(slot)];
+    if old_idx as usize >= count {
+        // Dangling reference: leave it to the compaction path to report.
+        return None;
+    }
+    // Bitmap bit `s` lives in byte `s / 8`, bit `s % 8` ⇒ LE u128 bit `s`.
+    let bitmap: [u8; LEAF_BITMAP_BYTES] = payload[..LEAF_BITMAP_BYTES].try_into().unwrap();
+    let mut live = u128::from_le_bytes(bitmap) & !(1u128 << slot);
+    while live != 0 {
+        let s = live.trailing_zeros() as usize;
+        live &= live - 1;
+        if payload[entry_offset(s)] == old_idx {
+            return None;
+        }
+    }
+    if needs_birth_rebase(read_base_birth(payload), target.birth_lsn)
+        || needs_pba_rebase(read_base_pba(payload), count > 0, target.base_pba)
+    {
+        return None;
+    }
+    write_unit(payload, old_idx as usize, target);
+    UNIT_REUSES.fetch_add(1, Ordering::Relaxed);
+    Some(old_idx)
 }
 
 /// True iff encoding `incoming_birth` against `base_birth_lsn` would
@@ -1038,6 +1146,7 @@ pub(crate) fn compact_in_place_full(
     incoming_birth: u64,
     incoming_pba: Option<u64>,
 ) -> Result<()> {
+    COMPACTIONS.fetch_add(1, Ordering::Relaxed);
     let old_count = read_unit_count(payload) as usize;
     let cap = max_units_per_payload(payload.len()).min(MAX_UNITS_PER_LEAF);
     if old_count > cap {
