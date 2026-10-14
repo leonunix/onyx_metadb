@@ -831,6 +831,107 @@ fn b2_buffer_multi_get_partial_buffer_partial_tree() {
     }
 }
 
+/// A buffer that never folds during the test: entries stay in the L2P buffer
+/// until something forces a compaction.
+fn mk_db_with_unfolded_buffer() -> (TempDir, std::sync::Arc<Db>) {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::new(dir.path());
+    cfg.l2p_buffer_enabled = true;
+    cfg.l2p_buffer_soft_entries = 1_000_000;
+    cfg.l2p_buffer_max_interval_ms = 600_000;
+    cfg.bfg_timeout_ms = 600_000;
+    let db = Db::create_with_config(cfg).unwrap();
+    (dir, db)
+}
+
+#[test]
+fn b2_buffer_range_scans_see_unfolded_entries() {
+    // onyx serves a host read of >= 32 LBAs from `scan_range_unordered` and
+    // collects a discard's PBAs with `range_current`; both must see what
+    // `get` / `multi_get` see, including commits that have not folded yet.
+    // `range` stays the folded view (clone promotion is built on it).
+    let (_d, db) = mk_db_with_unfolded_buffer();
+    // Folded generation: 0..40 at v(1).
+    for lba in 0u64..40 {
+        db.insert(0, lba, v(1)).unwrap();
+    }
+    db.flush().unwrap();
+    // Unfolded: overwrite 10..20, fresh 40..50, delete 30..35.
+    for lba in 10u64..20 {
+        db.insert(0, lba, v(2)).unwrap();
+    }
+    for lba in 40u64..50 {
+        db.insert(0, lba, v(3)).unwrap();
+    }
+    for lba in 30u64..35 {
+        db.delete(0, lba).unwrap();
+    }
+    let expected: Vec<(Lba, L2pValue)> = (0u64..64)
+        .filter_map(|lba| db.get(0, lba).unwrap().map(|value| (lba, value)))
+        .collect();
+    assert_eq!(expected.len(), 45);
+    assert_eq!(
+        db.get(0, 15).unwrap(),
+        Some(v(2)),
+        "the point read sees the buffer"
+    );
+
+    let mut scanned = Vec::new();
+    db.scan_range_unordered(0, 0..64, |lba, value| {
+        scanned.push((lba, value));
+        Ok(())
+    })
+    .unwrap();
+    scanned.sort_unstable_by_key(|(lba, _)| *lba);
+    assert_eq!(scanned, expected, "scan_range_unordered");
+
+    let ranged: Vec<(Lba, L2pValue)> = db
+        .range_current(0, 0..64)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(ranged, expected, "range_current");
+    let folded_only: Vec<(Lba, L2pValue)> =
+        db.range(0, 0..64).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(folded_only.len(), 40, "range is the folded view");
+    assert!(folded_only.iter().all(|(_, value)| *value == v(1)));
+
+    // Wider than the overlay's probe limit: the iterating branch.
+    let mut wide = Vec::new();
+    db.scan_range_unordered(0, 0..(1u64 << 17), |lba, value| {
+        wide.push((lba, value));
+        Ok(())
+    })
+    .unwrap();
+    wide.sort_unstable_by_key(|(lba, _)| *lba);
+    assert_eq!(wide, expected, "wide scan_range_unordered");
+    let wide: Vec<(Lba, L2pValue)> = db
+        .range_current(0, ..)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(wide, expected, "unbounded range_current");
+
+    // Folded, the same answers.
+    db.flush().unwrap();
+    let mut folded = Vec::new();
+    db.scan_range_unordered(0, 0..64, |lba, value| {
+        folded.push((lba, value));
+        Ok(())
+    })
+    .unwrap();
+    folded.sort_unstable_by_key(|(lba, _)| *lba);
+    assert_eq!(folded, expected, "scan_range_unordered after fold");
+    let ranged: Vec<(Lba, L2pValue)> = db.range(0, 0..64).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(ranged, expected, "range after fold");
+    let ranged: Vec<(Lba, L2pValue)> = db
+        .range_current(0, 0..64)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(ranged, expected, "range_current after fold");
+}
+
 #[test]
 fn b2_buffer_flush_then_get_consistent() {
     let (_d, db) = mk_db_with_buffer();

@@ -83,8 +83,11 @@ let hits  = db.multi_get_dedup(&hashes)?;
 let revs  = db.multi_scan_dedup_reverse_for_pba(&dead_pbas)?;
 let live  = db.multi_dedup_entries_are_live(&candidates)?;
 
-// Range scan (L2P only)
+// Range scan (L2P only). `range` walks the FOLDED read view; `range_current` and
+// `scan_range_unordered` lay the L2P buffer over it (what `get` sees).
 for item in db.range(vol, lba_lo..lba_hi)? { let (k, v) = item?; }
+for item in db.range_current(vol, lba_lo..lba_hi)? { let (k, v) = item?; }
+db.scan_range_unordered(vol, lba_lo..lba_hi, |lba, v| { /* ... */ Ok(()) })?;
 db.scan_range_unordered_chunked(vol, range, |chunk| { /* ... */ })?;
 
 // Range delete (logical delete + refcount cascade)

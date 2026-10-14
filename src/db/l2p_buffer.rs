@@ -220,6 +220,64 @@ impl L2pBuffer {
         out
     }
 
+    /// Range-scan overlay, probing form: the newest buffered state of each of
+    /// `lbas` into `out` (`None` = tombstone), walking slots newest-first and
+    /// never overwriting an LBA `out` already holds. Each live slot is locked
+    /// once. For a range small enough to enumerate.
+    pub fn collect_for_open_bfg(
+        &self,
+        open_bfg: Bfg,
+        lbas: &[Lba],
+        out: &mut HashMap<Lba, Option<L2pValue>>,
+    ) {
+        self.walk_live_slots(open_bfg, |entries| {
+            for lba in lbas {
+                if let Some(entry) = entries.get(lba) {
+                    out.entry(*lba)
+                        .or_insert((!entry.tombstone).then_some(entry.value));
+                }
+            }
+        });
+    }
+
+    /// Range-scan overlay, iterating form: like [`Self::collect_for_open_bfg`]
+    /// for every buffered LBA `keep` accepts. Visits every entry of every live
+    /// slot under its lock, so it is for ranges too wide to enumerate.
+    pub fn collect_matching_for_open_bfg(
+        &self,
+        open_bfg: Bfg,
+        keep: impl Fn(Lba) -> bool,
+        out: &mut HashMap<Lba, Option<L2pValue>>,
+    ) {
+        self.walk_live_slots(open_bfg, |entries| {
+            for (&lba, entry) in entries {
+                if keep(lba) {
+                    out.entry(lba)
+                        .or_insert((!entry.tombstone).then_some(entry.value));
+                }
+            }
+        });
+    }
+
+    /// The slots [`Self::lookup_for_open_bfg`] walks, newest first, each
+    /// visited under its lock.
+    fn walk_live_slots(&self, open_bfg: Bfg, mut visit: impl FnMut(&HashMap<Lba, BufferEntry>)) {
+        for delta in 0..(BFG_SIZE as u64 - 1) {
+            let visited = open_bfg.saturating_sub(delta);
+            if visited == 0 && delta > 0 {
+                break;
+            }
+            let slot = self.slots[(visited & BFG_INDEX_MASK) as usize].lock();
+            let entries = match &*slot {
+                SlotState::Mutable(entries) => entries,
+                SlotState::Frozen { entries, .. } => &**entries,
+            };
+            if !entries.is_empty() {
+                visit(entries);
+            }
+        }
+    }
+
     /// Drain the slot indexed by `bfg & (BFG_SIZE - 1)`. Caller (the
     /// `BfgSyncThread`) must have already promoted the slot to Syncing
     /// in the state machine — that's what makes the move safe: no new

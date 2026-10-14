@@ -6,6 +6,9 @@ use std::time::Duration;
 
 const MULTI_GET_STACK_INDICES: usize = 64;
 const RANGE_SHARD_ENUM_LEAF_CAP: u64 = 4096;
+/// Widest range whose LBAs [`Db::l2p_buffer_overlay`] enumerates and probes;
+/// a wider one iterates the buffer slots instead.
+const OVERLAY_PROBE_MAX_LBAS: u64 = 1 << 16;
 
 struct ActiveShardRead<'a> {
     shard: &'a L2pShard,
@@ -78,6 +81,57 @@ fn l2p_shards_for_range(shards: &[L2pShard], range: &OwnedRange) -> Vec<usize> {
 impl Db {
     // -------- tree operations --------------------------------------------
 
+    /// Shard `sid`'s L2P-buffer state over `range`: committed mappings
+    /// (`Some`) and deletions (`None`) its published read view may not carry
+    /// yet — they reach the view only when their BFG folds, which can be the
+    /// 30 s roll timer away. A range read must lay this over the view's walk.
+    ///
+    /// ⚠ Taken BEFORE the shard's read view, for the reason in
+    /// `multi_get_ordered`: bfg-sync publishes the folded view and only then
+    /// clears the slot.
+    fn l2p_buffer_overlay(
+        &self,
+        volume: &Volume,
+        sid: usize,
+        range: &OwnedRange,
+    ) -> std::collections::HashMap<Lba, Option<L2pValue>> {
+        let mut out = std::collections::HashMap::new();
+        let shard = &volume.shards[sid];
+        if !shard.use_buffer {
+            return out;
+        }
+        let open_bfg = self.bfg.open_bfg();
+        let start = range_start_inclusive(range);
+        match range_end_exclusive(range) {
+            Some(end) if end <= start => {}
+            Some(end) if end - start <= OVERLAY_PROBE_MAX_LBAS => {
+                // Whole leaves route to one shard: keep the leaves `sid` owns.
+                let mut lbas = Vec::new();
+                let mut lba = start;
+                while lba < end {
+                    let stop = (((lba >> crate::paged::format::LEAF_SHIFT) + 1)
+                        << crate::paged::format::LEAF_SHIFT)
+                        .min(end);
+                    if shard_for_key_l2p(&volume.shards, lba) == sid {
+                        lbas.extend(lba..stop);
+                    }
+                    lba = stop;
+                }
+                if !lbas.is_empty() {
+                    shard
+                        .l2p_buffer
+                        .collect_for_open_bfg(open_bfg, &lbas, &mut out);
+                }
+            }
+            _ => shard.l2p_buffer.collect_matching_for_open_bfg(
+                open_bfg,
+                |lba| range.contains(&lba),
+                &mut out,
+            ),
+        }
+        out
+    }
+
     fn multi_get_ordered(
         &self,
         volume: &Volume,
@@ -94,16 +148,18 @@ impl Db {
                 end += 1;
             }
 
-            let view_started = std::time::Instant::now();
-            let (view, _active_read) = acquire_l2p_read_view(&volume.shards[sid]);
-            self.metrics
-                .record_l2p_multi_get_view(view_started.elapsed());
             let walk_started = std::time::Instant::now();
             if volume.shards[sid].use_buffer {
-                // B2: buffer-first per LBA in this shard's batch.
-                // Tombstones suppress the tree walk; Present fills in;
-                // Absent falls through to a batched tree.multi_get_into
-                // on the remaining indices.
+                // B2: buffer-first in this shard's batch. Tombstones
+                // suppress the tree walk; Present fills in; Absent falls
+                // through to a batched tree.multi_get_into on the
+                // remaining indices.
+                //
+                // ⚠ The buffer is consulted BEFORE the read view is taken,
+                // as in `get`. bfg-sync publishes the folded view and only
+                // then clears the slot, so a view taken first could predate
+                // that publish while the slot lookup already sees it empty:
+                // the entry would be in neither.
                 let buffer = &volume.shards[sid].l2p_buffer;
                 // read path uses the LIVE open_bfg snapshot so
                 // we walk the newest 3 ring slots; no pinned commit
@@ -127,10 +183,18 @@ impl Db {
                         }
                     }
                 }
+                let view_started = std::time::Instant::now();
+                let (view, _active_read) = acquire_l2p_read_view(&volume.shards[sid]);
+                self.metrics
+                    .record_l2p_multi_get_view(view_started.elapsed());
                 if !tree_indices.is_empty() {
                     view.multi_get_into(lbas, &tree_indices, out)?;
                 }
             } else {
+                let view_started = std::time::Instant::now();
+                let (view, _active_read) = acquire_l2p_read_view(&volume.shards[sid]);
+                self.metrics
+                    .record_l2p_multi_get_view(view_started.elapsed());
                 view.multi_get_into(lbas, &order[start..end], out)?;
             }
             let tree_walk = walk_started.elapsed();
@@ -277,6 +341,44 @@ impl Db {
         Ok(DbRangeIter::new(items))
     }
 
+    /// [`range`](Self::range) as `get` sees it: the L2P buffer laid over the
+    /// read view, so committed-but-unfolded mappings and deletions count.
+    /// `range` itself walks the folded read view only — clone promotion's
+    /// chunk collection is built on that and keeps it.
+    ///
+    /// onyx's discard / volume delete collects the blocks to clean up with
+    /// this: on the folded view a mapping overwritten since the last fold
+    /// still shows its OLD block — already retired by the overwrite and
+    /// possibly reclaimed and reused — and the new block is missing.
+    pub fn range_current<R: RangeBounds<Lba>>(
+        &self,
+        vol_ord: VolumeOrdinal,
+        range: R,
+    ) -> Result<DbRangeIter> {
+        let range = OwnedRange::new(range);
+        let _pin = self.page_store.epoch().pin();
+        let volume = self.volume(vol_ord)?;
+        let mut items = Vec::new();
+        for sid in l2p_shards_for_range(&volume.shards, &range) {
+            let shard = &volume.shards[sid];
+            let overlay = self.l2p_buffer_overlay(&volume, sid, &range);
+            let (view, _active_read) = acquire_l2p_read_view(shard);
+            view.for_each_range(range.clone(), |lba, value| {
+                if !overlay.contains_key(&lba) {
+                    items.push((lba, value));
+                }
+                Ok(())
+            })?;
+            items.extend(
+                overlay
+                    .into_iter()
+                    .filter_map(|(lba, value)| value.map(|value| (lba, value))),
+            );
+        }
+        items.sort_unstable_by_key(|(k, _)| *k);
+        Ok(DbRangeIter::new(items))
+    }
+
     /// Streaming variant of [`range`](Self::range). Currently an alias —
     /// the body delegates to `range`'s eager materialisation so every
     /// caller already gets a stable iterator surface, and a future commit
@@ -297,6 +399,12 @@ impl Db {
     /// Background maintenance paths such as GC only need to visit every live
     /// mapping once, so this avoids materialising and sorting millions of
     /// entries just to immediately iterate them.
+    ///
+    /// Sees what `get` sees: the L2P buffer is laid over the read view (onyx
+    /// serves host reads of 32+ LBAs from here). Before 2026-10-09 it walked
+    /// the folded view only, so until a BFG folded (up to the 30 s roll timer)
+    /// a range read returned the previous mapping of an overwritten LBA, still
+    /// returned a deleted one, and missed a first write entirely.
     pub fn scan_range_unordered<R, F>(
         &self,
         vol_ord: VolumeOrdinal,
@@ -312,8 +420,24 @@ impl Db {
         for sid in l2p_shards_for_range(&volume.shards, &range) {
             let shard = &volume.shards[sid];
             let _pin = self.page_store.epoch().pin();
+            let overlay = self.l2p_buffer_overlay(&volume, sid, &range);
             let (view, _active_read) = acquire_l2p_read_view(shard);
-            view.for_each_range(range.clone(), |lba, value| f(lba, value))?;
+            if overlay.is_empty() {
+                view.for_each_range(range.clone(), |lba, value| f(lba, value))?;
+                continue;
+            }
+            view.for_each_range(range.clone(), |lba, value| {
+                if overlay.contains_key(&lba) {
+                    Ok(())
+                } else {
+                    f(lba, value)
+                }
+            })?;
+            for (lba, value) in overlay {
+                if let Some(value) = value {
+                    f(lba, value)?;
+                }
+            }
         }
         Ok(())
     }
