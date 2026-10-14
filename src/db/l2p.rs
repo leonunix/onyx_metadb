@@ -330,8 +330,23 @@ impl Db {
     /// duplicates produce repeated results. Same epoch-pin model as
     /// [`get`](Self::get) — a single pin guards the whole batch.
     pub fn multi_get(&self, vol_ord: VolumeOrdinal, lbas: &[Lba]) -> Result<Vec<Option<L2pValue>>> {
+        let mut out = Vec::new();
+        self.multi_get_into(vol_ord, lbas, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`multi_get`](Self::multi_get) into `out`, which is cleared and then
+    /// holds one entry per `lbas`: a caller that looks up on every host read
+    /// can keep one `Vec` instead of allocating a result per call.
+    pub fn multi_get_into(
+        &self,
+        vol_ord: VolumeOrdinal,
+        lbas: &[Lba],
+        out: &mut Vec<Option<L2pValue>>,
+    ) -> Result<()> {
+        out.clear();
         if lbas.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let pin_started = std::time::Instant::now();
         let _pin = self.page_store.epoch().pin();
@@ -342,7 +357,8 @@ impl Db {
         let volume = self.volume(vol_ord)?;
         self.metrics
             .record_l2p_multi_get_volume(volume_started.elapsed());
-        let mut out: Vec<Option<L2pValue>> = vec![None; lbas.len()];
+        out.resize(lbas.len(), None);
+        let out = out.as_mut_slice();
 
         if lbas.len() <= MULTI_GET_STACK_INDICES {
             let mut order_buf = [0usize; MULTI_GET_STACK_INDICES];
@@ -354,16 +370,16 @@ impl Db {
             order.sort_unstable_by_key(|&idx| shard_for_key_l2p(&volume.shards, lbas[idx]));
             self.metrics
                 .record_l2p_multi_get_sort(sort_started.elapsed());
-            self.multi_get_ordered(&volume, lbas, order, &mut out, pin_wait)?;
+            self.multi_get_ordered(&volume, lbas, order, out, pin_wait)?;
         } else {
             let mut order: Vec<usize> = (0..lbas.len()).collect();
             let sort_started = std::time::Instant::now();
             order.sort_unstable_by_key(|&idx| shard_for_key_l2p(&volume.shards, lbas[idx]));
             self.metrics
                 .record_l2p_multi_get_sort(sort_started.elapsed());
-            self.multi_get_ordered(&volume, lbas, &order, &mut out, pin_wait)?;
+            self.multi_get_ordered(&volume, lbas, &order, out, pin_wait)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Insert `lba → value` in volume `vol_ord`, returning the previous

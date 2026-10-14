@@ -78,6 +78,7 @@ let d:   Option<DedupValue> = db.get_dedup(&hash)?;
 
 // Batched reads (shard-aware bucketing)
 let vals  = db.multi_get(vol, &lbas)?;
+db.multi_get_into(vol, &lbas, &mut vals_buf)?;   // same, into a reused Vec
 let rcs   = db.multi_get_refcount(&pbas)?;
 let hits  = db.multi_get_dedup(&hashes)?;
 let revs  = db.multi_scan_dedup_reverse_for_pba(&dead_pbas)?;
