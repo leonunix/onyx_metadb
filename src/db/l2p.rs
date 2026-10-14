@@ -1,7 +1,7 @@
 use super::*;
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 const MULTI_GET_STACK_INDICES: usize = 64;
@@ -9,6 +9,62 @@ const RANGE_SHARD_ENUM_LEAF_CAP: u64 = 4096;
 /// Widest range whose LBAs [`Db::l2p_buffer_overlay`] enumerates and probes;
 /// a wider one iterates the buffer slots instead.
 const OVERLAY_PROBE_MAX_LBAS: u64 = 1 << 16;
+
+/// Runtime arm switch for `multi_get`'s L2P buffer probe. `true` is the
+/// shipped behaviour: one [`L2pBuffer::lookup_indices_into`] per shard batch
+/// (each live slot locked once). `false` restores the per-LBA
+/// `lookup_for_open_bfg` walk.
+///
+/// Read per call rather than captured at open, so the A/B alternates inside
+/// ONE process (onyx IPC `metadb-read-batch`).
+///
+/// nvme-box 2026-10-09, QD256 randrw 70/30, same-engine perf bracket: the ublk
+/// io workers' buffer probe went from 0.44 CPU (`lookup_for_open_bfg`, 65 % on
+/// its two `lock` instructions) to 0.06 (`lookup_indices_into`); end to end
+/// inside the A/B's noise, no regression.
+///
+/// [`L2pBuffer::lookup_indices_into`]: crate::db::l2p_buffer::L2pBuffer::lookup_indices_into
+static READ_BATCH_ENABLED: AtomicBool = AtomicBool::new(true);
+static READ_BATCH_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+static READ_SCALAR_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide `multi_get` buffer-probe counters — the knob's self-proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadBatchStats {
+    pub enabled: bool,
+    /// Shard batches probed with one lock per slot.
+    pub batched: u64,
+    /// Shard batches probed LBA by LBA.
+    pub scalar: u64,
+}
+
+pub fn read_batch_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_FORCE_READ_BATCH.with(|f| f.get()) {
+        return forced;
+    }
+    READ_BATCH_ENABLED.load(Ordering::Relaxed)
+}
+
+// Per-thread arm for unit tests, so a test comparing both arms cannot flip the
+// process-wide knob under a test running next to it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FORCE_READ_BATCH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn set_read_batch_enabled(enabled: bool) {
+    READ_BATCH_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn read_batch_stats() -> ReadBatchStats {
+    ReadBatchStats {
+        enabled: read_batch_enabled(),
+        batched: READ_BATCH_LOOKUPS.load(Ordering::Relaxed),
+        scalar: READ_SCALAR_LOOKUPS.load(Ordering::Relaxed),
+    }
+}
 
 struct ActiveShardRead<'a> {
     shard: &'a L2pShard,
@@ -167,28 +223,47 @@ impl Db {
                 // one atomic load.
                 let open_bfg = self.bfg.open_bfg();
                 let mut tree_indices: Vec<usize> = Vec::with_capacity(end - start);
-                for &idx in &order[start..end] {
-                    match buffer.lookup_for_open_bfg(open_bfg, lbas[idx]) {
-                        crate::db::l2p_buffer::BufferLookup::Present(v) => {
-                            out[idx] = Some(v);
-                            self.metrics.record_l2p_buffer_lookup_hit();
-                        }
-                        crate::db::l2p_buffer::BufferLookup::Tombstone => {
-                            out[idx] = None;
-                            self.metrics.record_l2p_buffer_lookup_hit();
-                        }
-                        crate::db::l2p_buffer::BufferLookup::Absent => {
-                            tree_indices.push(idx);
-                            self.metrics.record_l2p_buffer_lookup_miss();
+                let batched = read_batch_enabled();
+                if batched {
+                    READ_BATCH_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+                    let hits = buffer.lookup_indices_into(
+                        open_bfg,
+                        lbas,
+                        &order[start..end],
+                        out,
+                        &mut tree_indices,
+                    );
+                    self.metrics
+                        .record_l2p_buffer_lookups(hits as u64, tree_indices.len() as u64);
+                } else {
+                    READ_SCALAR_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+                    for &idx in &order[start..end] {
+                        match buffer.lookup_for_open_bfg(open_bfg, lbas[idx]) {
+                            crate::db::l2p_buffer::BufferLookup::Present(v) => {
+                                out[idx] = Some(v);
+                                self.metrics.record_l2p_buffer_lookup_hit();
+                            }
+                            crate::db::l2p_buffer::BufferLookup::Tombstone => {
+                                out[idx] = None;
+                                self.metrics.record_l2p_buffer_lookup_hit();
+                            }
+                            crate::db::l2p_buffer::BufferLookup::Absent => {
+                                tree_indices.push(idx);
+                                self.metrics.record_l2p_buffer_lookup_miss();
+                            }
                         }
                     }
                 }
-                let view_started = std::time::Instant::now();
-                let (view, _active_read) = acquire_l2p_read_view(&volume.shards[sid]);
-                self.metrics
-                    .record_l2p_multi_get_view(view_started.elapsed());
-                if !tree_indices.is_empty() {
-                    view.multi_get_into(lbas, &tree_indices, out)?;
+                // Batched: a batch the buffer fully answered never takes
+                // the view (its lock, Arc and reader count are shared lines).
+                if !batched || !tree_indices.is_empty() {
+                    let view_started = std::time::Instant::now();
+                    let (view, _active_read) = acquire_l2p_read_view(&volume.shards[sid]);
+                    self.metrics
+                        .record_l2p_multi_get_view(view_started.elapsed());
+                    if !tree_indices.is_empty() {
+                        view.multi_get_into(lbas, &tree_indices, out)?;
+                    }
                 }
             } else {
                 let view_started = std::time::Instant::now();

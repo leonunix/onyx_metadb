@@ -220,6 +220,55 @@ impl L2pBuffer {
         out
     }
 
+    /// [`Self::lookup_many_for_open_bfg`] for a read batch that owns its output:
+    /// resolves `indices` (positions into `lbas`) newest-first, writing each hit
+    /// into `out` (`None` for a tombstone) and leaving every miss in `misses`,
+    /// in `indices` order. Returns the hit count.
+    ///
+    /// Each live slot is locked once per batch. The scalar walk locked up to
+    /// three slot mutexes per LBA, and those lines are written by every commit
+    /// inserting into the open slot: nvme-box 2026-10-09, QD256 randrw 70/30,
+    /// 65 % of `lookup_for_open_bfg`'s 0.46 CPU on the ublk io workers sat on
+    /// the two `lock` instructions.
+    pub fn lookup_indices_into(
+        &self,
+        open_bfg: Bfg,
+        lbas: &[Lba],
+        indices: &[usize],
+        out: &mut [Option<L2pValue>],
+        misses: &mut Vec<usize>,
+    ) -> usize {
+        misses.clear();
+        misses.extend_from_slice(indices);
+        let mut hits = 0;
+        for delta in 0..(BFG_SIZE as u64 - 1) {
+            if misses.is_empty() {
+                break;
+            }
+            let visited = open_bfg.saturating_sub(delta);
+            if visited == 0 && delta > 0 {
+                break;
+            }
+            let slot = self.slots[(visited & BFG_INDEX_MASK) as usize].lock();
+            let entries = match &*slot {
+                SlotState::Mutable(entries) => entries,
+                SlotState::Frozen { entries, .. } => &**entries,
+            };
+            if entries.is_empty() {
+                continue;
+            }
+            misses.retain(|&idx| match entries.get(&lbas[idx]) {
+                Some(entry) => {
+                    out[idx] = (!entry.tombstone).then_some(entry.value);
+                    hits += 1;
+                    false
+                }
+                None => true,
+            });
+        }
+        hits
+    }
+
     /// Range-scan overlay, probing form: the newest buffered state of each of
     /// `lbas` into `out` (`None` = tombstone), walking slots newest-first and
     /// never overwriting an LBA `out` already holds. Each live slot is locked
@@ -512,6 +561,49 @@ mod tests {
         b.apply_batch_at_bfg(3, &[(10, Some(val(9))), (30, None)], 104);
         assert_eq!(b.lookup_for_open_bfg(3, 10), BufferLookup::Present(val(9)));
         assert_eq!(b.lookup_for_open_bfg(3, 30), BufferLookup::Tombstone);
+    }
+
+    #[test]
+    fn lookup_indices_into_matches_scalar_semantics() {
+        let b = L2pBuffer::new(0);
+        b.insert_at_bfg(1, 10, val(1), 101);
+        b.insert_at_bfg(2, 10, val(2), 102);
+        b.insert_at_bfg(2, 20, val(3), 102);
+        b.insert_tombstone_at_bfg(3, 20, 103);
+        b.insert_at_bfg(1, 40, val(4), 101);
+
+        let lbas = [10, 20, 30, 10, 40, 50];
+        // A subset in a scrambled order, as a shard batch of a sorted read.
+        let indices = [5, 1, 0, 4, 2];
+        let sentinel = Some(val(0xEE));
+        let mut out = vec![sentinel; lbas.len()];
+        let mut misses = vec![99];
+        let hits = b.lookup_indices_into(3, &lbas, &indices, &mut out, &mut misses);
+
+        assert_eq!(hits, 3);
+        assert_eq!(misses, vec![5, 2], "misses keep `indices` order");
+        assert_eq!(out[0], Some(val(2)), "newest slot wins");
+        assert_eq!(out[1], None, "tombstone resolves to absent");
+        assert_eq!(out[4], Some(val(4)), "found in the oldest walked slot");
+        for idx in [2, 3, 5] {
+            assert_eq!(out[idx], sentinel, "misses and unlisted slots untouched");
+        }
+        for idx in indices {
+            let scalar = b.lookup_for_open_bfg(3, lbas[idx]);
+            match scalar {
+                BufferLookup::Present(v) => assert_eq!(out[idx], Some(v)),
+                BufferLookup::Tombstone => assert_eq!(out[idx], None),
+                BufferLookup::Absent => assert!(misses.contains(&idx)),
+            }
+        }
+
+        // open_bfg = 1 walks one slot only (BFG 0 is never a live slot).
+        let mut out = vec![None; lbas.len()];
+        let hits = b.lookup_indices_into(1, &lbas, &[0, 4, 1], &mut out, &mut misses);
+        assert_eq!(hits, 2);
+        assert_eq!(misses, vec![1]);
+        assert_eq!(out[0], Some(val(1)));
+        assert_eq!(out[4], Some(val(4)));
     }
 
     #[test]

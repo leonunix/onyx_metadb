@@ -115,6 +115,10 @@ let pool = onyx_metadb::page_pool_stats();             // takes / fresh / releas
 // L2P leaf: overwrite rewrites its dead unit in place instead of compacting (default on; flips live)
 onyx_metadb::set_leaf_unit_reuse_enabled(false);       // compact on every full-dict overwrite
 let leaf = onyx_metadb::leaf_unit_stats();             // in_place_reuses / compactions
+
+// multi_get: probe the L2P buffer once per slot per shard batch (default on; flips live)
+onyx_metadb::set_read_batch_enabled(false);            // per-LBA probe, up to 3 slot locks each
+let rb = onyx_metadb::read_batch_stats();              // batched / scalar shard batches
 ```
 
 ## Layout

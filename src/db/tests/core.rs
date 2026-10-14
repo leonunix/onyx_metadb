@@ -831,6 +831,46 @@ fn b2_buffer_multi_get_partial_buffer_partial_tree() {
     }
 }
 
+#[test]
+fn b2_buffer_multi_get_both_probe_arms_match_get() {
+    // Both arms of the `metadb-read-batch` knob: values living in the open
+    // slot, in older slots, behind a tombstone, folded into the tree, and
+    // never written, across several shard batches and with duplicates.
+    let (_d, db) = mk_db_with_buffer();
+    for i in 0u64..300 {
+        db.insert(0, i * 37, v(i as u8)).unwrap();
+    }
+    for i in (0u64..300).step_by(3) {
+        db.insert(0, i * 37, v(200)).unwrap();
+    }
+    for i in (0u64..300).step_by(7) {
+        db.delete(0, i * 37).unwrap();
+    }
+    let mut keys: Vec<u64> = (0u64..330).map(|i| i * 37).collect();
+    keys.extend([0, 37 * 3, 37 * 7, 5, 37 * 299]);
+    keys.reverse();
+    let expected: Vec<_> = keys.iter().map(|&k| db.get(0, k).unwrap()).collect();
+    assert!(expected.iter().any(|v| v.is_none()));
+    assert!(expected.iter().any(|v| v.is_some()));
+    for arm in [true, false] {
+        crate::db::l2p::TEST_FORCE_READ_BATCH.with(|f| f.set(Some(arm)));
+        let before = crate::db::l2p::read_batch_stats();
+        assert_eq!(db.multi_get(0, &keys).unwrap(), expected, "arm {arm}");
+        // Small batches take the stack-index path, large ones the Vec one.
+        for chunk in keys.chunks(5) {
+            let want: Vec<_> = chunk.iter().map(|&k| db.get(0, k).unwrap()).collect();
+            assert_eq!(db.multi_get(0, chunk).unwrap(), want, "arm {arm}");
+        }
+        let after = crate::db::l2p::read_batch_stats();
+        if arm {
+            assert!(after.batched > before.batched, "batched arm probed");
+        } else {
+            assert!(after.scalar > before.scalar, "scalar arm probed");
+        }
+    }
+    crate::db::l2p::TEST_FORCE_READ_BATCH.with(|f| f.set(None));
+}
+
 /// A buffer that never folds during the test: entries stay in the L2P buffer
 /// until something forces a compaction.
 fn mk_db_with_unfolded_buffer() -> (TempDir, std::sync::Arc<Db>) {

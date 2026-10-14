@@ -712,6 +712,19 @@ impl MetaMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One batch's worth of [`Self::record_l2p_buffer_lookup_hit`] /
+    /// [`Self::record_l2p_buffer_lookup_miss`]; a zero count is not written.
+    pub(crate) fn record_l2p_buffer_lookups(&self, hits: u64, misses: u64) {
+        if hits != 0 {
+            self.l2p_buffer_lookup_hits
+                .fetch_add(hits, Ordering::Relaxed);
+        }
+        if misses != 0 {
+            self.l2p_buffer_lookup_misses_to_tree
+                .fetch_add(misses, Ordering::Relaxed);
+        }
+    }
+
     /// One refcount drainer cycle completed. `entries`/`pages` are the
     /// drained delta entries and the sealed pages produced; `elapsed`
     /// is the cycle wall-time; `overlay_size` is the post-publish

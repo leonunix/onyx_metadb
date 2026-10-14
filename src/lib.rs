@@ -49,7 +49,8 @@ pub use config::{Config, MAX_DEDUP_SHARDS, MetaDbJournalMode, PAGE_SIZE};
 pub use db::{
     Db, DbDedupIter, DbRangeIter, DbRefcountIter, DedupScanBatch, DedupScanCursor,
     DeferredOutcomeHandle, DropReport, DropVolumeReport, FreedPbasSink, PendingState,
-    RestoreReport, SnapshotView,
+    ReadBatchStats, RestoreReport, SnapshotView, read_batch_enabled, read_batch_stats,
+    set_read_batch_enabled,
 };
 pub use dedup_types::{DEDUP_VALUE_SIZE, DedupValue, HASH_SIZE, Hash8, LsmStats};
 pub use error::{MetaDbError, Result};

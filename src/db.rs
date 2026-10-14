@@ -1616,6 +1616,7 @@ mod verify_audit;
 mod volume;
 
 pub use commit::DeferredOutcomeHandle;
+pub use l2p::{ReadBatchStats, read_batch_enabled, read_batch_stats, set_read_batch_enabled};
 pub use snapshot::{DropReport, RestoreReport, SnapshotView};
 
 use apply::*;

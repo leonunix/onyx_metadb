@@ -938,7 +938,12 @@ fn load_shards(values: &PerShardCounters) -> Vec<u64> {
 
 fn record_duration(total: &AtomicU64, max: &AtomicU64, elapsed: Duration) {
     let us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
-    total.fetch_add(us, Ordering::Relaxed);
+    // Most read-path phases take under a microsecond, and `fetch_add(0)` is
+    // still a locked RMW that pulls the line exclusive: on the ublk io workers
+    // these shared counters were the hottest instructions of `multi_get`.
+    if us != 0 {
+        total.fetch_add(us, Ordering::Relaxed);
+    }
     fetch_max(max, us);
 }
 
