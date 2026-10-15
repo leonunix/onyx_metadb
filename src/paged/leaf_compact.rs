@@ -122,6 +122,49 @@ pub const COMPACT_VERSION: u8 = 5;
 /// Sentinel `seq_delta` value encoding "no seq guard" (full_seq=0).
 pub const SEQ_DELTA_NO_GUARD: u32 = u32::MAX;
 
+/// Largest storable `seq − base_seq` (`u32::MAX` is the sentinel).
+const MAX_SEQ_DELTA: u64 = SEQ_DELTA_NO_GUARD as u64 - 1;
+
+/// The `base_seq` for live (non-sentinel) seqs spanning `min..=max`.
+///
+/// `min` when the span fits a u32 delta. When it does not, the base
+/// SATURATES at `max − MAX_SEQ_DELTA` and every older seq is stored as the
+/// base itself ([`clamp_seq_to_base`]) instead of failing the leaf.
+///
+/// Why this is safe: the per-LBA seq is read only by `seq_guard_rejects`
+/// ("reject a remap whose seq is below the stored one"). Raising a seq that
+/// is ≥ 4 G behind the leaf's newest keeps it below every seq that can still
+/// be in flight (an LV2 append's seq is at most one ring behind the newest),
+/// so no guard decision between real writes changes. The one caller that
+/// replays an OBSERVED seq (onyx DedupScanner, flag edits) and races the
+/// clamp sees its remap rejected as a lost race and retries — benign.
+///
+/// Why it is needed: a leaf keeps the seq of its oldest never-rewritten LBA
+/// for ever, so once the global seq passes it by 2^32 the next write to that
+/// leaf has no representable base. nvme-box 2026-10-15: the LV2 append seq
+/// crossed 2^32 (4,295,437,727) and a leaf with a live seq of 169,713 failed
+/// `paged::insert` with "seq range spans >4G", poisoning the persistence
+/// subsystem (META_FENCED, every write EIO).
+#[inline]
+fn saturating_seq_base(min: u64, max: u64) -> u64 {
+    min.max(max.saturating_sub(MAX_SEQ_DELTA))
+}
+
+/// `seq` as stored under `base`: a non-sentinel seq older than the base is
+/// raised to it (see [`saturating_seq_base`]); everything else is unchanged.
+#[inline]
+fn clamp_seq_to_base(seq: u64, base: u64) -> u64 {
+    if seq != 0 && seq < base {
+        SEQ_CLAMPS.fetch_add(1, Ordering::Relaxed);
+        base
+    } else {
+        seq
+    }
+}
+
+/// Live seqs raised to a saturated base, process-wide (`LeafUnitStats`).
+static SEQ_CLAMPS: AtomicU64 = AtomicU64::new(0);
+
 /// Sentinel `birth_delta` value encoding "no birth recorded"
 /// (full_birth_lsn=0). Used by legacy / scanner direct-insert paths
 /// that don't carry a birth_lsn. Mirrors `SEQ_DELTA_NO_GUARD`'s shape.
@@ -944,6 +987,9 @@ pub struct LeafUnitStats {
     pub in_place_reuses: u64,
     /// `compact_in_place_full` runs (any caller).
     pub compactions: u64,
+    /// Live seqs raised to a saturated `base_seq` (leaf seq span ≥ 2^32; see
+    /// `saturating_seq_base`). Should stay 0 until a volume's seqs pass 2^32.
+    pub seq_clamps: u64,
 }
 
 pub fn leaf_unit_reuse_enabled() -> bool {
@@ -975,7 +1021,14 @@ pub fn leaf_unit_stats() -> LeafUnitStats {
         reuse_enabled: leaf_unit_reuse_enabled(),
         in_place_reuses: UNIT_REUSES.load(Ordering::Relaxed),
         compactions: COMPACTIONS.load(Ordering::Relaxed),
+        seq_clamps: SEQ_CLAMPS.load(Ordering::Relaxed),
     }
+}
+
+/// The seq an entry is stored with in `payload` (whose `base_seq` a
+/// [`compact_in_place_full`] just set): see [`clamp_seq_to_base`].
+pub(crate) fn clamp_seq_to_payload_base(payload: &[u8], seq: u64) -> u64 {
+    clamp_seq_to_base(seq, read_base_seq(payload))
 }
 
 /// Overwrite of live `slot` with a unit that is not in the dict, when the
@@ -1168,6 +1221,7 @@ pub(crate) fn compact_in_place_full(
     // CURRENT base. We read entries BEFORE rewriting the base.
     let mut live: Vec<(usize, usize, EntryDelta)> = Vec::with_capacity(LEAF_ENTRY_COUNT);
     let mut new_base_seq: Option<u64> = None;
+    let mut max_seq = incoming_seq;
     if incoming_seq != 0 {
         new_base_seq = Some(incoming_seq);
     }
@@ -1187,6 +1241,7 @@ pub(crate) fn compact_in_place_full(
                 Some(b) => b.min(entry.seq),
                 None => entry.seq,
             });
+            max_seq = max_seq.max(entry.seq);
         }
         live.push((slot, old_idx, entry));
     }
@@ -1229,16 +1284,21 @@ pub(crate) fn compact_in_place_full(
     // Write the new bases BEFORE rewriting entries/units, since
     // try_write_entry / try_write_unit reads them via the payload
     // header.
-    let resolved_base_seq = new_base_seq.unwrap_or(0);
+    let resolved_base_seq = new_base_seq.map_or(0, |min| saturating_seq_base(min, max_seq));
     let resolved_base_birth = new_base_birth.unwrap_or(0);
     let resolved_base_pba = new_base_pba.unwrap_or(0);
     write_base_seq(payload, resolved_base_seq);
     write_base_birth(payload, resolved_base_birth);
     write_base_pba(payload, resolved_base_pba);
 
-    // Pass 3: re-emit live entries under the new base_seq.
+    // Pass 3: re-emit live entries under the new base_seq (seqs older than a
+    // saturated base are stored as the base).
     for (slot, old_idx, entry) in &live {
         let new_idx = remap[*old_idx].expect("remap allocated in pass 2");
+        let entry = &EntryDelta {
+            seq: clamp_seq_to_base(entry.seq, resolved_base_seq),
+            ..*entry
+        };
         match try_write_entry(payload, *slot, new_idx, entry) {
             WriteEntryOutcome::Written => {}
             WriteEntryOutcome::AdoptedBase { new_base } => {
@@ -1374,6 +1434,7 @@ pub fn encode(
     let mut entries: Vec<(usize, EntryDelta, usize /*unit_idx*/)> =
         Vec::with_capacity(LEAF_ENTRY_COUNT);
     let mut base_seq: Option<u64> = None;
+    let mut max_seq = 0u64;
     let mut base_birth: Option<u64> = None;
     let mut base_pba: Option<u64> = None;
     for slot in 0..LEAF_ENTRY_COUNT {
@@ -1407,10 +1468,11 @@ pub fn encode(
                 Some(b) => b.min(entry.seq),
                 None => entry.seq,
             });
+            max_seq = max_seq.max(entry.seq);
         }
         entries.push((slot, entry, unit_idx));
     }
-    let resolved_base_seq = base_seq.unwrap_or(0);
+    let resolved_base_seq = base_seq.map_or(0, |min| saturating_seq_base(min, max_seq));
     let resolved_base_birth = base_birth.unwrap_or(0);
     let resolved_base_pba = base_pba.unwrap_or(0);
     out[COMPACT_BASE_SEQ_OFFSET..COMPACT_BASE_SEQ_OFFSET + 8]
@@ -1425,6 +1487,10 @@ pub fn encode(
         let dst: &mut [u8; COMPACT_ENTRY_BYTES] = (&mut out[off..off + COMPACT_ENTRY_BYTES])
             .try_into()
             .unwrap();
+        let entry = EntryDelta {
+            seq: clamp_seq_to_base(entry.seq, resolved_base_seq),
+            ..*entry
+        };
         let outcome = entry.try_write_to(*unit_idx as u8, resolved_base_seq, dst);
         debug_assert!(
             !matches!(outcome, WriteEntryOutcome::NeedsRebase),

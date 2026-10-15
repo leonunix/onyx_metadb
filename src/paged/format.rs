@@ -465,17 +465,14 @@ pub fn leaf_set(page: &mut Page, i: usize, v: &L2pValue) -> Result<Option<L2pVal
         leaf_compact::WriteEntryOutcome::NeedsRebase => {
             // Seq delta out of range — either the incoming seq is below
             // base_seq (caller wrote with a smaller LSN than already on
-            // disk) or above base_seq + u32::MAX (leaf has been alive
-            // long enough to span 4G LSNs). compact_in_place_full
-            // rebases base_seq to min(live seq, incoming seq),
-            // base_birth_lsn to min(live birth, incoming birth), and
-            // base_pba to min(live pba, incoming pba); afterwards the
-            // new seq fits as long as the live-seq spread itself stays
-            // under u32::MAX. If it doesn't, surface Corruption —
-            // that means a single leaf's writes legitimately span
-            // >4G LSNs, which shouldn't happen in onyx workloads but
-            // is worth flagging loudly so we don't silently drop a
-            // write.
+            // disk) or above base_seq + u32::MAX (the leaf's live seqs
+            // span 4G: its oldest never-rewritten LBA pins the base).
+            // compact_in_place_full rebases base_seq to min(live seq,
+            // incoming seq) — SATURATED at newest − (u32::MAX − 1), with
+            // older seqs stored as the base (see
+            // `leaf_compact::saturating_seq_base`) — base_birth_lsn to
+            // min(live birth, incoming birth), and base_pba to min(live
+            // pba, incoming pba).
             leaf_compact::compact_in_place_full(
                 page.payload_mut(),
                 entry.seq,
@@ -492,6 +489,14 @@ pub fn leaf_set(page: &mut Page, i: usize, v: &L2pValue) -> Result<Option<L2pVal
                             .into(),
                     )
                 })?;
+            // The incoming seq took part in the rebase, so it is at most
+            // u32::MAX − 1 above the base; below it only if it is itself
+            // the one ≥ 4G behind the newest, and then it is stored as the
+            // base like every other such seq.
+            let entry = leaf_compact::EntryDelta {
+                seq: leaf_compact::clamp_seq_to_payload_base(page.payload(), entry.seq),
+                ..entry
+            };
             match leaf_compact::try_write_entry(page.payload_mut(), i, unit_idx, &entry) {
                 leaf_compact::WriteEntryOutcome::Written => {}
                 leaf_compact::WriteEntryOutcome::AdoptedBase { new_base } => {
@@ -688,6 +693,91 @@ mod tests {
             assert_eq!(p.header().unwrap().page_type, PageType::PagedIndex);
             assert_eq!(page_level(&p).unwrap(), lv);
         }
+    }
+
+    /// The newest seq a leaf can hold next to `oldest` without saturating.
+    const SPAN: u64 = u32::MAX as u64 - 1;
+
+    /// nvme-box 2026-10-15: a leaf whose oldest live LBA kept seq 169,713
+    /// took a write at seq 4,295,437,727 (the LV2 append seq had just
+    /// passed 2^32) and failed with "seq range spans >4G", poisoning the
+    /// persistence subsystem. The write must land: new and in-range seqs
+    /// exact, the too-old one raised to the saturated base, nothing else
+    /// touched.
+    #[test]
+    fn leaf_seq_span_past_u32_saturates_instead_of_failing() {
+        let mut p = mk_leaf();
+        let old = v(0x01).with_seq(169_713);
+        let mid = v(0x02).with_seq(4_000_000_000);
+        let new = v(0x03).with_seq(4_295_437_727);
+        leaf_set(&mut p, 60, &old).unwrap();
+        leaf_set(&mut p, 61, &mid).unwrap();
+        let clamps_before = crate::paged::leaf_compact::leaf_unit_stats().seq_clamps;
+        leaf_set(&mut p, 62, &new).expect("a >4G seq span must saturate, not fail");
+        assert!(crate::paged::leaf_compact::leaf_unit_stats().seq_clamps > clamps_before);
+
+        assert_eq!(leaf_value_at(&p, 62).unwrap(), Some(new), "the new write is exact");
+        assert_eq!(leaf_value_at(&p, 61).unwrap(), Some(mid), "an in-range seq is exact");
+        let floor = new.seq() - SPAN;
+        let raised = leaf_value_at(&p, 60).unwrap().unwrap();
+        assert_eq!(raised.seq(), floor, "the too-old seq is stored as the base");
+        assert!(raised.seq() > old.seq() && raised.seq() < mid.seq());
+        assert_eq!(raised, old.with_seq(floor), "only the seq moved");
+        assert_eq!(leaf_entry_count(&p), 3);
+    }
+
+    /// The saturated slot is an ordinary slot afterwards: overwriting it
+    /// stores the new seq exactly, and a further 4G of seqs saturates again.
+    #[test]
+    fn leaf_saturated_slot_overwrites_exactly_and_resaturates() {
+        let mut p = mk_leaf();
+        leaf_set(&mut p, 0, &v(0x01).with_seq(10)).unwrap();
+        leaf_set(&mut p, 1, &v(0x02).with_seq(10 + 2 * SPAN)).unwrap();
+        assert_eq!(leaf_value_at(&p, 0).unwrap().unwrap().seq(), 10 + SPAN);
+        let fresh = v(0x04).with_seq(10 + 2 * SPAN + 7);
+        leaf_set(&mut p, 0, &fresh).unwrap();
+        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(fresh));
+        let later = v(0x05).with_seq(10 + 4 * SPAN);
+        leaf_set(&mut p, 2, &later).unwrap();
+        assert_eq!(leaf_value_at(&p, 2).unwrap(), Some(later));
+        for slot in [0, 1] {
+            assert_eq!(
+                leaf_value_at(&p, slot).unwrap().unwrap().seq(),
+                later.seq() - SPAN,
+                "slot {slot} re-saturated to the new base"
+            );
+        }
+    }
+
+    /// An incoming seq that is itself ≥ 4G behind the leaf's newest (an
+    /// observed-seq remap of ancient data) is stored as the saturated base.
+    #[test]
+    fn leaf_ancient_incoming_seq_is_stored_at_the_saturated_base() {
+        let mut p = mk_leaf();
+        let newest = v(0x02).with_seq(3 * SPAN);
+        leaf_set(&mut p, 9, &newest).unwrap();
+        let ancient = v(0x01).with_seq(5);
+        leaf_set(&mut p, 10, &ancient).expect("an ancient incoming seq must not fail the leaf");
+        assert_eq!(leaf_value_at(&p, 10).unwrap(), Some(ancient.with_seq(2 * SPAN)));
+        assert_eq!(leaf_value_at(&p, 9).unwrap(), Some(newest));
+    }
+
+    /// The whole-leaf encoder saturates the same way (release builds used
+    /// to leave the overflowing slot's bytes unwritten).
+    #[test]
+    fn leaf_encode_saturates_a_seq_span_past_u32() {
+        let mut bitmap = [0u8; LEAF_BITMAP_BYTES];
+        let mut values = [[0u8; LEAF_VALUE_SIZE]; LEAF_ENTRY_COUNT];
+        let old = v(0x01).with_seq(1);
+        let new = v(0x02).with_seq(1 << 33);
+        for (slot, value) in [(3usize, old), (4usize, new)] {
+            bitmap[slot / 8] |= 1 << (slot % 8);
+            values[slot] = value.0;
+        }
+        let payload = crate::paged::leaf_compact::encode(&bitmap, &values);
+        let decoded = |slot| L2pValue(crate::paged::leaf_compact::payload_decode_at(&payload, slot));
+        assert_eq!(decoded(4), new);
+        assert_eq!(decoded(3), old.with_seq(new.seq() - SPAN));
     }
 
     #[test]
