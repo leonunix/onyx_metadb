@@ -176,7 +176,6 @@ impl Db {
             0xDEAD_BEEF_CAFE_F00D,
             0x1234_5678_ABCD_EF01,
             dedup_shards as usize,
-            cfg.dedup_drainer_enabled,
         )?);
         manifest.body_version = manifest_body_version;
         let refcount_count = refcount_roots.len();
@@ -184,28 +183,16 @@ impl Db {
         // Fresh database: no flush has happened yet, every shard's
         // durable_seq is 0 (matches the empty `checkpoint_lsn`).
         manifest.refcount_durable_seq = vec![0; refcount_count].into_boxed_slice();
-        // v27: a fresh database has no un-condensed delta-run segments. When
-        // persist is enabled, RESERVE each shard's STABLE directory head now
-        // (empty directory) and upgrade to v27, so every later append rewrites an
-        // already-durable head in place (closing the first-append orphan window).
-        // Persist-off keeps all-`NULL_PAGE` heads at v26 (byte-identical).
+        // v27: a fresh database has no delta-run segments (all-NULL heads).
+        // Persist-on writes v27 so the first append's COW directory head has a
+        // manifest field to land in; persist-off stays v26 (byte-identical).
         if cfg.rc_delta_run_persist_enabled {
             manifest.body_version = manifest
                 .body_version
                 .max(crate::manifest::DELTA_RUN_MANIFEST_BODY_VERSION);
-            let mut heads = Vec::with_capacity(refcount_count);
-            for shard in &refcount_shards {
-                let head = shard
-                    .rc
-                    .reserve_segment_directory()?
-                    .expect("a fresh rc shard has no reserved directory head");
-                heads.push(head);
-            }
-            manifest.refcount_delta_run_heads = heads.into_boxed_slice();
-        } else {
-            manifest.refcount_delta_run_heads =
-                vec![crate::types::NULL_PAGE; refcount_count].into_boxed_slice();
         }
+        manifest.refcount_delta_run_heads =
+            vec![crate::types::NULL_PAGE; refcount_count].into_boxed_slice();
         manifest.dedup_shards = dedup_shards;
         // dedup_index: cuckoo meta page id stored under the legacy
         // `dedup_index_shard_heads` slot, single-element box for
@@ -262,8 +249,6 @@ impl Db {
         let mut volumes = HashMap::with_capacity(1);
         volumes.insert(BOOTSTRAP_VOLUME_ORD, volume_zero);
 
-        let drainer_cfg = cfg.clone();
-        let metrics_for_drainers = metrics.clone();
         let page_store_for_writeback = page_store.clone();
         let metrics_for_writeback = metrics.clone();
         let writeback_enabled = cfg.l2p_writeback_enabled;
@@ -395,12 +380,8 @@ impl Db {
             lifecycle_journal,
             pending_sync_tasks: Mutex::new(Vec::new()),
         };
-        // The refcount fold is inline + per-BFG-slot (no background rc
-        // drainer to spawn — see `refcount::shard`).
-        // Spawn the async dedup-index drainers (no-op when
-        // `dedup_drainer_enabled = false`). Fresh DB → no replay.
-        db.dedup_index
-            .attach_drainers(&drainer_cfg, metrics_for_drainers.clone());
+        // The refcount fold is inline + per-BFG-slot and dedup mutations are
+        // drained by the sync cycle: no background drainers to spawn.
         // Spawn the L2P streaming writeback worker. Default-on; the
         // config toggle disables it for benchmarking / debugging
         // checkpoint behaviour without it.
@@ -663,14 +644,13 @@ impl Db {
         )?;
         let rc_shard_count = refcount_shards.len();
         // v27 (delta-run persist): reconcile each shard's segment directory.
-        // Persist-on: LOAD shards that already have a directory (populating their
-        // descriptors + framing cache and returning the real segment count) and
-        // RESERVE a stable empty head for shards that have none yet (fresh DB, or
-        // persist just enabled on a v26 DB). Persist-off: only read the counts to
-        // decide whether to refuse. A stable reserved head is non-NULL even when
-        // its directory is empty, so guard/condense decisions key on the count.
+        // Persist-on: LOAD shards that have a directory (descriptors + chain
+        // cache, returning the segment count); an empty directory is a NULL
+        // head. Persist-off: only read the counts to decide whether to refuse.
+        // (Older databases may carry a reserved non-NULL head over an EMPTY
+        // directory; it loads as zero segments and is superseded by the next
+        // rewrite.)
         let mut uncondensed_segment_count = 0usize;
-        let mut reserved_any = false;
         if cfg.rc_delta_run_persist_enabled {
             for (s_idx, shard) in refcount_shards.iter().enumerate() {
                 let head = manifest
@@ -680,10 +660,13 @@ impl Db {
                     .unwrap_or(crate::types::NULL_PAGE);
                 if head != crate::types::NULL_PAGE {
                     uncondensed_segment_count += shard.rc.load_segments_from_directory(head)?;
-                } else if shard.rc.reserve_segment_directory()?.is_some() {
-                    reserved_any = true;
                 }
             }
+            // The first persist commit must be able to encode the heads array
+            // (persist just enabled on a v26 DB upgrades lazily here).
+            manifest.body_version = manifest
+                .body_version
+                .max(crate::manifest::DELTA_RUN_MANIFEST_BODY_VERSION);
         } else {
             for &head in manifest.refcount_delta_run_heads.iter() {
                 if head != crate::types::NULL_PAGE {
@@ -707,22 +690,6 @@ impl Db {
         // Persist-on with un-condensed segments: fold them into the base at open
         // (before the post-replay force-fold), then commit the emptied directories.
         let condense_on_open_needed = has_uncondensed_segments;
-        // If we reserved any stable head this open (fresh persist-on DB, or persist
-        // just enabled on a v26 DB), commit the reserved heads NOW — before any
-        // checkpoint can append — so every later append rewrites an already-durable
-        // head in place. Self-contained + idempotent (a crash before it re-reserves
-        // on the next open).
-        if reserved_any {
-            manifest.body_version = manifest
-                .body_version
-                .max(crate::manifest::DELTA_RUN_MANIFEST_BODY_VERSION);
-            manifest.refcount_delta_run_heads = refcount_shards
-                .iter()
-                .map(|shard| shard.rc.durable_segment_dir_head())
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            manifest_store.commit(&mut manifest)?;
-        }
         let dedup_index_meta_pid: PageId = manifest
             .dedup_index_shard_heads
             .first()
@@ -741,7 +708,6 @@ impl Db {
                 manifest.dedup_migration_old_head,
                 cfg.dedup_l1_cache_entries,
                 manifest.dedup_shards as usize,
-                cfg.dedup_drainer_enabled,
             )?)
         } else {
             Arc::new(crate::dedup::DedupIndex::open(
@@ -750,7 +716,6 @@ impl Db {
                 dedup_index_meta_pid,
                 cfg.dedup_l1_cache_entries,
                 manifest.dedup_shards as usize,
-                cfg.dedup_drainer_enabled,
             )?)
         };
 
@@ -802,7 +767,40 @@ impl Db {
             let frontier = manifest
                 .page_high_water
                 .max(protected_max.saturating_add(1));
-            if manifest.free_list_head != crate::types::NULL_PAGE {
+            if cfg.device_free_list_scan_on_open {
+                let started = std::time::Instant::now();
+                let scanned =
+                    page_store.scan_free_range(crate::types::FIRST_DATA_PAGE, frontier)?;
+                let scanned_len = scanned.len();
+                let mut free_list = if manifest.free_list_head != crate::types::NULL_PAGE {
+                    load_persisted_free_list(
+                        &page_store,
+                        manifest.free_list_head,
+                        manifest.page_high_water,
+                        frontier,
+                        &protected_pages,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                let persisted_len = free_list.len();
+                free_list.extend(scanned);
+                free_list.sort_unstable();
+                free_list.dedup();
+                free_list.retain(|pid| !protected_pages.contains(pid));
+                let free_list_len = free_list.len();
+                page_store.install_free_list(frontier, free_list);
+                tracing::info!(
+                    page_high_water = manifest.page_high_water,
+                    protected_pages = protected_pages.len(),
+                    frontier,
+                    persisted_len,
+                    scanned_len,
+                    free_list_len,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "metadb device open: free list rebuilt from bitmap + full scan"
+                );
+            } else if manifest.free_list_head != crate::types::NULL_PAGE {
                 // Fast path: the free list was persisted as a bitmap
                 // (`free_list_head`), so load it in O(bitmap pages) instead of a
                 // ~O(meta size) page scan (~75 s → <5 s on a large meta LD). See
@@ -867,6 +865,10 @@ impl Db {
         // in `apply_drop_snapshot_pages` correctly fires SKIP on a page
         // already processed before the crash.
         let mut last_applied = manifest.checkpoint_lsn;
+        // Highest LSN any durable page generation can carry: every shard's
+        // durable_seq, not just their min (`checkpoint_lsn`, the replay floor).
+        // Captured before the post-replay refresh below rewrites them.
+        let durable_frontier = manifest.max_durable_seq();
         let mut lifecycle_max_seq = manifest.lifecycle_replay_seq;
         let mut lifecycle_replayed_anything = false;
         // File: replay only when the segment directory exists (a fresh DB opened
@@ -983,42 +985,52 @@ impl Db {
             // the base BEFORE the force-fold below (which bypasses replay-skip),
             // then free the folded segment pages + old directory AFTER the commit.
             let mut condense_free_pages: Vec<PageId> = Vec::new();
+            let mut condensed_max_lsn: Lsn = 0;
             if condense_on_open_needed {
                 for shard in refcount_shards.iter() {
-                    // condense_for_open keeps the STABLE head (empties the directory
-                    // in place); it returns the folded segments' data pages + any
-                    // trailing directory-continuation framing to free after commit.
-                    condense_free_pages.extend(shard.rc.condense_for_open()?);
+                    // condense_for_open drops the directory (NULL head); it returns
+                    // the folded segments' data pages + the old directory chain to
+                    // free after commit, and the highest generation it stamped.
+                    let (free, max_lsn) = shard.rc.condense_for_open()?;
+                    condense_free_pages.extend(free);
+                    condensed_max_lsn = condensed_max_lsn.max(max_lsn);
                 }
             }
             for shard in refcount_shards.iter() {
                 shard.rc.flush()?;
             }
+            // The LSN frontier this commit records. The replay floor alone is
+            // NOT enough: shards whose durable_seq sat above the floor hold
+            // pages stamped with those higher generations, and condense just
+            // stamped folded base pages with the segments' max `last_lsn`. A
+            // durable_seq rewritten down to the floor would let the new-op
+            // allocator resume below those generations, and the stage-time
+            // replay-skip (`page_lsn >= lsn`) would then silently drop real
+            // deltas of new ops on those pages (rc drift after every reopen).
+            let frontier = last_applied.max(durable_frontier).max(condensed_max_lsn);
 
-            // Cuckoo dedup_index + paged-array dedup_reverse both
-            // write data pages synchronously per op; only their meta
-            // pages need a flush here. Both meta page ids are stable
-            // across opens, so the manifest slots only need to be
-            // re-stamped to the same value (kept for layout
-            // consistency).
-            dedup_index.flush_meta()?;
+            // The dedup index has nothing to flush here: staging is empty at
+            // open (lifecycle replay stages no dedup mutations) and its
+            // durable state is exactly what this manifest already names.
+            // Re-stamp the heads for layout consistency.
             manifest.dedup_index_shard_heads =
                 vec![vec![dedup_index.meta_page_id()].into_boxed_slice()].into_boxed_slice();
 
             // Post-replay manifest refresh: everything ≤ `last_applied`
             // has just been re-applied and is durable as soon as
-            // `manifest_store.commit` below succeeds. The per-shard
-            // atomics aren't bumped on the recovery path, so override
-            // with `last_applied` so the v11 invariant
+            // `manifest_store.commit` below succeeds (no LSN in
+            // `(last_applied, frontier]` will ever be issued again). The
+            // per-shard atomics aren't bumped on the recovery path, so
+            // override with `frontier` so the v11 invariant
             // `min(durable_seq[]) == checkpoint_lsn` holds.
             refresh_manifest_entries(
                 &mut manifest,
                 &sorted,
                 &l2p_guards,
                 &refcount_shards,
-                Some(last_applied),
+                Some(frontier),
             )?;
-            manifest.checkpoint_lsn = last_applied;
+            manifest.checkpoint_lsn = frontier;
             // lifecycle replay: stamp the lifecycle replay watermark alongside
             // `checkpoint_lsn` so any lifecycle records we just folded
             // in are now "covered" by the durable manifest. Without
@@ -1027,9 +1039,15 @@ impl Db {
             // generation guards) but would also synthesise fresh LSNs
             // that overlap with later WAL traffic.
             manifest.lifecycle_replay_seq = lifecycle_max_seq;
+            stage_cold_commit_restart_free(
+                &mut manifest_store,
+                &l2p_guards,
+                &refcount_shards,
+                &condense_free_pages,
+            );
             manifest_store.commit(&mut manifest)?;
-            commit_l2p_checkpoint(&mut l2p_guards, last_applied.max(1) + 1)?;
-            commit_refcount_checkpoint(&refcount_shards, last_applied.max(1) + 1)?;
+            commit_l2p_checkpoint(&mut l2p_guards, frontier.max(1) + 1)?;
+            commit_refcount_checkpoint(&refcount_shards, frontier.max(1) + 1)?;
             // v27 (S3): the manifest recording the emptied directory heads +
             // folded base is durable — free the condensed segment data pages + old
             // directory framing. A crash before this point re-condenses (segments
@@ -1186,12 +1204,12 @@ impl Db {
         // un-bumped `last_applied` as a durable_seq override / reclaim
         // generation) and BEFORE the dedup lanes, `lsn_alloc`,
         // `last_applied_lsn`, and `bfg.record_lsn` (all seeded from the
-        // bumped value). In the replayed path the post-replay commit set
-        // every shard's durable_seq to `last_applied`, so the frontier
-        // equals `last_applied` and the bump is a no-op; it only acts on the
-        // skipped-journal path where the durable manifest already carries
-        // uneven per-shard durable_seq above the floor. Pure function of the
-        // durable manifest ⇒ idempotent across reopens.
+        // bumped value). In the replayed path the post-replay commit already
+        // recorded the frontier as every shard's durable_seq (it captures the
+        // pre-refresh `max(durable_seq)` and condense's stamped generations
+        // first), so the bump lands on that frontier; on the skipped-journal
+        // path it reads the uneven per-shard durable_seq directly. Pure
+        // function of the durable manifest ⇒ idempotent across reopens.
         last_applied = last_applied.max(manifest.max_durable_seq());
         let lsn_alloc = LsnAllocator::new(last_applied + 1);
 
@@ -1199,8 +1217,6 @@ impl Db {
         let manifest_dedup_shards = manifest.dedup_shards as usize;
         let manifest_checkpoint_bfg = manifest.checkpoint_bfg;
         let manifest_buffer_applied_watermark = manifest.last_processed_buffer_seq;
-        let drainer_cfg = cfg.clone();
-        let metrics_for_drainers = metrics.clone();
         let page_store_for_writeback = page_store.clone();
         let metrics_for_writeback = metrics.clone();
         let writeback_enabled = cfg.l2p_writeback_enabled;
@@ -1352,13 +1368,8 @@ impl Db {
         // even on a clean open with no commits yet.
         db.bfg.record_lsn(db.bfg.open_bfg(), last_applied);
         db.recompute_all_snap_infos();
-        // The refcount fold is inline + per-BFG-slot (no background rc
-        // drainer — see `refcount::shard`).
-        // Spawn the async dedup-index drainers AFTER replay (so they
-        // never observe mid-replay state). No-op when
-        // `dedup_drainer_enabled = false`.
-        db.dedup_index
-            .attach_drainers(&drainer_cfg, metrics_for_drainers.clone());
+        // The refcount fold is inline + per-BFG-slot and dedup mutations are
+        // drained by the sync cycle: no background drainers to spawn.
         // Spawn the L2P streaming writeback worker. Same as create:
         // default-on. Started AFTER WAL replay so it doesn't observe
         // mid-replay state.

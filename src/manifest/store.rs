@@ -35,6 +35,10 @@ pub struct ManifestStore {
     /// reserve. Empty on the file path (the bitmap is device-only) and until the
     /// first device commit.
     slot_free_list_run: [Vec<PageId>; 2],
+    /// Pids the next commit's manifest does not reference and no restart
+    /// needs (set by the checkpoint via [`Self::stage_free_after_restart`],
+    /// consumed by [`Self::prepare_commit`]): persisted as free with it.
+    next_commit_restart_free: Vec<PageId>,
     faults: Arc<FaultController>,
 }
 
@@ -213,6 +217,7 @@ impl ManifestStore {
             slot_volume_chain: [Vec::new(), Vec::new()],
             slot_snapshot_chain: [Vec::new(), Vec::new()],
             slot_free_list_run: [Vec::new(), Vec::new()],
+            next_commit_restart_free: Vec::new(),
             faults,
         };
         // Seed BOTH slots' chains so the next commit (to the OTHER slot) reuses
@@ -271,6 +276,7 @@ impl ManifestStore {
             slot_volume_chain: [Vec::new(), Vec::new()],
             slot_snapshot_chain: [Vec::new(), Vec::new()],
             slot_free_list_run: [Vec::new(), Vec::new()],
+            next_commit_restart_free: Vec::new(),
             faults,
         };
         let mut empty = Manifest::empty();
@@ -297,6 +303,14 @@ impl ManifestStore {
                 .unwrap_or_default();
         self.slot_free_list_run[idx] =
             catalog::free_list_run_pids(&self.page_store, free_list_head).unwrap_or_default();
+    }
+
+    /// Pids the next [`Self::prepare_commit`]'s manifest does not reference
+    /// and no restart needs — superseded by it (freed only once it is durable)
+    /// or reserved unused by an allocation pool. Recorded free in its
+    /// persisted bitmap so a crash right after the publish leaks none of them.
+    pub(crate) fn stage_free_after_restart(&mut self, pids: Vec<PageId>) {
+        self.next_commit_restart_free = pids;
     }
 
     /// Current in-memory sequence number; bumped by each successful
@@ -420,15 +434,16 @@ impl ManifestStore {
                 let fresh = self.page_store.allocate_frontier_pages(new_cap)?;
                 (fresh, existing)
             };
-            // Consistent snapshot of the free list as of this commit. Pages the
-            // flush reclaims AFTER commit (the post-commit inline/async reclaim
-            // pass, which cannot run before the manifest is durable) are not in
-            // this bitmap — they stay in the running free list and are captured
-            // by the next commit's bitmap. The bitmap is therefore a SAFE
-            // (never marks a used page free) but possibly-conservative snapshot;
-            // a crash in that narrow window Free-stamps those pages on disk but
-            // leaves them unlisted until a future flush re-persists them.
-            let (h2, bitmap) = self.page_store.snapshot_free_bitmap_and_high_water();
+            // Snapshot of the free list as of this commit, plus every page
+            // awaiting reclaim and the pids this manifest supersedes (freed only
+            // after it is durable): reusable after any restart, and never
+            // referenced by this manifest, so a crash after the publish loses
+            // none of them (see `snapshot_persistable_free_bitmap`).
+            let mut superseded = std::mem::take(&mut self.next_commit_restart_free);
+            superseded.extend(vol_free.iter().chain(&snap_free).chain(&fl_free).copied());
+            let (h2, bitmap) = self
+                .page_store
+                .snapshot_persistable_free_bitmap(&superseded);
             debug_assert_eq!(bitmap.len(), catalog::free_list_bitmap_len(h2));
             let fl_sealed = catalog::seal_free_list_run(&fl_run, &bitmap, generation)?;
             (fl_run, fl_sealed, fl_free, h2)

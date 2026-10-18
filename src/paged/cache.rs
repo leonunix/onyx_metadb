@@ -110,6 +110,11 @@ pub struct PageBuf {
     page_store: Arc<PageStore>,
     page_cache: Arc<PageCache>,
     alloc_pool: Vec<PageId>,
+    /// Every allocation batch taken since the last [`Self::begin_batch_window`]
+    /// (the checkpoint sample). Outside the tree lock so the checkpoint can
+    /// read it at manifest time: those pages feed only post-sample COWs, which
+    /// the manifest being written never references.
+    batch_log: Arc<parking_lot::Mutex<Vec<PageId>>>,
     pages: PageIdMap<Slot>,
     read_overlay_shards: Vec<Arc<ReadOverlayShard>>,
     read_overlay_updates: PageIdSet,
@@ -141,6 +146,7 @@ impl PageBuf {
             page_store,
             page_cache,
             alloc_pool: Vec::new(),
+            batch_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
             pages: PageIdMap::default(),
             read_overlay_shards: ReadOverlay::empty_shards(),
             read_overlay_updates: PageIdSet::default(),
@@ -248,6 +254,7 @@ impl PageBuf {
             pid
         } else {
             self.alloc_pool = self.page_store.allocate_batch(LOCAL_ALLOC_RUN_PAGES)?;
+            self.batch_log.lock().extend_from_slice(&self.alloc_pool);
             self.alloc_pool.pop().ok_or_else(|| {
                 MetaDbError::Corruption("paged page allocator returned an empty batch".into())
             })?
@@ -281,9 +288,15 @@ impl PageBuf {
         Ok(count)
     }
 
-    #[cfg(test)]
     pub(crate) fn unused_allocation_ids(&self) -> Vec<PageId> {
         self.alloc_pool.clone()
+    }
+
+    /// Start a new batch window (the caller holds the tree exclusively, so no
+    /// batch can straddle it) and hand out the log it fills.
+    pub(crate) fn begin_batch_window(&self) -> Arc<parking_lot::Mutex<Vec<PageId>>> {
+        self.batch_log.lock().clear();
+        self.batch_log.clone()
     }
 
     /// Underlying page store handle.

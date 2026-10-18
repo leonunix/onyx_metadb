@@ -111,7 +111,6 @@ fn terminal_reclaim_persists_freed_pages_across_device_reopen() {
     cfg.bfg_timeout_ms = 60_000;
     cfg.lineage_gc_enabled = false;
     cfg.livelist_condense_min_segments = 0;
-    cfg.dedup_drainer_enabled = false;
     cfg.l2p_writeback_enabled = false;
     cfg.reclaim_orphans_on_open = false;
 
@@ -194,7 +193,6 @@ fn terminal_reclaim_persists_unused_l2p_allocation_batch_across_device_reopen() 
     cfg.bfg_timeout_ms = 60_000;
     cfg.lineage_gc_enabled = false;
     cfg.livelist_condense_min_segments = 0;
-    cfg.dedup_drainer_enabled = false;
     cfg.l2p_writeback_enabled = false;
     cfg.reclaim_orphans_on_open = false;
 

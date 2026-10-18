@@ -290,13 +290,13 @@ fn round_trip_via_open() {
         let page_store = Arc::new(PageStore::create(&path).unwrap());
         let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
         let a = PagedRefcountArray::create(page_store.clone(), page_cache).unwrap();
-        meta_page_id = a.meta_page_id();
         a.apply_deltas(vec![
             (10, pending(3, 100)),
             ((ENTRIES_PER_PAGE * 2 + 5) as Pba, pending(7, 200)),
         ])
         .unwrap();
         a.flush_meta().unwrap();
+        meta_page_id = a.meta_page_id();
     }
     // Reopen
     let page_store = Arc::new(PageStore::open(&path).unwrap());
@@ -354,31 +354,31 @@ fn iter_live_skips_zero_slots() {
 }
 
 #[test]
-fn page_idx_beyond_one_meta_page_chains_a_continuation() {
-    // Forcing a page_idx past the head meta capacity must extend
-    // the chain instead of failing.
+fn page_idx_beyond_the_map_root_grows_a_level() {
+    // A page_idx past the root's fan-out must grow the map a level instead of
+    // failing, and still round-trip.
     let (_dir, a) = make_array();
-    let head_cap = paged_meta::head_capacity(0);
-    let big_pba = ((head_cap + 1) * ENTRIES_PER_PAGE) as Pba;
+    let big_pba = ((crate::page_map::ROOT_FANOUT + 1) * ENTRIES_PER_PAGE) as Pba;
     a.apply_deltas(vec![(big_pba, pending(1, 1))]).unwrap();
     a.flush_meta().unwrap();
-    // Chain should now have at least 2 meta pages.
-    assert!(a.inner.lock().meta_chain.len() >= 2);
     assert_eq!(a.get(big_pba).unwrap().rc, 1);
+    let reopened =
+        PagedRefcountArray::open(a.page_store.clone(), a.page_cache.clone(), a.meta_page_id())
+            .unwrap();
+    assert_eq!(reopened.get(big_pba).unwrap().rc, 1);
 }
 
 #[test]
-fn referenced_page_ids_include_meta_chain_and_non_hole_data_pages() {
+fn referenced_page_ids_include_map_and_non_hole_data_pages() {
     let (_dir, a) = make_array();
-    let head_cap = paged_meta::head_capacity(0);
-    let pbas = [7, ((head_cap + 1) * ENTRIES_PER_PAGE + 3) as Pba];
+    let pbas = [7, ((crate::page_map::ROOT_FANOUT + 1) * ENTRIES_PER_PAGE + 3) as Pba];
     a.apply_deltas(pbas.into_iter().map(|pba| (pba, pending(1, 1))).collect())
         .unwrap();
     a.flush_meta().unwrap();
 
     let inner = a.inner.lock();
     let mut expected: std::collections::HashSet<PageId> =
-        inner.meta_chain.iter().copied().collect();
+        inner.map.referenced_pids().into_iter().collect();
     expected.extend(inner.page_table.iter().copied().filter(|pid| *pid != 0));
     drop(inner);
 
@@ -388,6 +388,65 @@ fn referenced_page_ids_include_meta_chain_and_non_hole_data_pages() {
             .into_iter()
             .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_fold_never_rewrites_a_published_page() {
+    let (_dir, a) = make_array();
+    a.apply_deltas(vec![(7, pending(1, 1)), (900, pending(2, 2))]).unwrap();
+    a.flush_meta().unwrap();
+    let root = a.meta_page_id();
+    a.published(root);
+    let published: std::collections::HashSet<PageId> =
+        PagedRefcountArray::referenced_page_ids(&a.page_store, root)
+            .unwrap()
+            .into_iter()
+            .collect();
+
+    let staged = a
+        .stage_deltas_in_memory(vec![(7, pending(1, 3)), (900, pending(-1, 4))], false)
+        .unwrap();
+    for page in &staged.pages {
+        assert!(!published.contains(&page.page_id), "fold rewrote published pid");
+        assert!(published.contains(&page.replaced), "COW names the replaced pid");
+    }
+    a.write_staged_pages(&staged).unwrap();
+    let map = a.build_map().unwrap().expect("table changed");
+    for (pid, _) in map.sealed() {
+        assert!(!published.contains(pid), "map rewrote a published node");
+    }
+    // The published root still reads the pre-fold ledger.
+    let old = PagedRefcountArray::open(a.page_store.clone(), a.page_cache.clone(), root).unwrap();
+    assert_eq!(old.get(7).unwrap().rc, 1);
+    assert_eq!(old.get(900).unwrap().rc, 2);
+
+    a.page_store.write_sealed_page_runs(map.sealed().to_vec()).unwrap();
+    a.install_map(map);
+    let new_root = a.meta_page_id();
+    let released: std::collections::HashSet<PageId> =
+        a.published(new_root).into_iter().collect();
+    assert!(!released.is_empty());
+    assert!(released.is_subset(&published), "only published pids are released");
+    let new = PagedRefcountArray::open(a.page_store.clone(), a.page_cache.clone(), new_root)
+        .unwrap();
+    assert_eq!(new.get(7).unwrap().rc, 2);
+    assert_eq!(new.get(900).unwrap().rc, 1);
+}
+
+#[test]
+fn abort_of_a_cow_fold_restores_the_published_page() {
+    let (_dir, a) = make_array();
+    a.apply_deltas(vec![(7, pending(1, 1))]).unwrap();
+    a.flush_meta().unwrap();
+    a.published(a.meta_page_id());
+    let before = a.inner.lock().page_table.clone();
+    let staged = a
+        .stage_deltas_in_memory(vec![(7, pending(4, 3))], false)
+        .unwrap();
+    assert_eq!(a.get(7).unwrap().rc, 5);
+    a.abort_staged_deltas(&staged, 0);
+    assert_eq!(a.inner.lock().page_table, before);
+    assert_eq!(a.get(7).unwrap().rc, 1);
 }
 
 #[test]

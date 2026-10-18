@@ -261,11 +261,11 @@ fn round_trip_via_open() {
         let page_store = Arc::new(PageStore::create(&path).unwrap());
         let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
         let c = CuckooHash::create(page_store.clone(), page_cache, 32, 0xAAAA, 0xBBBB).unwrap();
-        meta_page_id = c.meta_page_id();
         for i in 0..40u8 {
             c.put(h(i), dv(i), (100 + i as u64) as Lsn).unwrap();
         }
-        c.flush_meta().unwrap();
+        c.write_map_standalone().unwrap();
+        meta_page_id = c.meta_page_id();
     }
     let page_store = Arc::new(PageStore::open(&path).unwrap());
     let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
@@ -291,19 +291,139 @@ fn bucket_count_zero_rejected() {
 }
 
 #[test]
-fn bucket_count_past_one_meta_page_chains_a_continuation() {
-    // Pick a bucket count whose page_table needs > one head meta
-    // page. The chain must extend instead of erroring out.
+fn large_table_round_trips_through_a_multi_level_map() {
+    // A modulus whose page table needs more than one map level.
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("pages");
     let page_store = Arc::new(PageStore::create(&path).unwrap());
     let page_cache = Arc::new(PageCache::new(page_store.clone(), 8 * 1024 * 1024));
-    let head_cap = paged_meta::head_capacity(HEAD_EXTRA_BYTES);
-    let big_buckets = ((head_cap + 5) * BUCKETS_PER_PAGE) as u64;
-    let cuckoo = CuckooHash::create(page_store, page_cache, big_buckets, 1, 2).unwrap();
-    // Force a meta flush so the chain is materialised on disk.
-    cuckoo.flush_meta().unwrap();
-    assert!(cuckoo.inner.lock().meta_chain.len() >= 2);
+    let big_buckets = ((crate::page_map::ROOT_FANOUT + 5) * BUCKETS_PER_PAGE) as u64;
+    let cuckoo = CuckooHash::create(page_store.clone(), page_cache.clone(), big_buckets, 1, 2).unwrap();
+    for i in 0..300u64 {
+        cuckoo.put(h64(i), dv64(i), 100 + i).unwrap();
+    }
+    cuckoo.write_map_standalone().unwrap();
+    let root = cuckoo.meta_page_id();
+    drop(cuckoo);
+    let reopened = CuckooHash::open(page_store, page_cache, root).unwrap();
+    for i in 0..300u64 {
+        assert_eq!(reopened.get(&h64(i)).unwrap(), Some(dv64(i)));
+    }
+}
+
+#[test]
+fn legacy_meta_chain_opens_and_migrates_to_a_map() {
+    // A table written by a pre-page-map binary: data pages + a linked meta
+    // chain at a stable head. Open must read it; the first map write must
+    // supersede the chain.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pages");
+    let page_store = Arc::new(PageStore::create(&path).unwrap());
+    let page_cache = Arc::new(PageCache::new(page_store.clone(), 8 * 1024 * 1024));
+    let c = CuckooHash::create(page_store.clone(), page_cache.clone(), 200, 5, 6).unwrap();
+    for i in 0..50u64 {
+        c.put(h64(i), dv64(i), 100 + i).unwrap();
+    }
+    let table = c.inner.lock().page_table.clone();
+    let head = page_store.allocate().unwrap();
+    let mut head_extra = [0u8; HEAD_EXTRA_BYTES];
+    head_extra[0..8].copy_from_slice(&200u64.to_le_bytes());
+    head_extra[8..16].copy_from_slice(&5u64.to_le_bytes());
+    head_extra[16..24].copy_from_slice(&6u64.to_le_bytes());
+    let chain = paged_meta::write_chain(
+        &page_store,
+        &page_cache,
+        PageType::CuckooData,
+        META_KEY_COUNT_MARKER,
+        &head_extra,
+        &table,
+        &[head],
+        0,
+    )
+    .unwrap();
+    assert_eq!(chain[0], head);
+    drop(c);
+
+    let legacy = CuckooHash::open(page_store.clone(), page_cache.clone(), head).unwrap();
+    assert_eq!(legacy.meta_page_id(), head, "manifest still names the chain");
+    assert!(legacy.map_needs_write());
+    for i in 0..50u64 {
+        assert_eq!(legacy.get(&h64(i)).unwrap(), Some(dv64(i)));
+    }
+    let ckpt = legacy
+        .build_checkpoint(legacy.txn().finish(1).unwrap(), 1)
+        .unwrap();
+    let mut sealed = Vec::new();
+    ckpt.append_sealed_pages(&mut sealed);
+    page_store.write_sealed_page_runs(sealed).unwrap();
+    let root = ckpt.root();
+    let freed = legacy.install_checkpoint(ckpt);
+    assert!(freed.contains(&head), "legacy chain superseded by the map");
+    assert_eq!(legacy.meta_page_id(), root);
+    drop(legacy);
+    let migrated = CuckooHash::open(page_store, page_cache, root).unwrap();
+    for i in 0..50u64 {
+        assert_eq!(migrated.get(&h64(i)).unwrap(), Some(dv64(i)));
+    }
+}
+
+#[test]
+fn txn_writes_only_fresh_pids_and_installs_after() {
+    let (_d, c) = make_index(256);
+    for i in 0..60u64 {
+        c.put(h64(i), dv64(i), 100 + i).unwrap();
+    }
+    c.write_map_standalone().unwrap();
+    let published: std::collections::HashSet<PageId> =
+        c.referenced_page_ids().into_iter().collect();
+    let mut txn = c.txn();
+    for i in 0..60u64 {
+        if i % 2 == 0 {
+            assert!(txn.delete(&h64(i)).unwrap());
+        } else {
+            assert!(txn.put(h64(i), dv64(i + 1000)).unwrap());
+        }
+    }
+    let set = txn.finish(500).unwrap();
+    let ckpt = c.build_checkpoint(set, 500).unwrap();
+    let mut sealed = Vec::new();
+    ckpt.append_sealed_pages(&mut sealed);
+    for (pid, _) in &sealed {
+        assert!(!published.contains(pid));
+    }
+    // Before install, readers still see the published state.
+    assert_eq!(c.get(&h64(0)).unwrap(), Some(dv64(0)));
+    assert_eq!(c.get(&h64(1)).unwrap(), Some(dv64(1)));
+    c.page_store.write_sealed_page_runs(sealed).unwrap();
+    let freed = c.install_checkpoint(ckpt);
+    for pid in &freed {
+        assert!(published.contains(pid), "only published pids are superseded");
+    }
+    assert_eq!(c.get(&h64(0)).unwrap(), None);
+    assert_eq!(c.get(&h64(1)).unwrap(), Some(dv64(1001)));
+    assert_eq!(c.recount().unwrap(), 30);
+}
+
+#[test]
+fn saturated_txn_put_rolls_back_the_chain() {
+    let (_d, c) = make_index(1);
+    let mut placed = 0u64;
+    let mut txn = c.txn();
+    for i in 0..400u64 {
+        if txn.put(h64(i), dv64(i)).unwrap() {
+            placed += 1;
+        }
+    }
+    assert_eq!(placed as usize, SLOTS_PER_PAGE);
+    // Every placed entry is still readable inside the txn: a failed chain
+    // left no victim displaced.
+    let mut found = 0u64;
+    for i in 0..400u64 {
+        if txn.get(&h64(i)).unwrap().is_some() {
+            found += 1;
+        }
+    }
+    assert_eq!(found, placed);
 }
 
 #[test]
@@ -622,7 +742,7 @@ fn referenced_page_ids_returns_distinct_pages() {
         hash.copy_from_slice(&i.to_be_bytes());
         c.put(hash, dv((i & 0xff) as u8), 100 + i).unwrap();
     }
-    c.flush_meta().unwrap();
+    c.write_map_standalone().unwrap();
 
     let ids = c.referenced_page_ids();
     let mut deduped = ids.clone();
@@ -636,7 +756,7 @@ fn referenced_page_ids_returns_distinct_pages() {
     assert_eq!(
         ids.iter().filter(|&&p| p == c.meta_page_id()).count(),
         1,
-        "the stable meta head page id must appear exactly once",
+        "the map root must appear exactly once",
     );
 }
 

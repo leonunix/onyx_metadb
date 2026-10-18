@@ -45,6 +45,12 @@ impl PageStore {
         self.free_list_pages.load(Ordering::Relaxed)
     }
 
+    /// Whether `pid` is currently on the free list.
+    pub(crate) fn is_on_free_list(&self, pid: PageId) -> bool {
+        let inner = self.inner.lock();
+        (FIRST_DATA_PAGE..inner.high_water).contains(&pid) && free_bitmap_bit(&inner, pid)
+    }
+
     /// Atomically snapshot `(high_water, free_bitmap)` under `inner`. The
     /// bitmap is maintained incrementally by allocation/reclaim, so this copies
     /// one bit per managed page instead of cloning and re-encoding the full
@@ -52,6 +58,33 @@ impl PageStore {
     pub fn snapshot_free_bitmap_and_high_water(&self) -> (u64, Vec<u8>) {
         let inner = self.inner.lock();
         (inner.high_water, inner.free_bitmap.clone())
+    }
+
+    /// The bitmap to PERSIST with a manifest: the free list plus every page
+    /// awaiting reclaim plus `superseded` (the pids the manifest being written
+    /// stops referencing, freed only after it is durable). None of them is
+    /// referenced by that manifest, and after a restart no reader survives to
+    /// pin them, so a reopen from it may reuse them all. Without them a crash
+    /// leaked every deferred page and the whole last checkpoint's superseded
+    /// set (the post-publish frees are invisible to the bitmap written before).
+    ///
+    /// A deferred page reclaimed and re-allocated between the two locks below
+    /// cannot be referenced by the manifest either: its pages are all allocated
+    /// before the snapshot is taken.
+    pub(crate) fn snapshot_persistable_free_bitmap(
+        &self,
+        superseded: &[PageId],
+    ) -> (u64, Vec<u8>) {
+        let deferred: Vec<PageId> = self.deferred_free.lock().keys().copied().collect();
+        let inner = self.inner.lock();
+        let mut bitmap = inner.free_bitmap.clone();
+        for &pid in deferred.iter().chain(superseded) {
+            if (FIRST_DATA_PAGE..inner.high_water).contains(&pid) {
+                let bit = (pid - FIRST_DATA_PAGE) as usize;
+                bitmap[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        (inner.high_water, bitmap)
     }
 
     /// Install a recovered `(high_water, free_list)` directly, bypassing the

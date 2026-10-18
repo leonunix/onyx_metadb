@@ -346,20 +346,16 @@ pub struct RcShard {
     /// `stage_batch` reads base pages without slot locks, then validates this
     /// under `fold_lock.read()` before accepting the matching slot snapshot.
     fold_epoch: AtomicU64,
-    /// v27 (delta-run persist): the **STABLE** head pid of this shard's DURABLE
-    /// segment-directory chain, or [`NULL_PAGE`] when persist is off / the head is
-    /// not yet reserved. Once reserved (at `Db::open`, an empty directory committed
-    /// before any append) it is rewritten IN PLACE on every append/condense and
-    /// NEVER NULLed — condense empties the directory content but keeps the head, so
-    /// a crash-visible append is always reachable from the manifest-recorded head.
-    /// Read into the manifest by `refresh_manifest_entries`; kept in sync with
+    /// v27 (delta-run persist): head pid of this shard's segment-directory chain
+    /// as last published (or installed by a cold condense for the caller's commit
+    /// to publish), or [`NULL_PAGE`] for an empty directory. Every append /
+    /// condense writes a fresh chain (COW, see `segment_dir`). Read into the
+    /// manifest by `refresh_manifest_entries`; kept in sync with
     /// [`Self::segment_dir_chain`] (`== chain[0]`).
     durable_segment_dir_head: AtomicU64,
-    /// v27: cached FRAMING pids of the durable segment-directory chain (head
-    /// first), so an in-place rewrite reuses the head + continuation pids and frees
-    /// only trailing pids (mirrors `paged_meta::build_chain_pages`). Empty when no
-    /// head is reserved. Seeded at open (`directory_chain_pids`), updated after each
-    /// commit. Guarded by its own mutex (touched only on the flush / open path).
+    /// v27: pids of that directory chain (head first) — superseded and freed by
+    /// the next rewrite once its manifest is durable. Seeded at open
+    /// (`directory_chain_pids`). Guarded by its own mutex (flush / open path).
     segment_dir_chain: Mutex<Vec<PageId>>,
     /// v27: merged net + max-lsn of EVERY un-condensed delta-run segment (the
     /// deltas that were appended to disk instead of folded into the base array).
@@ -429,8 +425,6 @@ pub struct RcCheckpoint {
     /// `abort_checkpoint` un-stages the base, rebuilds the overlay from the still-
     /// durable segments, restores the descriptors + slot (pre-manifest only).
     condensed: Option<CondenseState>,
-    snapshot_page_table: Vec<PageId>,
-    snapshot_meta_chain: Vec<PageId>,
 }
 
 /// Rollback + post-commit bookkeeping for a condense checkpoint.
@@ -523,14 +517,6 @@ impl RcCheckpoint {
     /// `page_store.write_sealed_page_runs` + `sync` as L2P.
     pub fn append_sealed_pages(&self, out: &mut Vec<(PageId, Arc<crate::page::Page>)>) {
         self.staged.append_sealed_pages(out);
-    }
-
-    pub(super) fn snapshot_page_table(&self) -> &[PageId] {
-        &self.snapshot_page_table
-    }
-
-    pub(super) fn snapshot_meta_chain(&self) -> &[PageId] {
-        &self.snapshot_meta_chain
     }
 
     /// Number of delta-map entries the fold processed.
@@ -665,48 +651,28 @@ impl RcShard {
         self.array.meta_page_id()
     }
 
-    /// v27: the STABLE head pid of this shard's durable delta-run segment-directory
-    /// chain ([`NULL_PAGE`] when persist is off / the head is not yet reserved).
-    /// Read into the manifest by `refresh_manifest_entries` so a cold-path commit
-    /// carries the current head. Advanced only via [`Self::set_segment_dir_chain`]
-    /// (which keeps it `== chain[0]`).
+    /// v27: head pid of this shard's delta-run segment-directory chain
+    /// ([`NULL_PAGE`] when the directory is empty). Read into the manifest by
+    /// `refresh_manifest_entries` so a cold-path commit carries the current head.
+    /// Advanced only via [`Self::set_segment_dir_chain`] (which keeps it
+    /// `== chain[0]`).
     pub fn durable_segment_dir_head(&self) -> PageId {
         self.durable_segment_dir_head.load(Ordering::Acquire)
     }
 
-    /// v27: snapshot of the cached directory-chain FRAMING pids (head first), for
-    /// an in-place rewrite that reuses the head + continuation pids. Empty when no
-    /// head is reserved.
+    /// v27: snapshot of the directory-chain pids (head first) — the chain the
+    /// next COW rewrite supersedes. Empty for an empty directory.
     pub(crate) fn segment_dir_chain_snapshot(&self) -> Vec<PageId> {
         self.segment_dir_chain.lock().clone()
     }
 
-    /// v27: record the directory-chain framing pids a commit made durable, and
-    /// keep [`Self::durable_segment_dir_head`] (`== chain[0]`) in sync. A crash
-    /// before the commit simply leaves the previous cache; the disk head is the
-    /// authority on reopen.
+    /// v27: record the directory chain a commit published (or a cold condense
+    /// installed, for the caller's commit to publish), keeping
+    /// [`Self::durable_segment_dir_head`] (`== chain[0]`) in sync.
     pub(crate) fn set_segment_dir_chain(&self, chain: Vec<PageId>) {
         let head = chain.first().copied().unwrap_or(NULL_PAGE);
         *self.segment_dir_chain.lock() = chain;
         self.durable_segment_dir_head.store(head, Ordering::Release);
-    }
-
-    /// v27: reserve this shard's stable directory head if it has none yet. Allocates
-    /// one page, writes it as an EMPTY directory (unsynced — the manifest commit
-    /// that records the head syncs it), and caches the head. Returns the reserved
-    /// head pid, or `None` if a head is already reserved. Called at `Db::open` when
-    /// persist is enabled so every later append rewrites an already-durable head in
-    /// place (closing the first-append orphan window).
-    pub(crate) fn reserve_segment_directory(&self) -> Result<Option<PageId>> {
-        if self.durable_segment_dir_head.load(Ordering::Acquire) != NULL_PAGE {
-            return Ok(None);
-        }
-        let (head, sealed) = super::segment_dir::reserve_empty_directory(self.array.page_store(), 0)?;
-        self.array
-            .page_store()
-            .write_sealed_page_runs(vec![sealed])?;
-        self.set_segment_dir_chain(vec![head]);
-        Ok(Some(head))
     }
 
     /// v27: snapshot of the un-condensed segment descriptors (append order,
@@ -1346,8 +1312,6 @@ impl RcShard {
             restore_slot,
             segment: Some(descriptor),
             condensed: None,
-            snapshot_page_table: self.array.page_table_snapshot(),
-            snapshot_meta_chain: self.array.meta_chain_snapshot(),
         })
     }
 
@@ -1369,8 +1333,6 @@ impl RcShard {
             restore_slot,
             segment: None,
             condensed: None,
-            snapshot_page_table: self.array.page_table_snapshot(),
-            snapshot_meta_chain: self.array.meta_chain_snapshot(),
         }
     }
 
@@ -1480,8 +1442,6 @@ impl RcShard {
             restore_slot,
             segment: None,
             condensed: Some(CondenseState { descriptors }),
-            snapshot_page_table: self.array.page_table_snapshot(),
-            snapshot_meta_chain: self.array.meta_chain_snapshot(),
         })
     }
 
@@ -1506,38 +1466,28 @@ impl RcShard {
         Ok(count)
     }
 
-    /// v27 (S3) condense-on-open: fold this shard's loaded segments into the base
-    /// array, write the base pages + meta chain durably (stable head, in place),
-    /// and rewrite the segment directory to EMPTY in place — keeping the STABLE
-    /// head (never NULL), so the post-replay manifest commit stages the same head
-    /// with an empty directory. Returns the pages the caller must free ONLY AFTER
-    /// that commit lands: the folded segments' data pages plus any trailing
-    /// directory-continuation framing pages (the head survives). A crash before the
-    /// commit re-reads the still-anchored segments and re-condenses idempotently
-    /// (folded base pages already carry `generation >= record.last_lsn`, so the
-    /// `force=false` replay-skip drops them). Runs before the post-replay
-    /// force-fold, so the slots are empty and only the segments fold.
-    pub fn condense_for_open(&self) -> Result<Vec<PageId>> {
+    /// v27 (S3) condense-on-open: fold this shard's loaded segments into the
+    /// base array (COW base pages + a fresh page map, installed in memory) and
+    /// drop the segment directory (head → NULL), so the caller's next manifest
+    /// commit publishes the folded base with no segments. Returns the pages the
+    /// caller must free ONLY AFTER that commit lands: the folded segments' data
+    /// pages and the old directory chain — plus the highest page generation the
+    /// fold stamped (the folded records' max `last_lsn`), which the caller's
+    /// LSN frontier must cover so the stage-time replay-skip never mistakes a
+    /// new op for an applied one. A crash before the commit reopens the
+    /// still-published segments + base and re-condenses from scratch.
+    pub fn condense_for_open(&self) -> Result<(Vec<PageId>, Lsn)> {
         let ckpt = self.condense(&all_slot_indices())?;
+        let max_lsn = ckpt.staged.max_lsn;
         let mut free_pages = ckpt.condense_segment_pages();
         if !ckpt.staged.is_empty() {
-            self.array.write_staged_pages(&ckpt.staged)?;
-            let (new_chain, chain_pages, to_free) = self.build_meta_chain(&ckpt)?;
-            self.array
-                .write_built_meta_chain_external(chain_pages, to_free, 0)?;
-            self.install_meta_chain(new_chain);
+            self.write_cold_fold(&ckpt.staged)?;
         }
-        // Empty the directory IN PLACE at the stable head (descriptors were cleared
-        // by `condense`). Reuses the head, frees only trailing continuation pids.
-        let existing = self.segment_dir_chain_snapshot();
-        if !existing.is_empty() {
-            let (new_chain, sealed, to_free) =
-                super::segment_dir::build_directory_chain(self.array.page_store(), &existing, &[], 0)?;
-            self.array.page_store().write_sealed_page_runs(sealed)?;
-            self.set_segment_dir_chain(new_chain);
-            free_pages.extend(to_free);
-        }
-        Ok(free_pages)
+        // Descriptors were cleared by `condense`: an empty directory is a NULL
+        // head. The old chain stays published until the caller's commit.
+        free_pages.extend(self.segment_dir_chain_snapshot());
+        self.set_segment_dir_chain(Vec::new());
+        Ok((free_pages, max_lsn))
     }
 
     /// Condense with nothing to fold — still empties any stale directory head.
@@ -1559,8 +1509,6 @@ impl RcShard {
             condensed: Some(CondenseState {
                 descriptors: Vec::new(),
             }),
-            snapshot_page_table: self.array.page_table_snapshot(),
-            snapshot_meta_chain: self.array.meta_chain_snapshot(),
         }
     }
 
@@ -1630,8 +1578,6 @@ impl RcShard {
                 restore_slot,
                 segment: None,
                 condensed: None,
-                snapshot_page_table: self.array.page_table_snapshot(),
-                snapshot_meta_chain: self.array.meta_chain_snapshot(),
             });
         }
 
@@ -1851,15 +1797,14 @@ impl RcShard {
             restore_slot,
             segment: None,
             condensed: None,
-            snapshot_page_table: self.array.page_table_snapshot(),
-            snapshot_meta_chain: self.array.meta_chain_snapshot(),
         })
     }
 
     /// A streaming sample can fail after earlier chunks completed their data
-    /// writes but before any meta-chain page was submitted. Existing page ids
-    /// remain valid in place; fresh ids are unreachable from the stable chain
-    /// and must be detached, freed, and restored to the frozen slot.
+    /// writes but before the page map was built. Fresh-hole and COW pages are
+    /// unreachable from the published map: detach + free them and restore
+    /// their deltas to the frozen slot. A private page rewritten in place keeps
+    /// its folded bytes (and its deltas stay consumed).
     fn abort_partial_streamed_fresh_pages(
         &self,
         restore_slot: usize,
@@ -1868,7 +1813,7 @@ impl RcShard {
     ) {
         let mut fresh_page_idxs: Vec<usize> = pages
             .iter()
-            .filter(|page| page.is_fresh)
+            .filter(|page| page.revertible())
             .map(|page| page.page_idx)
             .collect();
         if fresh_page_idxs.is_empty() {
@@ -1979,8 +1924,6 @@ impl RcShard {
                 restore_slot,
                 segment: None,
                 condensed: None,
-                snapshot_page_table: self.array.page_table_snapshot(),
-                snapshot_meta_chain: self.array.meta_chain_snapshot(),
             });
         }
 
@@ -2024,8 +1967,6 @@ impl RcShard {
         drop(fold);
         let fold_service_us = fold_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
-        let snapshot_page_table = self.array.page_table_snapshot();
-        let snapshot_meta_chain = self.array.meta_chain_snapshot();
         Ok(RcCheckpoint {
             staged,
             streamed_pages: Vec::new(),
@@ -2038,50 +1979,68 @@ impl RcShard {
             restore_slot,
             segment: None,
             condensed: None,
-            snapshot_page_table,
-            snapshot_meta_chain,
         })
     }
 
-    /// Outside-gate IO: write a fresh meta chain. Cold-path shim
-    /// (`RcShard::flush`, snapshot / drop_volume). The flush hot path
-    /// uses [`Self::build_meta_chain`] + folds the sealed pages into the
-    /// global checkpoint batch.
-    pub fn write_meta_chain(&self, ckpt: &RcCheckpoint, free_lsn: Lsn) -> Result<Vec<PageId>> {
-        if ckpt.is_empty() {
-            return Ok(ckpt.snapshot_meta_chain.to_vec());
-        }
-        self.array.write_meta_chain_external(
-            ckpt.snapshot_page_table(),
-            ckpt.snapshot_meta_chain(),
-            free_lsn,
-        )
+    /// Build this shard's page-map checkpoint for every table change since
+    /// the last build (data pages COW'd or allocated by folds). `None` when
+    /// the map is unchanged — e.g. a delta-run append, which touches no base
+    /// page. The caller writes the sealed pages with its batch, then
+    /// [`Self::install_map`]s; the new root goes into the manifest.
+    pub fn build_map(&self) -> Result<Option<crate::refcount::array::RcMapCheckpoint>> {
+        self.array.build_map()
     }
 
-    /// Outside-gate, **no-IO** companion of [`Self::write_meta_chain`]:
-    /// builds + seals every page in the new chain in memory and returns
-    /// the chain layout. Callers (`flush_with_gate`) drive one batched
-    /// [`PageStore::write_sealed_page_runs`] across every shard's sealed
-    /// pages, then walk the per-shard `to_free` lists + `install_meta_chain`
-    /// after the manifest commit is durable.
-    pub fn build_meta_chain(
-        &self,
-        ckpt: &RcCheckpoint,
-    ) -> Result<(
-        Vec<PageId>,
-        Vec<(PageId, Arc<crate::page::Page>)>,
-        Vec<PageId>,
-    )> {
-        if ckpt.is_empty() {
-            return Ok((ckpt.snapshot_meta_chain.to_vec(), Vec::new(), Vec::new()));
-        }
-        self.array
-            .build_meta_chain_external(ckpt.snapshot_page_table(), ckpt.snapshot_meta_chain())
+    /// Install a written map checkpoint (see [`PagedRefcountArray::install_map`]).
+    pub fn install_map(&self, ckpt: crate::refcount::array::RcMapCheckpoint) {
+        self.array.install_map(ckpt);
     }
 
-    /// Install the new meta chain. Briefly takes the array's inner lock.
-    pub fn install_meta_chain(&self, new_chain: Vec<PageId>) {
-        self.array.install_meta_chain(new_chain);
+    /// Discard a built map checkpoint that was not written.
+    pub fn abort_map(&self, ckpt: crate::refcount::array::RcMapCheckpoint) {
+        self.array.abort_map(ckpt);
+    }
+
+    /// A manifest naming `root` for this shard is durable: return the pids
+    /// to free (see [`PagedRefcountArray::published`]).
+    pub fn published(&self, root: PageId) -> Vec<PageId> {
+        self.array.published(root)
+    }
+
+    /// What [`Self::published`]`(root)` will release, without releasing it.
+    pub fn pending_superseded(&self, root: PageId) -> Vec<PageId> {
+        self.array.pending_superseded(root)
+    }
+
+    /// Upper bound on the fresh pages a condense of this shard allocates: its
+    /// data pages (a sparse table's holes cost nothing).
+    pub(crate) fn condense_page_estimate(&self) -> usize {
+        self.array.allocated_data_pages()
+    }
+
+    /// [`Self::published`] + free the released pids (best-effort: a failed
+    /// free only leaks, reclaimed on a later open).
+    pub fn release_published(&self, root: PageId, generation: Lsn) {
+        let pids = self.published(root);
+        self.array.free_released(&pids, generation);
+    }
+
+    /// Write the folded base pages + map of a cold (non-sync-cycle) fold and
+    /// install the map. The caller's manifest commit then publishes it.
+    fn write_cold_fold(&self, staged: &StagedDeltas) -> Result<()> {
+        self.array.write_staged_pages(staged)?;
+        if let Some(map) = self.build_map()? {
+            if let Err(err) = self
+                .array
+                .page_store()
+                .write_sealed_page_runs(map.sealed().to_vec())
+            {
+                self.abort_map(map);
+                return Err(err);
+            }
+            self.install_map(map);
+        }
+        Ok(())
     }
 
     /// Drop the dirty-staged overlay entries for `ckpt`'s pages. The
@@ -2226,7 +2185,7 @@ impl RcShard {
         let fresh_page_idxs: Vec<usize> = if ckpt.streaming {
             ckpt.streamed_pages
                 .iter()
-                .filter(|page| page.is_fresh)
+                .filter(|page| page.revertible())
                 .map(|page| page.page_idx)
                 .collect()
         } else {
@@ -2248,7 +2207,9 @@ impl RcShard {
     }
 
     /// Synchronous flush for non-checkpoint callers (cold path). Folds
-    /// every slot to disk and rotates the meta chain.
+    /// every slot into COW base pages and builds + installs a new page map;
+    /// the caller's manifest commit publishes it (then calls
+    /// [`Self::published`]).
     pub fn flush(&self) -> Result<()> {
         // v27 (S3) condense-first. A full cold fold (`force=true` all-slot) while
         // un-condensed delta-run segments are anchored would raise base-page
@@ -2269,7 +2230,11 @@ impl RcShard {
         // and are reclaimed by offline verify. Callers: `drop_snapshot`,
         // `drop_volume` / clone, `iter_live_flushed`, open post-replay.
         if self.has_uncondensed_segments() {
-            let _orphaned_segment_pages = self.condense_for_open()?;
+            // The folded segments + old directory are still published by the
+            // caller's previous manifest; queue them for release once the
+            // caller's commit publishes this shard's new root.
+            let (retired, _max_lsn) = self.condense_for_open()?;
+            self.array.retire_after_publish(retired);
         }
         // Cold path: force-apply (lifecycle-serialized, no in-place retry;
         // folds the snapshot incref whose `last_lsn == created_lsn` equals
@@ -2278,32 +2243,33 @@ impl RcShard {
         if ckpt.is_empty() {
             return Ok(());
         }
+        // Every page the fold writes is a fresh or private pid and the map is
+        // built into fresh pids: until the caller's manifest commit names the
+        // new root, the published ledger is untouched. A data-page write error
+        // can still be rolled back; past the map build the in-memory authority
+        // is retained and the enclosing operation fails closed.
         if let Err(err) = self.array.write_staged_pages(&ckpt.staged) {
             self.abort_checkpoint(ckpt, 0);
             return Err(err);
         }
-        // Build is still an in-memory/allocation phase: if it fails, the
-        // stable meta head was not touched and the checkpoint can be rolled
-        // back. Keep this boundary explicit instead of using `write_chain`,
-        // whose Err cannot say whether stable-head write submission started.
-        let (new_chain, chain_pages, to_free) = match self.build_meta_chain(&ckpt) {
-            Ok(built) => built,
+        let map = match self.build_map() {
+            Ok(map) => map,
             Err(err) => {
-                self.abort_checkpoint(ckpt, 0);
+                drop(ckpt);
                 return Err(err);
             }
         };
-        // After this call starts, the stable head may already reference fresh
-        // data pages. Never abort/free them on error; retain the in-memory
-        // authority and let the enclosing operation fail closed.
-        if let Err(err) = self
-            .array
-            .write_built_meta_chain_external(chain_pages, to_free, 0)
-        {
-            drop(ckpt);
-            return Err(err);
+        if let Some(map) = map {
+            if let Err(err) = self
+                .array
+                .page_store()
+                .write_sealed_page_runs(map.sealed().to_vec())
+            {
+                self.abort_map(map);
+                return Err(err);
+            }
+            self.install_map(map);
         }
-        self.install_meta_chain(new_chain);
         Ok(())
     }
 
@@ -2322,6 +2288,18 @@ impl RcShard {
     /// Number of data pages currently on disk for this shard.
     pub fn allocated_data_pages(&self) -> usize {
         self.array.allocated_data_pages()
+    }
+
+    /// Every PBA with an in-memory pending delta (any slot) or an
+    /// un-condensed delta-run segment contribution — together with
+    /// [`Self::iter_live`] the complete set of PBAs whose rc may be non-zero.
+    pub(crate) fn pending_pbas(&self) -> Vec<Pba> {
+        let mut out: Vec<Pba> = Vec::new();
+        for slot in self.delta_slots.iter() {
+            out.extend(slot.lock().iter().map(|(pba, _)| *pba));
+        }
+        out.extend(self.segment_overlay.lock().iter().map(|(pba, _)| *pba));
+        out
     }
 
     /// Best-effort count of in-memory rc deltas awaiting a fold, summed

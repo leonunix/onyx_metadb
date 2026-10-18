@@ -598,26 +598,17 @@ impl Db {
         self.metrics
             .record_flush_gate_wait(std::time::Duration::ZERO);
 
-        // The refcount fold is now inline + per-BFG-slot (no background rc
-        // drainer to preempt/resume — see `refcount::shard`), so no RAII
-        // resume guard is needed here. The dedup-index drainer below still
-        // has its own.
-
-        // Dedup checkpoint barrier: preempt the async dedup drainers and
-        // synchronously final-drain all staged cuckoo mutations BEFORE
-        // the rc/L2P sample, the dedup manifest update / `flush_meta`,
-        // and the buffer-seq sample below. The BFG syncing slot is
-        // frozen (quiesce waited for all its commits, so every staged
-        // entry <= `checkpoint_lsn` is present and drained here); newer
-        // open-bfg commits (lsn > checkpoint_lsn) stay staged for the
-        // next checkpoint, so `checkpoint_lsn` never advances past an
-        // undrained staged entry. Placed before any checkpoint is taken
-        // so a drain IO error returns cleanly with nothing to abort; the
-        // RAII guard re-arms the drainers on every exit path. No-op when
-        // `dedup_drainer_enabled = false` (staging is empty then).
-        let _dedup_drainer_resume_guard = DedupDrainerResumeGuard {
-            dedup_index: &self.dedup_index,
-        };
+        // Dedup checkpoint: drain this BFG's staging slot (threads-OFF: every
+        // slot, matching `force_compact_l2p_buffers` and the all-slot rc fold
+        // below) into a COW checkpoint of the cuckoo tables. Its fresh pages
+        // ride this cycle's page batch and its roots this cycle's manifest; it
+        // is installed only after that manifest is durable. The on-disk dedup
+        // index therefore never runs ahead of the refcount ledger or L2P: a
+        // crash loses this BFG's dedup mutations together with its rc deltas
+        // and L2P remaps, and onyx's LV2 replay re-derives all three. The
+        // guard holds the dedup writer lock until install and aborts the
+        // checkpoint (freeing its fresh pids) on every early exit; staging
+        // keeps the mutations for the retry.
         trace.enter_phase(
             self,
             bfg,
@@ -625,13 +616,33 @@ impl Db {
             crate::metrics::CheckpointSyncPhase::DedupDrain,
         );
         let dedup_drain_started = std::time::Instant::now();
-        let dedup_drain_result = self
-            .dedup_index
-            .preempt_and_drain_for_checkpoint(&self.metrics);
+        let dedup_slots: Vec<usize> = if self.bfg_threads_enabled {
+            vec![crate::dedup::staging::slot_of(bfg)]
+        } else {
+            (0..crate::bfg::BFG_SIZE).collect()
+        };
+        let dedup_lock = self.dedup_index.ckpt_lock();
+        let dedup_staged = self.dedup_index.staging_len();
+        let dedup_ckpt = self.dedup_index.prepare_checkpoint(
+            &dedup_lock,
+            &dedup_slots,
+            self.bfg.slot_max_lsn(bfg),
+        );
         let dedup_drain_elapsed = dedup_drain_started.elapsed();
         trace.dedup_drain_us = micros(dedup_drain_elapsed);
         self.metrics.record_flush_dedup_drain(dedup_drain_elapsed);
-        dedup_drain_result?;
+        let mut dedup_guard = DedupCheckpointGuard {
+            dedup_index: &self.dedup_index,
+            lock: dedup_lock,
+            ckpt: Some(dedup_ckpt?),
+            published_maybe: false,
+        };
+        self.metrics.record_dedup_checkpoint_drain(
+            dedup_guard.ckpt().drained_entries(),
+            dedup_guard.ckpt().dropped_entries(),
+            dedup_staged,
+            dedup_drain_elapsed,
+        );
 
         // Fold the buffered L2P updates into the tree so the sample
         // phase observes them. Two drains:
@@ -789,10 +800,10 @@ impl Db {
                 page_provenance: Vec::new(),
             });
         }
-        if selected.is_empty() && drained_deadlists.is_empty() {
+        if selected.is_empty() && drained_deadlists.is_empty() && dedup_guard.ckpt().is_noop() {
             // Nothing dirty enough to flush this round. Bail out
-            // before locking any shards. `_drainer_resume_guard`
-            // drops at scope end.
+            // before locking any shards (the no-op dedup checkpoint
+            // drops with its guard).
             let sample_elapsed = sample_started.elapsed();
             trace.sample_wall_us = micros(sample_elapsed);
             self.metrics.record_flush_sample(kind, sample_elapsed);
@@ -832,6 +843,20 @@ impl Db {
         // are sampled from, so it is consistent with the roots.
         let mut snapshot_watermarks: std::collections::HashMap<VolumeOrdinal, Lsn> =
             std::collections::HashMap::new();
+        // Allocation-pool ids the sampled trees reserved but have not used: no
+        // manifest references them, so the published bitmap records them free
+        // (a crash would otherwise leak up to a pool batch per shard). Ids used
+        // after this point become private pages this manifest does not name.
+        let l2p_unused_reserves: Vec<PageId> = l2p_guards
+            .iter()
+            .flat_map(|tree| tree.unused_allocation_ids())
+            .collect();
+        // Batches the trees take from here on feed only post-sample COWs; read
+        // at manifest time, they are free after a restart too.
+        let l2p_batch_windows: Vec<_> = l2p_guards
+            .iter()
+            .map(|tree| tree.begin_batch_window())
+            .collect();
         let mut guard_iter = l2p_guards.drain(..);
         for (v_idx, volume) in volumes.iter().enumerate() {
             let mut per_volume: Vec<Option<crate::paged::tree::Checkpoint>> =
@@ -987,29 +1012,59 @@ impl Db {
         // extent that worker had built (~954 madvise per exit, each broadcasting
         // a TLB-shootdown IPI to all ~39 CPUs sharing the mm). See
         // `crate::ckpt_pool`.
+        let persist_condense =
+            bfg_threads_enabled && rc_checkpoint_streaming_enabled && rc_delta_run_persist_enabled;
+        // v27: a persisting shard appends a durable delta-run segment instead
+        // of folding the base array — UNLESS condense is due (K segments,
+        // overlay cap, or a Forced sweep with any un-condensed segment), in
+        // which case it folds every segment + the frozen slot back into the
+        // base and empties the directory.
+        let condense_due = |shard: &crate::db::Shard| {
+            let segments = shard.rc.segment_count() as u64;
+            (rc_condense_k > 0 && segments >= rc_condense_k)
+                || shard.rc.segment_overlay_entries() as u64 > rc_overlay_per_shard_cap as u64
+                // Forced sweep drains a shard that has segments but nothing new
+                // to append (an append would no-op, leaving them un-drained).
+                || (forced_flush && segments > 0 && shard.rc.frozen_slot_is_empty(bfg))
+        };
+        // A condense rewrites the shard's base pages copy-on-write: fresh pages
+        // up to the shard's whole table, the old ones free only after the
+        // publish and their reclaim. On a fixed-capacity device admit only the
+        // condenses half the free headroom (above a floor kept for the L2P /
+        // dedup COW) can cover; a postponed shard appends a segment instead
+        // (durable, just a larger overlay) and condenses once reclaim catches
+        // up. Without this a backlog of condenses ran the meta LD into
+        // CapacityExhausted (box 2026-10-16).
+        let condense_admitted: Vec<bool> = {
+            let mut admitted = vec![true; self.refcount_shards.len()];
+            if persist_condense && let Some(capacity) = self.page_store.capacity_pages() {
+                let headroom = capacity
+                    .saturating_sub(self.page_store.high_water())
+                    .saturating_add(self.page_store.free_list_len() as u64);
+                let mut budget = headroom.saturating_sub(capacity / 32) / 2;
+                let mut deferred = 0u64;
+                for (s_idx, shard) in self.refcount_shards.iter().enumerate() {
+                    if !selected.rc[s_idx] || !condense_due(shard) {
+                        continue;
+                    }
+                    let need = shard.rc.condense_page_estimate() as u64;
+                    if need <= budget {
+                        budget -= need;
+                    } else {
+                        admitted[s_idx] = false;
+                        deferred += 1;
+                    }
+                }
+                if deferred > 0 {
+                    self.metrics.record_rc_condense_deferred_headroom(deferred);
+                    warn_condense_deferred(deferred, headroom, capacity);
+                }
+            }
+            admitted
+        };
         let rc_shard_job = |s_idx: usize, shard: &crate::db::Shard| {
-            if bfg_threads_enabled
-                && rc_checkpoint_streaming_enabled
-                && rc_delta_run_persist_enabled
-            {
-                // v27: append a durable delta-run segment instead
-                // of folding the base array — UNLESS condense is
-                // due (K segments, overlay cap, or a Forced sweep
-                // with any un-condensed segment), in which case
-                // fold every segment + the frozen slot back into
-                // the base and empty the directory.
-                let segments = shard.rc.segment_count() as u64;
-                let condense_due = (rc_condense_k > 0
-                                    && segments >= rc_condense_k)
-                                    || shard.rc.segment_overlay_entries() as u64
-                                        > rc_overlay_per_shard_cap as u64
-                                    // Forced sweep drains a shard that has
-                                    // segments but nothing new to append (an
-                                    // append would no-op, leaving them un-drained).
-                                    || (forced_flush
-                                        && segments > 0
-                                        && shard.rc.frozen_slot_is_empty(bfg));
-                if condense_due {
+            if persist_condense {
+                if condense_due(shard) && condense_admitted[s_idx] {
                     shard
                         .rc
                         .condense(&[(bfg & (crate::bfg::BFG_SIZE as u64 - 1)) as usize])
@@ -1290,6 +1345,13 @@ impl Db {
             }
             flushed_l2p.push(flushed);
         }
+        // The dedup checkpoint's fresh data + page-map pages join the same
+        // batch (and sync) as L2P + RC, ahead of the manifest naming them.
+        {
+            let before = sealed_pages.len();
+            dedup_guard.ckpt().append_sealed_pages(&mut sealed_pages);
+            total_pages_written += sealed_pages.len() - before;
+        }
         // Threads-OFF refcount data pages still flow through this global write
         // batch. Threads-ON data pages were already written chunk-by-chunk and
         // append nothing; their meta-chain pages are built below and remain in
@@ -1305,40 +1367,24 @@ impl Db {
                 total_pages_written += sealed_pages.len() - before;
             }
         }
-        // The L2P-page-rc fold can stage real data pages too; fold them into
-        // the same write batch or freshly-allocated array data pages would be
-        // lost on reopen.
-        // Build the per-shard meta chains in memory (no IO) and fold
-        // every sealed chain page into the global `sealed_pages` batch.
-        // The shard's head meta page id is stable across rewrites
-        // (`paged_meta::build_chain_pages` reuses `existing_chain[0]`),
-        // so the manifest needs no per-flush update for refcount
-        // roots. Sparse: only selected shards rebuild their chain;
-        // unselected shards keep their existing on-disk chain.
-        let mut rc_new_chains: Vec<Option<Vec<PageId>>> =
+        // Build each touched shard's COW page map (fresh node pids, no IO)
+        // and fold its pages into the global batch. Folds COW'd every data
+        // page they changed into fresh pids, so the map is the only thing
+        // that has to change for the new state to be reachable; its root is
+        // recorded in this cycle's manifest. A delta-run append touches no
+        // base page and builds no map.
+        let mut rc_maps: Vec<Option<crate::refcount::array::RcMapCheckpoint>> =
             (0..self.refcount_shards.len()).map(|_| None).collect();
-        // Trailing continuation pages from the previous chain that we
-        // must release **after** the new chain is durable and the
-        // manifest has committed. `wal_checkpoint` is the durable LSN
-        // used to stamp the deferred-free entry.
-        let mut rc_to_free: Vec<PageId> = Vec::new();
-        // (pid, sealed Arc) for the meta-chain pages of every shard;
-        // re-published into the page cache after `write_sealed_page_runs`
-        // succeeds so subsequent reads don't need to hit disk for the
-        // new chain head/continuation pages.
-        let mut rc_chain_cache_inserts: Vec<(PageId, Arc<crate::page::Page>)> = Vec::new();
         // v27: per-shard NEW segment-directory head staged in the manifest —
-        // `Some` for shards whose directory was rewritten in place this cycle
-        // (append or condense). It equals the shard's STABLE reserved head, so
-        // staging it is an idempotent re-stamp (mirrors `refcount_shard_roots`).
+        // `Some` for shards whose directory changed this cycle (append or
+        // condense); `Some(NULL_PAGE)` for a directory emptied by condense.
         let mut rc_segment_dir_new_heads: Vec<Option<PageId>> =
             (0..self.refcount_shards.len()).map(|_| None).collect();
-        // v27: per-shard NEW framing chain, cached on the shard after the commit
-        // lands so the next in-place rewrite reuses the head + continuation pids.
+        // v27: per-shard NEW directory chain, cached on the shard after the
+        // commit lands (the next rewrite supersedes it).
         let mut rc_segment_dir_new_chains: Vec<Option<Vec<PageId>>> =
             (0..self.refcount_shards.len()).map(|_| None).collect();
-        // v27: trailing directory-continuation framing pids freed after the commit
-        // (the directory shrank). The STABLE head + re-listed data pages stay live.
+        // v27: superseded directory chains, freed after the commit.
         let mut rc_segment_dir_framing_free: Vec<PageId> = Vec::new();
         // v27 authoritative segment metrics accumulated across shards this flush.
         let mut rc_seg_appends = 0u64;
@@ -1354,16 +1400,15 @@ impl Db {
             let Some(ckpt) = ckpt_opt else { continue };
             let shard = &self.refcount_shards[s_idx];
             let rc_meta_started = std::time::Instant::now();
-            match shard.rc.build_meta_chain(ckpt) {
-                Ok((chain, chain_sealed, free_pids)) => {
-                    let added = chain_sealed.len();
-                    rc_chain_cache_inserts.extend(chain_sealed.iter().cloned());
-                    sealed_pages.extend(chain_sealed);
-                    total_pages_written += added;
-                    rc_to_free.extend(free_pids);
+            match shard.rc.build_map() {
+                Ok(map) => {
+                    if let Some(map) = &map {
+                        sealed_pages.extend(map.sealed().iter().cloned());
+                        total_pages_written += map.sealed().len();
+                    }
                     self.metrics
                         .record_flush_io_rc_meta(rc_meta_started.elapsed());
-                    rc_new_chains[s_idx] = Some(chain);
+                    rc_maps[s_idx] = map;
                 }
                 Err(err) => {
                     self.metrics
@@ -1380,14 +1425,11 @@ impl Db {
                     return Err(err);
                 }
             }
-            // v27: rewrite the shard's segment directory IN PLACE at its STABLE
-            // reserved head for any persist checkpoint that changed it — an APPEND
-            // (descriptors now include the new segment) or a CONDENSE that folded
-            // segments (descriptors now empty, so the rewrite empties the directory
-            // in place while keeping the head). The head + segment DATA pages are
-            // already durable at the global `sync()` below, so a crash before the
-            // manifest commit leaves them reachable from the manifest-recorded head.
-            // Runs only on the Ok path (the base meta-chain Err arm already returned).
+            // v27: rewrite the shard's segment directory (COW, fresh pids) for
+            // any persist checkpoint that changed it — an APPEND (descriptors now
+            // include the new segment) or a CONDENSE that folded segments
+            // (descriptors now empty → NULL head). The new head is recorded in
+            // this cycle's manifest; the old chain is freed after it is durable.
             let is_append = ckpt.segment().is_some();
             let is_condense_with_segments =
                 ckpt.is_condense() && !ckpt.condense_segment_pages().is_empty();
@@ -1404,19 +1446,6 @@ impl Db {
                     rc_condense_segment_free.extend(ckpt.condense_segment_pages());
                 }
                 let existing = shard.rc.segment_dir_chain_snapshot();
-                if existing.is_empty() {
-                    // Reservation at open guarantees a stable head before any
-                    // persist checkpoint. A missing head is an invariant violation
-                    // (persist cannot be enabled mid-run); fail cleanly rather than
-                    // allocate a fresh head that a crash would orphan.
-                    self.metrics
-                        .record_flush_total(kind, flush_started.elapsed());
-                    self.abort_rc_checkpoints_sparse(refcount_checkpoints, wal_checkpoint);
-                    self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
-                    return Err(MetaDbError::Corruption(format!(
-                        "rc shard {s_idx} persist checkpoint with no reserved segment-directory head"
-                    )));
-                }
                 let descriptors = shard.rc.segment_descriptors_snapshot();
                 match crate::refcount::segment_dir::build_directory_chain(
                     &self.page_store,
@@ -1428,7 +1457,8 @@ impl Db {
                         rc_seg_dir_pages += dir_sealed.len() as u64;
                         total_pages_written += dir_sealed.len();
                         sealed_pages.extend(dir_sealed);
-                        rc_segment_dir_new_heads[s_idx] = Some(dir_chain[0]);
+                        rc_segment_dir_new_heads[s_idx] =
+                            Some(dir_chain.first().copied().unwrap_or(crate::types::NULL_PAGE));
                         rc_segment_dir_new_chains[s_idx] = Some(dir_chain);
                         rc_segment_dir_framing_free.extend(dir_to_free);
                     }
@@ -1602,13 +1632,19 @@ impl Db {
             return Err(err);
         }
 
-        // RC meta-chain pages are now durable on disk. Re-publish the
-        // sealed bytes into the shared page cache so subsequent reads
-        // hit cache instead of re-reading the just-written pages.
-        // Counterpart to what `paged_meta::write_chain` does inline.
-        for (pid, page) in rc_chain_cache_inserts {
-            self.page_cache.replace_or_insert(pid, page);
+        // RC page-map pages are durable: install each rebuilt map so the
+        // shard's `meta_page_id()` names the root this cycle's manifest
+        // records (stamped for every shard in the gate window below).
+        for (s_idx, map) in rc_maps.into_iter().enumerate() {
+            if let Some(map) = map {
+                self.refcount_shards[s_idx].rc.install_map(map);
+            }
         }
+        let rc_published_roots: Vec<PageId> = self
+            .refcount_shards
+            .iter()
+            .map(|shard| shard.rc.meta_page_id())
+            .collect();
 
         // Build the dead-list head/tail override map. Atomic stores
         // on each volume's `dead_list_*_pid` are deferred until the
@@ -1763,9 +1799,14 @@ impl Db {
             }
         }
         let mut manifest_state = self.manifest_state.lock();
-        let dedup_update = match self
-            .prepare_dedup_manifest_update(&mut manifest_state.manifest, tree_generation)
-        {
+        let dedup_update = match self.prepare_dedup_manifest_update(
+            &mut manifest_state.manifest,
+            tree_generation,
+            Some((
+                dedup_guard.ckpt().new_root(),
+                dedup_guard.ckpt().old_root(),
+            )),
+        ) {
             Ok(update) => update,
             Err(err) => {
                 let manifest_elapsed = manifest_started.elapsed();
@@ -1956,16 +1997,19 @@ impl Db {
                 }
             }
         }
-        // v27 crash window: the segment DATA pages + the in-place directory rewrite
+        // Every shard's COW page-map root: the maps rebuilt this cycle were
+        // installed after the global sync, and any shard a cold fold rebuilt
+        // since the last commit is carried too (its pages are durable — that
+        // fold wrote them before returning, and the sync above covers it).
+        manifest_state.manifest.refcount_shard_roots = rc_published_roots.clone().into_boxed_slice();
+        // v27 crash window: the segment DATA pages + the fresh directory chain
         // are durable (the global batch synced above) but the manifest commit
         // hasn't advanced `checkpoint_lsn`/`durable_seq`. This is POST-global-write,
         // so it RETAINS (sync-poison contract) exactly like the durable_seq /
-        // BfgSync faults below. Because the directory head is STABLE (reserved in
-        // the manifest before any append), a crash here leaves the just-written
-        // segment REACHABLE from the still-durable head — `Db::open` re-reads it and
-        // `condense_on_open` folds it into the base (restoring rc for standalone
-        // metadb, and stamping `generation` so an onyx LV2 re-drive of the same
-        // commits is dropped by the `page_lsn >= lsn` replay-skip: no double count).
+        // BfgSync faults below. A crash here leaves the just-written segment
+        // unreachable (the published head is the previous chain): reopen
+        // recovers the previous checkpoint's ledger exactly, in step with its
+        // L2P and dedup state.
         if rc_seg_appends > 0 || rc_seg_condenses > 0 {
             let point = if rc_seg_condenses > 0 {
                 FaultPoint::RcCondensePostWriteBeforeManifest
@@ -2017,6 +2061,29 @@ impl Db {
         self.metrics
             .record_flush_gate_hold(gate_hold_started.elapsed());
         let reservation = apply_guard.suspend();
+        // Every pid this manifest stops naming is freed only after it is
+        // durable; record them free in its persisted bitmap (with the unused
+        // pool reserves) so a crash right after the publish leaks none of them.
+        let mut superseded: Vec<PageId> = dedup_guard.superseded();
+        superseded.extend(l2p_unused_reserves.iter().copied());
+        for window in &l2p_batch_windows {
+            superseded.extend(window.lock().iter().copied());
+        }
+        for vol_checkpoints in &l2p_checkpoints {
+            for ckpt in vol_checkpoints.iter().flatten() {
+                superseded.extend(ckpt.retired_page_ids());
+            }
+        }
+        for (s_idx, shard) in self.refcount_shards.iter().enumerate() {
+            let root = rc_published_roots
+                .get(s_idx)
+                .copied()
+                .unwrap_or(crate::types::NULL_PAGE);
+            superseded.extend(shard.rc.pending_superseded(root));
+        }
+        superseded.extend(rc_segment_dir_framing_free.iter().copied());
+        superseded.extend(rc_condense_segment_free.iter().copied());
+        manifest_state.store.stage_free_after_restart(superseded);
         let manifest_stage_started = std::time::Instant::now();
         let manifest_stage_result = manifest_state.store.prepare_commit(&mut manifest);
         self.metrics
@@ -2058,6 +2125,7 @@ impl Db {
             }};
         }
         let manifest_publish_started = std::time::Instant::now();
+        dedup_guard.publishing();
         let manifest_publish_result = manifest_state
             .store
             .publish_prepared_deferred_cleanup(prepared);
@@ -2073,13 +2141,15 @@ impl Db {
                     .record_flush_total(kind, flush_started.elapsed());
                 drop(manifest_state);
                 release_apply_guard!();
-                self.rollback_dead_list_drain(
-                    &mut drained_deadlists,
-                    &dead_list_plans,
-                    wal_checkpoint,
-                );
+                // The slot page may already be on disk (a failed or faulted
+                // sync after its write): this generation is MAYBE published,
+                // and a restart may load it. Free nothing it references — not
+                // the new dead/live-list segments, not the checkpoint's L2P
+                // pages (kept protected, so a later COW retires instead of
+                // freeing them). The caller poisons the subsystem; the leak is
+                // bounded to this cycle.
+                self.restore_dead_list_drain_records(&mut drained_deadlists);
                 self.retain_rc_checkpoints_after_global_write(refcount_checkpoints);
-                self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
                 return Err(err);
             }
         };
@@ -2087,6 +2157,13 @@ impl Db {
         // (catalog/free-list heads and page_high_water). Once publication is
         // durable, make that exact generation the cached manifest too.
         manifest_state.manifest = manifest;
+        // The manifest naming the dedup checkpoint's roots is durable: install
+        // it NOW, before any later fallible step — dropping the guard
+        // un-installed would free pages the published manifest references.
+        // Install only swaps in-memory state (no IO); the superseded pids it
+        // returns are freed after the gate window.
+        let dedup_freed = dedup_guard.install();
+        drop(dedup_guard);
         drop(publish_io_guard);
         let manifest_elapsed = manifest_started.elapsed();
         trace.manifest_us = micros(manifest_elapsed);
@@ -2203,6 +2280,17 @@ impl Db {
         // locks and does not need the global gate.
         release_apply_guard!();
 
+        // Release the dedup pids the published state no longer references.
+        if !dedup_freed.is_empty()
+            && let Err(err) = self.page_store.free_many(&dedup_freed, wal_checkpoint)
+        {
+            tracing::warn!(
+                pages = dedup_freed.len(),
+                error = %err,
+                "run_sync_cycle_body: failed to free superseded dedup pages (leak only)"
+            );
+        }
+
         let manifest_cleanup_started = std::time::Instant::now();
         manifest_state.store.cleanup_published(manifest_cleanup);
         self.metrics
@@ -2234,31 +2322,30 @@ impl Db {
             }
         }
 
-        // Manifest is durable. Install refcount meta chains in memory
-        // so subsequent `begin_checkpoint` sees the new chain when
-        // computing `existing_chain` for paged_meta::build_chain_pages.
-        // Direct inner.lock() — no race with `RcShard::stage` which
-        // never reads `inner.meta_chain`. Sparse: only selected RC
-        // shards get a new chain installed; unselected shards keep
-        // their existing in-memory chain.
-        for (s_idx, chain_opt) in rc_new_chains.into_iter().enumerate() {
-            if let Some(new_chain) = chain_opt {
-                self.refcount_shards[s_idx].rc.install_meta_chain(new_chain);
-            }
+        // Manifest is durable: release every refcount page the published
+        // roots no longer reference (COW'd data pages, old map nodes, a
+        // migrated legacy chain, condensed segments of a cold fold).
+        let mut rc_released: Vec<PageId> = Vec::new();
+        for (s_idx, shard) in self.refcount_shards.iter().enumerate() {
+            let root = rc_published_roots
+                .get(s_idx)
+                .copied()
+                .unwrap_or(crate::types::NULL_PAGE);
+            rc_released.extend(shard.rc.published(root));
         }
-        // v27: the manifest recording the (stable) segment-directory heads is
-        // durable. Cache each rewritten shard's new framing chain (keeps the
-        // shard's `durable_segment_dir_head == chain[0]`) so the next in-place
-        // rewrite reuses the head + continuation pids.
+        // v27: the manifest recording the segment-directory heads is durable.
+        // Cache each rewritten shard's new chain (keeps the shard's
+        // `durable_segment_dir_head == chain[0]`) for the next COW rewrite to
+        // supersede.
         for (s_idx, chain_opt) in rc_segment_dir_new_chains.into_iter().enumerate() {
             if let Some(chain) = chain_opt {
                 self.refcount_shards[s_idx].rc.set_segment_dir_chain(chain);
             }
         }
-        // v27 crash window: the manifest is durable with the stable heads, but the
-        // trailing directory-continuation framing + folded segment DATA pages
-        // haven't been freed. A fired fault here skips the frees (they orphan,
-        // reclaimed on the next open); the durable state is correct.
+        // v27 crash window: the manifest is durable with the new heads, but the
+        // superseded directory chains + folded segment DATA pages haven't been
+        // freed. A fired fault here skips the frees (they orphan, reclaimed on
+        // the next open); the durable state is correct.
         if rc_seg_appends > 0 || rc_seg_condenses > 0 {
             let point = if rc_seg_condenses > 0 {
                 FaultPoint::RcCondensePostManifestBeforeFree
@@ -2267,9 +2354,7 @@ impl Db {
             };
             self.faults.inject(point)?;
         }
-        // v27: trailing continuation framing pids the in-place directory rewrite
-        // shed (the directory shrank). The stable head + re-listed data pages stay
-        // live, so only these trailing pids are freed.
+        // v27: directory chains superseded by this cycle's COW rewrites.
         for pid in rc_segment_dir_framing_free {
             self.page_cache.invalidate(pid);
             if let Err(err) = self.page_store.free(pid, wal_checkpoint) {
@@ -2281,7 +2366,7 @@ impl Db {
             }
         }
         // v27: a condense folded every segment into the base + emptied the
-        // directory in place, so the segment DATA pages are unreferenced — free them.
+        // directory, so the segment DATA pages are unreferenced — free them.
         for pid in rc_condense_segment_free {
             self.page_cache.invalidate(pid);
             if let Err(err) = self.page_store.free(pid, wal_checkpoint) {
@@ -2292,25 +2377,21 @@ impl Db {
                 );
             }
         }
-        // Trailing continuation pages from the old chains can be
-        // released now that the new chains are installed and durable.
         // Free order: invalidate the cache entry first so a concurrent
         // reader can't observe a stale page after the pid is recycled.
-        // Errors are logged but don't fail the flush — the pages are
-        // already orphaned in-memory and any leak gets reclaimed at
-        // next open via the free-list walker. Matches the original
-        // `paged_meta::write_chain` semantics.
-        for pid in rc_to_free {
+        // Errors are logged but don't fail the flush — a leak is reclaimed
+        // at next open via the free-list walker.
+        for pid in rc_released {
             self.page_cache.invalidate(pid);
             if let Err(err) = self.page_store.free(pid, wal_checkpoint) {
                 tracing::warn!(
                     page_id = pid,
                     error = %err,
-                    "flush_with_gate: failed to free retired rc-meta chain page"
+                    "flush_with_gate: failed to free superseded refcount page"
                 );
             }
         }
-        // Drained deltas have been durably applied + meta chain rotated.
+        // Drained deltas have been durably applied + maps published.
         // Drop checkpoints to release the snapshot bookkeeping; abort
         // is no longer reachable for these.
         drop(refcount_checkpoints);
@@ -2672,6 +2753,25 @@ impl Db {
         plans: &[DeadListSegmentPlan],
         free_lsn: Lsn,
     ) {
+        self.restore_dead_list_drain_records(drained);
+        for plan in plans {
+            for i in 0..plan.page_count as u64 {
+                if let Err(err) = self.page_store.free(plan.start_pid + i, free_lsn) {
+                    tracing::warn!(
+                        page_id = plan.start_pid + i,
+                        vol_ord = u32::from(plan.vol.ord),
+                        error = %err,
+                        "flush_with_gate: failed to free rolled-back dead-list page"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The record half of [`Self::rollback_dead_list_drain`]: put each drained
+    /// chain's records back into its buffer, leaving the planned segment pages
+    /// alone (a maybe-published manifest may reference them).
+    fn restore_dead_list_drain_records(&self, drained: &mut [DeadListDrainEntry]) {
         for entry in drained.iter_mut() {
             // Restore each drained chain's records back into its buffer so a
             // later flush re-attempts them. Records are moved out via
@@ -2707,18 +2807,6 @@ impl Db {
                             entry.vol.page_live_list.restore_front(records);
                         }
                     }
-                }
-            }
-        }
-        for plan in plans {
-            for i in 0..plan.page_count as u64 {
-                if let Err(err) = self.page_store.free(plan.start_pid + i, free_lsn) {
-                    tracing::warn!(
-                        page_id = plan.start_pid + i,
-                        vol_ord = u32::from(plan.vol.ord),
-                        error = %err,
-                        "flush_with_gate: failed to free rolled-back dead-list page"
-                    );
                 }
             }
         }
@@ -2849,5 +2937,29 @@ impl Db {
         for pid in reclaimed {
             self.page_cache.invalidate(*pid);
         }
+    }
+}
+
+/// Log a headroom-postponed condense at most once a minute (a full device
+/// would otherwise repeat it every checkpoint).
+fn warn_condense_deferred(shards: u64, headroom_pages: u64, capacity_pages: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_WARN_SECS: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_WARN_SECS.load(Ordering::Relaxed);
+    if now >= last.saturating_add(60)
+        && LAST_WARN_SECS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(
+            shards,
+            headroom_pages,
+            capacity_pages,
+            "metadb: refcount condense postponed — free headroom cannot cover its copy-on-write rewrite"
+        );
     }
 }

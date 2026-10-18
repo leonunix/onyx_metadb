@@ -34,6 +34,7 @@ pub mod metrics;
 pub mod op;
 pub mod page;
 pub mod page_store;
+pub(crate) mod page_map;
 pub mod paged;
 pub mod paged_meta;
 pub mod refcount;
@@ -48,7 +49,7 @@ pub use ckpt_pool::{checkpoint_pool_enabled, set_checkpoint_pool_enabled};
 pub use config::{Config, MAX_DEDUP_SHARDS, MetaDbJournalMode, PAGE_SIZE};
 pub use db::{
     Db, DbDedupIter, DbRangeIter, DbRefcountIter, DedupScanBatch, DedupScanCursor,
-    DeferredOutcomeHandle, DropReport, DropVolumeReport, FreedPbasSink, PendingState,
+    DeferredOutcomeHandle, DropReport, DropVolumeReport, FreedPbasSink, PendingState, RefcountAudit, RefcountRepair,
     ReadBatchStats, RestoreReport, SnapshotView, read_batch_enabled, read_batch_stats,
     set_read_batch_enabled,
 };

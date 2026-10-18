@@ -363,6 +363,9 @@ pub struct MetaMetricsSnapshot {
     pub flush_rc_segment_dir_pages: u64,
     pub flush_rc_segment_overlay_entries_max: u64,
     pub flush_rc_segment_condenses: u64,
+    /// Shard condenses postponed because the device's free headroom could not
+    /// cover their copy-on-write rewrite (the shard appended a segment instead).
+    pub flush_rc_condense_deferred_headroom: u64,
     pub rc_read_underflow_floored_total: u64,
     pub rc_mutation_underflow_clamped_total: u64,
     pub rc_staged_overlay_hits_total: u64,

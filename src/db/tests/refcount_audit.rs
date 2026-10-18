@@ -1,0 +1,408 @@
+use super::*;
+use tempfile::TempDir;
+
+fn cfg(dir: &std::path::Path) -> Config {
+    let mut cfg = Config::new(dir);
+    cfg.l2p_buffer_enabled = true;
+    cfg.rc_authoritative_reclaim = true;
+    cfg
+}
+
+fn lv(pba: Pba) -> L2pValue {
+    let mut v = [0u8; crate::paged::format::LEAF_VALUE_SIZE];
+    v[..8].copy_from_slice(&pba.to_be_bytes());
+    v[crate::paged::format::LEAF_VALUE_SIZE - 1] = 1;
+    L2pValue(v)
+}
+
+fn dv_for(pba: Pba) -> DedupValue {
+    let mut b = [0u8; crate::dedup_types::DEDUP_VALUE_SIZE];
+    b[..8].copy_from_slice(&pba.to_be_bytes());
+    DedupValue::new(b)
+}
+
+fn populate(db: &Db) {
+    for lba in 0u64..20 {
+        let mut tx = db.begin();
+        tx.l2p_remap(0, lba, lv(500 + lba % 7), None);
+        tx.commit_with_outcomes().unwrap();
+    }
+    for pba in 500u64..503 {
+        db.put_dedup(pba.to_le_bytes(), dv_for(pba)).unwrap();
+    }
+}
+
+fn skew(db: &Db, pba: Pba, delta: i64) {
+    db.stage_rc_deltas(&[(pba, delta)]).unwrap();
+}
+
+#[test]
+fn audit_is_clean_on_a_consistent_ledger_with_buffered_overwrites() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::create_with_config(cfg(dir.path())).unwrap();
+    populate(&db);
+    db.flush().unwrap();
+    // Overwrites still in the L2P buffer: the tree holds the old values.
+    for lba in 0u64..10 {
+        let mut tx = db.begin();
+        tx.l2p_remap(0, lba, lv(900 + lba), None);
+        tx.commit_with_outcomes().unwrap();
+    }
+    let audit = db.audit_refcounts(8).unwrap();
+    assert!(audit.is_clean(), "{audit:?}");
+    assert!(audit.pbas > 0);
+}
+
+#[test]
+fn audit_finds_and_repair_fixes_skewed_counts_durably() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::create_with_config(cfg(dir.path())).unwrap();
+        populate(&db);
+        db.flush().unwrap();
+        skew(&db, 500, -1); // under
+        skew(&db, 501, 2); // over
+        skew(&db, 777, 1); // rc without any claim
+        db.flush().unwrap();
+        let audit = db.audit_refcounts(8).unwrap();
+        assert_eq!((audit.under, audit.over), (1, 2), "{audit:?}");
+
+        let dry = db.repair_refcounts(true, 8).unwrap();
+        assert_eq!(dry.repaired, 0);
+        assert_eq!(dry.after, dry.before);
+        assert!(!db.audit_refcounts(8).unwrap().is_clean(), "dry run wrote nothing");
+
+        let repair = db.repair_refcounts(false, 8).unwrap();
+        assert_eq!(repair.repaired, 3);
+        assert!(repair.after.is_clean(), "{:?}", repair.after);
+    }
+    let db = Db::open_with_config(cfg(dir.path())).unwrap();
+    let audit = db.audit_refcounts(8).unwrap();
+    assert!(audit.is_clean(), "repair must be durable: {audit:?}");
+    assert_eq!(db.get_refcount(777).unwrap(), 0);
+}
+
+/// Device-backed config shaped like onyx's offline audit open (no async
+/// reclaim, no BFG workers): reopen loads the free list from the persisted
+/// bitmap instead of scanning.
+fn device_cfg(dir: &std::path::Path) -> Config {
+    let mut cfg = cfg(dir);
+    cfg.dedup_cuckoo_buckets = 256;
+    cfg.async_reclaim_enabled = false;
+    cfg.bfg_threads_enabled = false;
+    cfg.lineage_gc_enabled = false;
+    cfg.livelist_condense_min_segments = 0;
+    cfg.l2p_writeback_enabled = false;
+    cfg.reclaim_orphans_on_open = false;
+    cfg
+}
+
+/// Physically free (zero or Free-stamped) pages missing from the free list:
+/// reclaimed after the last bitmap publish and never handed out again.
+fn free_but_off_list(db: &Db) -> Vec<PageId> {
+    let reserve: std::collections::HashSet<PageId> =
+        crate::manifest::free_list_reserve_pids_all_slots(&db.page_store)
+            .into_iter()
+            .collect();
+    let (high_water, _) = db.page_store.snapshot_free_bitmap_and_high_water();
+    let mut lost = Vec::new();
+    for pid in FIRST_DATA_PAGE..high_water {
+        if reserve.contains(&pid) || db.page_store.is_on_free_list(pid) {
+            continue;
+        }
+        let raw = db.page_store.read_page_unchecked(pid).unwrap();
+        if raw.bytes().iter().all(|b| *b == 0)
+            || matches!(raw.header(), Ok(h) if h.page_type == crate::page::PageType::Free)
+        {
+            lost.push(pid);
+        }
+    }
+    lost
+}
+
+/// Pages the reopened store can never hand out again: unreachable from the
+/// manifest (verify's orphans) or [`free_but_off_list`].
+fn unallocatable_pages(db: &Db) -> Vec<PageId> {
+    let report = db
+        .verify(crate::verify::VerifyOptions::default())
+        .unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
+    let mut lost = report.orphan_pages;
+    lost.extend(free_but_off_list(db));
+    lost
+}
+
+fn open_device(
+    cfg: Config,
+    page_device: &Arc<crate::page_store::MemDevice>,
+    journal_device: &Arc<crate::lifecycle_log::MemJournalDevice>,
+) -> Arc<Db> {
+    Db::open_on_device_with_faults(
+        cfg,
+        FaultController::disabled(),
+        page_device.clone(),
+        journal_device.clone(),
+    )
+    .unwrap()
+}
+
+fn create_device(
+    page_device: &Arc<crate::page_store::MemDevice>,
+    journal_device: &Arc<crate::lifecycle_log::MemJournalDevice>,
+    dir: &std::path::Path,
+) -> Arc<Db> {
+    Db::create_on_device_with_faults(
+        device_cfg(dir),
+        FaultController::disabled(),
+        page_device.clone(),
+        journal_device.clone(),
+    )
+    .unwrap()
+}
+
+/// Repair COW-rewrites the touched refcount pages and frees the superseded
+/// ones after its publish; the persisted bitmap already lists them, so an
+/// offline caller that exits without the terminal drain leaks nothing.
+#[test]
+fn repair_leaks_no_pages_with_or_without_the_terminal_drain() {
+    for drain in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
+        let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+        {
+            let db = create_device(&page_device, &journal_device, dir.path());
+            populate(&db);
+            db.flush().unwrap();
+            skew(&db, 500, -1);
+            skew(&db, 777, 1);
+            db.flush().unwrap();
+            db.drain_deferred_reclaim_durable().unwrap();
+        }
+        let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
+        assert!(unallocatable_pages(&db).is_empty(), "baseline leaks");
+        let repair = db.repair_refcounts(false, 8).unwrap();
+        assert_eq!(repair.repaired, 2);
+        if drain {
+            db.drain_deferred_reclaim_durable().unwrap();
+        }
+        drop(db);
+
+        let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
+        assert!(db.audit_refcounts(8).unwrap().is_clean());
+        let lost = unallocatable_pages(&db);
+        assert!(lost.is_empty(), "drain={drain}: repair leaked {lost:?}");
+    }
+}
+
+/// A crash right after a publish loses neither the pages it superseded nor
+/// those still awaiting reclaim (an epoch pin holds them deferred, never
+/// Free-stamped): the published bitmap lists both. Before it did, each crash
+/// leaked the whole deferred backlog plus the last checkpoint's superseded set.
+#[test]
+fn crash_after_publish_leaks_no_superseded_or_deferred_page() {
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    {
+        let db = create_device(&page_device, &journal_device, dir.path());
+        populate(&db);
+        db.flush().unwrap();
+        db.drain_deferred_reclaim_durable().unwrap();
+    }
+    {
+        let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
+        // L2P COW + refcount COW + a dedup checkpoint, published twice; the
+        // second publish runs under a reader pin, so its post-publish frees
+        // stay deferred.
+        for round in 0u64..2 {
+            for lba in 0u64..20 {
+                let mut tx = db.begin();
+                tx.l2p_remap(0, lba, lv(600 + round * 50 + lba % 5), None);
+                tx.commit_with_outcomes().unwrap();
+            }
+            db.put_dedup((900 + round).to_le_bytes(), dv_for(600 + round * 50))
+                .unwrap();
+            if round == 0 {
+                db.flush().unwrap();
+            } else {
+                let pin = db.page_store.epoch().pin();
+                db.flush().unwrap();
+                assert!(db.page_store.deferred_free_len() > 0, "nothing held deferred");
+                drop(pin);
+            }
+        }
+        // Crash: no terminal drain, no further publish.
+    }
+    let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
+    assert!(db.audit_refcounts(8).unwrap().is_clean());
+    let lost = unallocatable_pages(&db);
+    assert!(lost.is_empty(), "crash leaked {lost:?}");
+}
+
+/// Pages a tree allocates between a checkpoint's sample and its manifest —
+/// fresh allocation batches for COWs of the NEXT generation, never referenced
+/// by this one — are recorded free in its bitmap: a crash right after that
+/// publish leaks none of them. The flush is held between its page IO and its
+/// manifest while a writer COWs enough leaves to take new batches.
+#[test]
+fn crash_after_publish_leaks_no_batch_taken_mid_checkpoint() {
+    use crate::testing::faults::{FaultAction, FaultPoint};
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    let mut cfg = device_cfg(dir.path());
+    cfg.shards_per_partition = 1;
+    // Remaps COW the tree at apply time (no L2P buffer to defer them into the
+    // checkpoint's fold), like the box's background prefold does.
+    cfg.l2p_buffer_enabled = false;
+    {
+        let db = Db::create_on_device_with_faults(
+            cfg.clone(),
+            FaultController::disabled(),
+            page_device.clone(),
+            journal_device.clone(),
+        )
+        .unwrap();
+        // One mapping per leaf, so every later overwrite COWs a whole leaf.
+        for i in 0u64..600 {
+            let mut tx = db.begin();
+            tx.l2p_remap(0, i * 512, lv(10_000 + i), None);
+            tx.commit_with_outcomes().unwrap();
+        }
+        db.flush().unwrap();
+        db.drain_deferred_reclaim_durable().unwrap();
+    }
+    {
+        let faults = FaultController::new();
+        let db = Db::open_on_device_with_faults(
+            cfg.clone(),
+            faults.clone(),
+            page_device.clone(),
+            journal_device.clone(),
+        )
+        .unwrap();
+        for i in 0u64..600 {
+            let mut tx = db.begin();
+            tx.l2p_remap(0, i * 512, lv(20_000 + i), None);
+            tx.commit_with_outcomes().unwrap();
+        }
+        let point = FaultPoint::DeadListPostSegWriteBeforeManifest;
+        faults.install(point, 1, FaultAction::Block);
+        let flusher = {
+            let db = db.clone();
+            std::thread::spawn(move || db.flush())
+        };
+        while faults.hits(point) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Sampled; held before its manifest. COW every leaf again.
+        for i in 0u64..600 {
+            let mut tx = db.begin();
+            tx.l2p_remap(0, i * 512, lv(30_000 + i), None);
+            tx.commit_with_outcomes().unwrap();
+        }
+        faults.release_block(point);
+        flusher.join().unwrap().unwrap();
+        // Crash: no further publish, no terminal drain.
+    }
+    let db = open_device(cfg, &page_device, &journal_device);
+    let lost = unallocatable_pages(&db);
+    assert!(lost.is_empty(), "crash leaked {} pages: {lost:?}", lost.len());
+}
+
+/// The recovery commit of an open frees what it supersedes only after it is
+/// durable — here the condense-on-open of accumulated delta-run segments (the
+/// folded base's old pages, the segment pages). Its bitmap lists them, so an
+/// offline tool that exits right after the open (or a crash before the first
+/// checkpoint) leaks none of them.
+#[test]
+fn exiting_right_after_a_condense_on_open_leaks_nothing() {
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    let mut cfg = device_cfg(dir.path());
+    cfg.bfg_threads_enabled = true;
+    cfg.rc_checkpoint_streaming_enabled = true;
+    cfg.rc_delta_run_persist_enabled = true;
+    cfg.rc_condense_interval_cycles = 1_000_000;
+    {
+        let db = Db::create_on_device_with_faults(
+            cfg.clone(),
+            FaultController::disabled(),
+            page_device.clone(),
+            journal_device.clone(),
+        )
+        .unwrap();
+        // Each flush appends a segment; nothing condenses before the crash.
+        for round in 0u64..4 {
+            for i in 0u64..300 {
+                let mut tx = db.begin();
+                tx.l2p_remap(0, i, lv(40_000 + i * 400 + round), None);
+                tx.commit_with_outcomes().unwrap();
+            }
+            db.flush().unwrap();
+        }
+        assert!(db.manifest().refcount_delta_run_heads.iter().any(|&h| h != crate::types::NULL_PAGE));
+    }
+    // Condense-on-open, then exit at once.
+    drop(open_device(cfg.clone(), &page_device, &journal_device));
+    let db = open_device(cfg, &page_device, &journal_device);
+    assert!(db.audit_refcounts(8).unwrap().is_clean());
+    let lost = unallocatable_pages(&db);
+    assert!(lost.is_empty(), "open leaked {} pages: {lost:?}", lost.len());
+}
+
+/// `device_free_list_scan_on_open` returns pages the bitmap lost — here a
+/// page freed and Free-stamped after the last publish, then a crash — and the
+/// recovered list survives a normal reopen.
+#[test]
+fn device_free_list_scan_recovers_pages_freed_after_the_last_bitmap() {
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    let lost_pid = {
+        let db = create_device(&page_device, &journal_device, dir.path());
+        populate(&db);
+        let pid = db.page_store.allocate().unwrap();
+        let mut page = crate::page::Page::new(crate::page::PageHeader::new(
+            crate::page::PageType::PagedLeaf,
+            1,
+        ));
+        page.seal();
+        db.page_store.write_page(pid, &page).unwrap();
+        db.flush().unwrap();
+        db.drain_deferred_reclaim_durable().unwrap();
+        // After the last publish: freed + Free-stamped, never persisted.
+        db.page_store.free(pid, 1).unwrap();
+        db.page_store.try_reclaim().unwrap();
+        pid
+    };
+    {
+        let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
+        assert_eq!(free_but_off_list(&db), vec![lost_pid], "self-proof");
+    }
+
+    let mut scan_cfg = device_cfg(dir.path());
+    scan_cfg.device_free_list_scan_on_open = true;
+    {
+        let db = open_device(scan_cfg, &page_device, &journal_device);
+        assert!(free_but_off_list(&db).is_empty());
+        assert!(db.page_store.is_on_free_list(lost_pid));
+        assert!(db.audit_refcounts(8).unwrap().is_clean());
+        db.flush().unwrap();
+        db.drain_deferred_reclaim_durable().unwrap();
+    }
+    let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
+    assert!(free_but_off_list(&db).is_empty(), "the rebuilt list must persist");
+    assert!(unallocatable_pages(&db).is_empty());
+    assert!(db.audit_refcounts(8).unwrap().is_clean());
+}
+
+#[test]
+fn audit_refuses_snapshots() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::create_with_config(cfg(dir.path())).unwrap();
+    populate(&db);
+    db.take_snapshot(0).unwrap();
+    assert!(db.audit_refcounts(8).is_err());
+}

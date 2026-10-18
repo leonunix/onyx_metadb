@@ -18,7 +18,6 @@ fn device_cfg(dir: &TempDir) -> Config {
     cfg.dedup_cuckoo_buckets = 256;
     cfg.async_reclaim_enabled = false;
     cfg.lineage_gc_enabled = false;
-    cfg.dedup_drainer_enabled = false;
     cfg.l2p_writeback_enabled = false;
     cfg.bfg_threads_enabled = false;
     cfg.livelist_condense_min_segments = 0;
@@ -139,75 +138,34 @@ fn device_capacity_exhausted_is_clean_and_reopens() {
     );
 }
 
-/// 3d MUST-FIX regression: a crash back to an older manifest generation must not
-/// let the allocator re-hand-out a page the (generation-stable, in-place) cuckoo
-/// dedup meta chain still references above that generation's `page_high_water`.
-///
-/// Setup: flush → gen N (`page_high_water = H_N`). Then put more dedup entries
-/// (allocating cuckoo pages `P > H_N`) and durably sync ONLY the dedup meta +
-/// page content (`flush_meta` + `page_store.sync`) — NOT a fresh manifest. Drop
-/// without a flush (crash). On reopen the manifest is still gen N (`H_N`), but
-/// the dedup index loads the synced-in-place chain referencing `P`. The device
-/// open MUST lift the bounded-scan frontier to `max(H_N, dedup_max+1)` so `P`
-/// is marked live and never re-allocated.
+/// A crash between checkpoints loses exactly the dedup mutations of the
+/// unpublished BFGs: reopen sees the dedup index as the last published
+/// manifest names it (never ahead of the refcount ledger, which is restored
+/// to the same generation), and no allocation aliases a live dedup page.
 #[test]
-fn device_open_lifts_frontier_past_dedup_pages() {
+fn device_crash_between_checkpoints_reopens_dedup_at_published_state() {
     let dir = TempDir::new().unwrap();
     let (page_dev, journal_dev, db) = mk_db_on_device(&dir, 8192, 512);
 
-    // Gen N: a first cohort of dedup entries, made fully durable + covered by
-    // the manifest.
     for n in 1u64..30 {
         db.put_dedup(h(n), dv(n as u8)).unwrap();
     }
     db.flush().unwrap();
-    // Persist an empty larger NEW table. Its stable meta head is now covered by
-    // gen N, while data pages populated below remain a between-manifest update.
-    db.dedup_resize_begin(1024).unwrap();
-    let durable_n = crate::manifest::ManifestStore::load_latest(&db.page_store)
-        .unwrap()
-        .unwrap();
-    assert_eq!(db.manifest(), durable_n.manifest);
-    let high_water_n = db.manifest().page_high_water;
-    assert!(high_water_n > FIRST_DATA_PAGE);
+    let root_n = db.manifest().dedup_index_shard_heads[0][0];
 
-    // A completed flush can leave reusable interior pages below H_N. Consume
-    // them first so the between-flush cuckoo growth deterministically extends
-    // the frontier instead of merely popping old free-list entries.
-    while db.page_store.free_list_len() > 0 {
-        let _ = db.page_store.allocate().unwrap();
-    }
-
-    // Between-flush cohort: allocate more cuckoo pages ABOVE H_N. Distinct
-    // fingerprints force fresh bucket/data pages.
+    // Between-checkpoint cohort: staged only, never drained.
     for n in 200u64..400 {
         db.put_dedup(hash_full(n, n.wrapping_mul(7)), dv((n % 250) as u8))
             .unwrap();
     }
-    // Make the dedup meta chain (referencing the new pages) + page content
-    // durable, but do NOT commit a new manifest — this is exactly the window a
-    // crash between `page_store.sync()` and the gen N+1 manifest slot exposes.
-    db.dedup_index.flush_meta().unwrap();
-    db.page_store.sync().unwrap();
-
-    // The bug condition: the durable (gen N) manifest does NOT cover the
-    // between-flush dedup pages — the dedup index references a page id ABOVE
-    // `page_high_water`. (The dedup meta chain head is generation-stable + was
-    // rewritten in place + synced, so gen N's manifest reaches it.)
-    let dedup_max = db.dedup_index.max_referenced_page_id();
     assert_eq!(
-        db.manifest().page_high_water,
-        high_water_n,
-        "manifest advanced unexpectedly"
-    );
-    assert!(
-        dedup_max > high_water_n,
-        "test precondition not met: dedup_max {dedup_max} must exceed gen-N page_high_water {high_water_n}"
+        db.dedup_index.meta_page_id(),
+        root_n,
+        "staging must not touch the published dedup root"
     );
 
     // Crash: drop without a flush. Manifest stays at gen N.
     drop(db);
-
     let db = Db::open_on_device_with_faults(
         device_cfg(&dir),
         FaultController::disabled(),
@@ -215,34 +173,24 @@ fn device_open_lifts_frontier_past_dedup_pages() {
         journal_dev,
     )
     .unwrap();
-
-    // THE FIX: the bounded scan lifted its frontier to
-    // `max(page_high_water, dedup.max_referenced_page_id()+1)`, so every
-    // dedup-referenced page is marked live and the allocator grows ABOVE them.
-    // Without the ceiling the scan would stop at H_N (<= dedup_max) and the next
-    // allocation would re-hand-out a page the live dedup index still points at.
-    // (The reopen then re-commits the manifest at this lifted high_water, which
-    // is exactly the self-heal we want — so we assert on the recovered
-    // high_water, not the manifest value.)
-    let recovered_dedup_max = db.dedup_index.max_referenced_page_id();
-    assert!(
-        db.page_store.high_water() > recovered_dedup_max,
-        "device open failed to lift frontier past dedup pages: high_water {} <= dedup_max {}",
-        db.page_store.high_water(),
-        recovered_dedup_max
-    );
-    // Dedup-referenced pages are typed, so the bounded scan marks them live (not
-    // free) and no allocation can alias one. Drain the reusable free list and
-    // confirm it holds none of the dedup data pages. (Free pages BELOW
-    // `dedup_max` that are not dedup-referenced — e.g. superseded COW pages —
-    // are legitimately reusable, so the bound is per-page, not `> dedup_max`.)
+    for n in 1u64..30 {
+        assert_eq!(db.get_dedup(&h(n)).unwrap(), Some(dv(n as u8)), "n={n}");
+    }
+    for n in 200u64..400 {
+        assert_eq!(
+            db.get_dedup(&hash_full(n, n.wrapping_mul(7))).unwrap(),
+            None,
+            "unpublished dedup put {n} survived the crash"
+        );
+    }
+    assert_eq!(db.dedup_index.recount().unwrap(), 29);
     let dedup_pages: std::collections::HashSet<PageId> =
-        db.dedup_index.data_page_ids().into_iter().collect();
+        db.dedup_index.referenced_page_ids().into_iter().collect();
     for _ in 0..db.page_store.free_list_len() + 8 {
         let p = db.page_store.allocate().unwrap();
         assert!(
             !dedup_pages.contains(&p),
-            "allocator handed out live dedup data page {p}"
+            "allocator handed out live dedup page {p}"
         );
     }
 }
@@ -419,10 +367,11 @@ fn device_persisted_free_list_roundtrips_without_scan() {
     )
     .unwrap();
 
-    // Fast path (no scan) recovers high_water exactly, and a free list that is a
-    // safe snapshot: non-empty and never larger than the store held at close
-    // (the bitmap never invents free pages; it may omit the few pages the flush
-    // reclaimed after its commit snapshot — see `ManifestStore::commit`).
+    // Fast path (no scan) recovers high_water exactly, and at least the free
+    // list the store held at close: the bitmap also lists every page the flush
+    // freed after its commit snapshot (they were superseded or awaiting
+    // reclaim then) plus unused allocation reserves. It never lists a page the
+    // manifest still references — verify checks exactly that.
     assert_eq!(
         db.page_store.high_water(),
         hw,
@@ -430,9 +379,13 @@ fn device_persisted_free_list_roundtrips_without_scan() {
     );
     let reopened_fll = db.page_store.free_list_len();
     assert!(
-        reopened_fll > 0 && reopened_fll <= fll,
-        "bitmap-recovered free_list_len {reopened_fll} not in (0, {fll}]"
+        reopened_fll >= fll,
+        "bitmap-recovered free_list_len {reopened_fll} < {fll} held at close"
     );
+    let report = db
+        .verify(crate::verify::VerifyOptions::default())
+        .unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
     for i in 0u64..300 {
         assert_eq!(
             db.get(0, i).unwrap(),
@@ -551,7 +504,11 @@ fn device_persisted_free_list_run_relocates_on_growth() {
         hw,
         "high_water regressed after relocation reopen"
     );
-    assert!(db.page_store.free_list_len() <= fll && db.page_store.free_list_len() > 30_000);
+    assert!(db.page_store.free_list_len() >= fll);
+    let report = db
+        .verify(crate::verify::VerifyOptions::default())
+        .unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
     for i in 0u64..64 {
         assert_eq!(
             db.get(0, i).unwrap(),
@@ -561,67 +518,55 @@ fn device_persisted_free_list_run_relocates_on_growth() {
     }
 }
 
-/// The persisted-free-list fast path must preserve the dedup-frontier invariant
-/// through the reconciliation (not the bounded scan). Setup: gen N persists a
-/// bitmap that includes interior free pages, THEN an uncommitted newer
-/// generation's dedup growth pops those interior pages (`P < page_high_water`)
-/// and makes them durable without a manifest commit. On reopen the gen-N bitmap
-/// still marks `P` free — the fix removes every live-dedup-referenced page from
-/// the loaded free list, so the allocator can never re-hand-out `P`.
+/// A checkpoint whose pages are written + synced but whose manifest never
+/// publishes (crash in the Io → Manifest window) leaves no trace: reopen sees
+/// the previous generation's dedup index exactly, and the persisted free-list
+/// bitmap of that generation never re-hands-out a page it references.
 #[test]
-fn device_persisted_free_list_preserves_dedup_frontier() {
+fn device_unpublished_dedup_checkpoint_is_invisible_after_reopen() {
     let dir = TempDir::new().unwrap();
-    let (page_dev, journal_dev, db) = mk_db_on_device(&dir, 8192, 512);
+    let page_dev = Arc::new(MemDevice::new(8192));
+    let journal_dev = Arc::new(MemJournalDevice::new(512));
+    let faults = FaultController::new();
+    let db = Db::create_on_device_with_faults(
+        device_cfg(&dir),
+        faults.clone(),
+        page_dev.clone(),
+        journal_dev.clone(),
+    )
+    .unwrap();
 
-    // Gen N cohort + a pool of interior free pages, all persisted in the bitmap.
     for n in 1u64..30 {
         db.put_dedup(h(n), dv(n as u8)).unwrap();
     }
     make_interior_free_pages(&db, 200);
     db.flush().unwrap();
-    let durable = crate::manifest::ManifestStore::load_latest(&db.page_store)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        db.manifest(),
-        durable.manifest,
-        "cached manifest must match the exact generation published by prepare_commit"
-    );
-    let high_water_n = db.manifest().page_high_water;
     assert_ne!(db.manifest().free_list_head, crate::types::NULL_PAGE);
-    let free_before = db.page_store.free_list_len();
-    assert!(free_before > 0);
 
-    // Between-flush cohort: fresh fingerprints allocate cuckoo pages, popping the
-    // interior free pages (all `< high_water_n`) the gen-N bitmap marks free.
+    // Next generation: deletes + overwrites + fresh inserts, drained and
+    // written by the checkpoint, which then fails before its manifest.
+    for n in 1u64..10 {
+        db.delete_dedup(h(n)).unwrap();
+    }
+    for n in 10u64..20 {
+        db.put_dedup(h(n), dv(200)).unwrap();
+    }
     for n in 200u64..400 {
         db.put_dedup(hash_full(n, n.wrapping_mul(7)), dv((n % 250) as u8))
             .unwrap();
     }
-    db.dedup_index.flush_meta().unwrap();
-    db.page_store.sync().unwrap();
-
-    // Precondition: dedup now references at least one page BELOW gen-N's
-    // high-water — i.e. an interior page the persisted bitmap still lists free.
-    let interior_dedup = db
-        .dedup_index
-        .referenced_page_ids()
-        .into_iter()
-        .any(|p| p < high_water_n);
-    assert!(
-        interior_dedup,
-        "test precondition not met: no dedup page landed below gen-N high_water {high_water_n} \
-         (free pool exhausted?)"
+    faults.install(
+        crate::testing::faults::FaultPoint::DeadListPostSegWriteBeforeManifest,
+        1,
+        crate::testing::faults::FaultAction::Error,
     );
-    assert_eq!(
-        db.manifest().page_high_water,
-        high_water_n,
-        "manifest advanced unexpectedly"
-    );
+    // The fault point sits after the global write + sync; the dead-list
+    // segment it guards may be empty, so force one dead record.
+    db.insert(0, 1, v(1)).unwrap();
+    db.insert(0, 1, v(2)).unwrap();
+    assert!(db.flush().is_err(), "injected pre-manifest fault must fail the flush");
 
-    // Crash: manifest stays at gen N (with the gen-N bitmap).
     drop(db);
-
     let db = Db::open_on_device_with_faults(
         device_cfg(&dir),
         FaultController::disabled(),
@@ -629,16 +574,14 @@ fn device_persisted_free_list_preserves_dedup_frontier() {
         journal_dev,
     )
     .unwrap();
-
-    // The reconciliation dropped every live dedup page from the loaded free list,
-    // so no allocation aliases a page the dedup index still points at — including
-    // the interior pages the gen-N bitmap wrongly marked free.
+    for n in 1u64..30 {
+        assert_eq!(db.get_dedup(&h(n)).unwrap(), Some(dv(n as u8)), "n={n}");
+    }
+    for n in 200u64..400 {
+        assert_eq!(db.get_dedup(&hash_full(n, n.wrapping_mul(7))).unwrap(), None);
+    }
     let dedup_pages: std::collections::HashSet<PageId> =
         db.dedup_index.referenced_page_ids().into_iter().collect();
-    assert!(
-        dedup_pages.iter().any(|&p| p < high_water_n),
-        "recovered dedup index lost its interior references"
-    );
     for _ in 0..db.page_store.free_list_len() + 8 {
         let p = db.page_store.allocate().unwrap();
         assert!(
@@ -751,12 +694,12 @@ fn device_reconciles_and_verifies_free_list_reserve() {
     );
 }
 
-/// Refcount's meta head is generation-stable and updated in place. New RC data
-/// or continuation pages can therefore become durable before the manifest that
-/// advances `page_high_water`: reopen must protect both pages an older bitmap
-/// still marks free and pages above that manifest frontier.
+/// A refcount fold that no manifest has published leaves no trace: its data
+/// pages and page map went to fresh pids, so reopen (with the older
+/// generation's persisted free bitmap) sees the published ledger exactly and
+/// never re-hands-out a page that ledger references.
 #[test]
-fn device_persisted_free_list_reconciles_refcount_stable_head() {
+fn device_unpublished_refcount_fold_is_invisible_after_reopen() {
     let dir = TempDir::new().unwrap();
     let (page_dev, journal_dev, db) = mk_db_on_device(&dir, 8192, 512);
     make_interior_free_pages(&db, 200);
@@ -765,80 +708,31 @@ fn device_persisted_free_list_reconciles_refcount_stable_head() {
         .stage_unskippable(0, 0, 1, 1)
         .unwrap();
     db.flush().unwrap();
-
     let manifest_n = crate::manifest::ManifestStore::load_latest(&db.page_store)
         .unwrap()
         .unwrap()
         .manifest;
-    let high_water_n = manifest_n.page_high_water;
-    // Persist the current runtime free set as generation N. Normal flush takes
-    // its snapshot before post-publish reclaim, so construct the same older-
-    // bitmap crash window explicitly and deterministically for this test.
-    let (bitmap_high_water, bitmap) = db.page_store.snapshot_free_bitmap_and_high_water();
-    assert_eq!(bitmap_high_water, high_water_n);
-    let run =
-        crate::manifest::catalog::free_list_run_pids(&db.page_store, manifest_n.free_list_head)
-            .unwrap();
-    let sealed =
-        crate::manifest::catalog::seal_free_list_run(&run, &bitmap, manifest_n.checkpoint_lsn)
-            .unwrap();
-    db.page_store.write_sealed_page_runs(sealed).unwrap();
-    db.page_store.sync().unwrap();
-    let persisted_free: std::collections::HashSet<PageId> =
-        crate::manifest::catalog::decode_free_list_bitmap(&bitmap, high_water_n)
-            .into_iter()
-            .collect();
-    assert!(!persisted_free.is_empty());
-
-    let rc = &db.refcount_shards[0].rc;
     let root = manifest_n.refcount_shard_roots[0];
-    let before: std::collections::HashSet<PageId> =
+    let published: std::collections::HashSet<PageId> =
         crate::refcount::PagedRefcountArray::referenced_page_ids(&db.page_store, root)
             .unwrap()
             .into_iter()
             .collect();
 
-    // First stable-head rewrite consumes an interior pid the gen-N bitmap still
-    // marks free.
+    // Cold folds (interior + frontier pages), written but never published.
+    let rc = &db.refcount_shards[0].rc;
     let pba_interior = crate::refcount::ENTRIES_PER_PAGE as Pba;
     rc.stage_unskippable(0, pba_interior, 1, 2).unwrap();
+    rc.stage_unskippable(0, 0, 1, 2).unwrap();
     rc.flush().unwrap();
-    let after_interior: std::collections::HashSet<PageId> =
-        crate::refcount::PagedRefcountArray::referenced_page_ids(&db.page_store, root)
-            .unwrap()
-            .into_iter()
-            .collect();
-    assert!(
-        after_interior
-            .difference(&before)
-            .any(|pid| persisted_free.contains(pid)),
-        "RC update did not consume an interior page from the persisted bitmap"
-    );
-
-    // Exhaust runtime reusable pages, then force a continuation + data page at
-    // the frontier without publishing a newer manifest.
     while db.page_store.free_list_len() > 0 {
         let _ = db.page_store.allocate().unwrap();
     }
-    let page_idx = crate::paged_meta::head_capacity(0) + 1;
-    let pba_frontier = (page_idx * crate::refcount::ENTRIES_PER_PAGE) as Pba;
+    let pba_frontier = ((crate::page_map::ROOT_FANOUT + 1) * crate::refcount::ENTRIES_PER_PAGE) as Pba;
     rc.stage_unskippable(0, pba_frontier, 1, 3).unwrap();
     rc.flush().unwrap();
     db.page_store.sync().unwrap();
-    let durable_refs =
-        crate::refcount::PagedRefcountArray::referenced_page_ids(&db.page_store, root).unwrap();
-    assert!(
-        durable_refs.iter().any(|pid| *pid >= high_water_n),
-        "RC update did not grow past gen-N high-water {high_water_n}"
-    );
-    assert_eq!(
-        crate::manifest::ManifestStore::load_latest(&db.page_store)
-            .unwrap()
-            .unwrap()
-            .manifest
-            .page_high_water,
-        high_water_n
-    );
+    assert_ne!(rc.meta_page_id(), root, "the fold built a new map");
     drop(db);
 
     let db = Db::open_on_device_with_faults(
@@ -848,23 +742,15 @@ fn device_persisted_free_list_reconciles_refcount_stable_head() {
         journal_dev,
     )
     .unwrap();
-    assert_eq!(db.refcount_shards[0].rc.get(pba_interior).unwrap(), 1);
-    assert_eq!(db.refcount_shards[0].rc.get(pba_frontier).unwrap(), 1);
-    let reopened_refs: std::collections::HashSet<PageId> =
-        crate::refcount::PagedRefcountArray::referenced_page_ids(
-            &db.page_store,
-            db.manifest().refcount_shard_roots[0],
-        )
-        .unwrap()
-        .into_iter()
-        .collect();
-    let max_ref = reopened_refs.iter().copied().max().unwrap();
-    assert!(db.page_store.high_water() > max_ref);
+    assert_eq!(db.manifest().refcount_shard_roots[0], root);
+    assert_eq!(db.refcount_shards[0].rc.get(0).unwrap(), 1, "published value");
+    assert_eq!(db.refcount_shards[0].rc.get(pba_interior).unwrap(), 0);
+    assert_eq!(db.refcount_shards[0].rc.get(pba_frontier).unwrap(), 0);
     for _ in 0..db.page_store.free_list_len() + 8 {
         let pid = db.page_store.allocate().unwrap();
         assert!(
-            !reopened_refs.contains(&pid),
-            "allocator handed out live refcount page {pid}"
+            !published.contains(&pid),
+            "allocator handed out published refcount page {pid}"
         );
     }
 }

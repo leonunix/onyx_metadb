@@ -164,6 +164,30 @@ pub(super) fn flush_locked_l2p_shards(guards: &mut [RwLockWriteGuard<'_, PagedL2
     Ok(())
 }
 
+/// Call right before a cold-path manifest commit that is followed by
+/// [`commit_l2p_checkpoint`] / [`commit_refcount_checkpoint`]: stage what those
+/// will free (plus the trees' unused allocation reserves and `extra`) as free
+/// in the commit's persisted bitmap
+/// ([`crate::manifest::ManifestStore::stage_free_after_restart`]). The commit
+/// does not reference any of it, so a crash — or an offline tool exiting —
+/// right after the commit leaks none of it.
+pub(super) fn stage_cold_commit_restart_free(
+    store: &mut crate::manifest::ManifestStore,
+    guards: &[RwLockWriteGuard<'_, PagedL2p>],
+    shards: &[Shard],
+    extra: &[PageId],
+) {
+    let mut pids: Vec<PageId> = extra.to_vec();
+    for tree in guards {
+        pids.extend(tree.retired_page_ids());
+        pids.extend(tree.unused_allocation_ids());
+    }
+    for shard in shards {
+        pids.extend(shard.rc.pending_superseded(shard.rc.meta_page_id()));
+    }
+    store.stage_free_after_restart(pids);
+}
+
 pub(super) fn commit_l2p_checkpoint(
     guards: &mut [RwLockWriteGuard<'_, PagedL2p>],
     generation: Lsn,
@@ -178,7 +202,13 @@ pub(super) fn commit_l2p_checkpoint(
 /// (sample-phase `RcShard::flush` already wrote everything synchronously).
 /// Kept for call-site stability while the open / flush paths still mention
 /// "refcount checkpoint".
-pub(super) fn commit_refcount_checkpoint(_shards: &[Shard], _generation: Lsn) -> Result<()> {
+/// A cold-path manifest commit that recorded every shard's current root
+/// (`refresh_manifest_entries`) is durable: release the refcount pages those
+/// roots no longer reference.
+pub(super) fn commit_refcount_checkpoint(shards: &[Shard], generation: Lsn) -> Result<()> {
+    for shard in shards {
+        shard.rc.release_published(shard.rc.meta_page_id(), generation);
+    }
     Ok(())
 }
 

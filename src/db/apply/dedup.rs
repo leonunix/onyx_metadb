@@ -14,14 +14,11 @@ use super::*;
 /// | `Some(p)` | yes                | none (idempotent re-put) |
 /// | `Some(p)` | no                 | decref(p) + incref(new) |
 ///
-/// `old_pba` is captured at `Transaction::commit` time and embedded in
-/// the `WalOp::DedupPut` record (WAL schema 0xB8), so the apply path is
-/// deterministic from the WAL alone — no dedup_index read here. That
-/// matters for replay: dedup_index data pages are written eagerly per
-/// op (only the meta page is checkpoint-gated; see
-/// `lifecycle.rs::open_with_config_and_faults`), so reading the on-disk
-/// dedup_index during replay would observe a state already reflecting
-/// ops above `checkpoint_lsn` and stage the wrong rc deltas.
+/// `old_pba` is captured at `Transaction::commit` time from the logical
+/// index and embedded in the op, so apply needs no dedup_index read. The
+/// put itself only stages into `bfg`'s slot; the cuckoo pages change when
+/// that BFG's checkpoint drains the slot, atomically with the rc delta
+/// staged here (see [`crate::dedup::index`]).
 pub(in crate::db) fn apply_dedup_put_with_rc(
     dedup_index: &crate::dedup::DedupIndex,
     refcount_shards: &[Shard],
@@ -47,7 +44,7 @@ pub(in crate::db) fn apply_dedup_put_with_rc(
     // doing it before the rc stage is safe — the only remaining error source
     // (an rc-shard fault) is a genuine corruption, not the routine full-table
     // case the old "rc before put" ordering was guarding against.
-    let placed = dedup_index.stage_put(hash, value, lsn)?;
+    let placed = dedup_index.stage_put(bfg, hash, value, lsn)?;
     if !placed {
         // Dropped on cuckoo saturation. Same accounting as the lane path's
         // `flush_pending_puts`: a saturating drop is a genuinely-new insert
@@ -101,7 +98,7 @@ pub(in crate::db) fn apply_dedup_delete_with_rc(
             .rc
             .stage_decref_if_positive(bfg, pba, lsn)?;
     }
-    dedup_index.stage_delete(hash, lsn)?;
+    dedup_index.stage_delete(bfg, hash, lsn)?;
     Ok(())
 }
 

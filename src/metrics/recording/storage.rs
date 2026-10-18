@@ -295,6 +295,11 @@ impl MetaMetrics {
             .fetch_add(condenses, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_rc_condense_deferred_headroom(&self, shards: u64) {
+        self.flush_rc_condense_deferred_headroom
+            .fetch_add(shards, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_flush_rc_fold_service(&self, service_us: u64) {
         self.flush_rc_fold_service_us
             .fetch_add(service_us, Ordering::Relaxed);
@@ -769,42 +774,30 @@ impl MetaMetrics {
         self.rc_drainer_preempts.fetch_add(1, Ordering::Relaxed);
     }
 
-    // --- async dedup-index drainer (mirrors rc_drainer_*) ---
+    // --- dedup checkpoint drain (reported under the historical
+    // `dedup_drainer_*` names; wakes / preempts / backpressure stay 0) ---
 
-    pub(crate) fn record_dedup_drainer_cycle(&self, entries: usize, elapsed: Duration) {
-        self.dedup_drainer_cycles.fetch_add(1, Ordering::Relaxed);
-        self.dedup_drainer_drained_entries
-            .fetch_add(entries as u64, Ordering::Relaxed);
+    pub(crate) fn record_dedup_checkpoint_drain(
+        &self,
+        entries: usize,
+        dropped: usize,
+        staged: usize,
+        elapsed: Duration,
+    ) {
+        if entries > 0 {
+            self.dedup_drainer_cycles.fetch_add(1, Ordering::Relaxed);
+            self.dedup_drainer_drained_entries
+                .fetch_add(entries as u64, Ordering::Relaxed);
+        }
         record_duration(
             &self.dedup_drainer_cycle_us,
             &self.dedup_drainer_cycle_max_us,
             elapsed,
         );
-    }
-
-    pub(crate) fn record_dedup_drainer_wake(&self) {
-        self.dedup_drainer_wakes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_dedup_drainer_preempt(&self) {
-        self.dedup_drainer_preempts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_dedup_drainer_checkpoint_wait(&self, elapsed: Duration) {
-        record_duration(
-            &self.dedup_drainer_checkpoint_wait_us,
-            &self.dedup_drainer_checkpoint_wait_max_us,
-            elapsed,
-        );
-    }
-
-    pub(crate) fn record_dedup_drainer_staged_active(&self, total_active: usize) {
-        fetch_max(&self.dedup_drainer_staged_active_max, total_active as u64);
-    }
-
-    pub(crate) fn record_dedup_drainer_backpressure_drain(&self) {
-        self.dedup_drainer_backpressure_drains
-            .fetch_add(1, Ordering::Relaxed);
+        fetch_max(&self.dedup_drainer_staged_active_max, staged as u64);
+        if dropped > 0 {
+            self.record_dedup_promote_dropped_saturated(dropped as u64);
+        }
     }
 }
 

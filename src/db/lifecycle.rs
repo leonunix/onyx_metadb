@@ -242,17 +242,57 @@ struct DeadListSegmentPlan {
     kind: DeadListKind,
 }
 
-/// RAII counterpart for the async dedup-index drainers: the flush
-/// checkpoint barrier preempts them + final-drains staging, and this
-/// guard re-arms them on every flush exit path. `resume_drainers` is
-/// idempotent (no-op when the drainer is disabled / not attached).
-struct DedupDrainerResumeGuard<'a> {
-    dedup_index: &'a std::sync::Arc<crate::dedup::DedupIndex>,
+/// Owns a sync cycle's dedup checkpoint, and the dedup writer lock, from the
+/// drain until the install. Dropping it un-installed (any error or early
+/// exit) hands the checkpoint's fresh pids back; staging still holds the
+/// drained mutations for the next attempt.
+struct DedupCheckpointGuard<'a> {
+    dedup_index: &'a crate::dedup::DedupIndex,
+    lock: crate::dedup::index::CkptGuard<'a>,
+    ckpt: Option<crate::dedup::index::DedupCheckpoint>,
+    /// Set once the manifest publish is attempted: a failed publish may still
+    /// be durable (e.g. a fault after the slot fsync), so from then on an
+    /// un-installed checkpoint's pages must be leaked, never freed.
+    published_maybe: bool,
 }
 
-impl Drop for DedupDrainerResumeGuard<'_> {
+impl DedupCheckpointGuard<'_> {
+    fn ckpt(&self) -> &crate::dedup::index::DedupCheckpoint {
+        self.ckpt
+            .as_ref()
+            .expect("dedup checkpoint already installed")
+    }
+
+    /// The manifest publish is about to be attempted (see `published_maybe`).
+    fn publishing(&mut self) {
+        self.published_maybe = true;
+    }
+
+    /// The pids [`Self::install`] will return (the manifest stops naming them).
+    fn superseded(&self) -> Vec<crate::types::PageId> {
+        match &self.ckpt {
+            Some(ckpt) => self.dedup_index.checkpoint_superseded(&self.lock, ckpt),
+            None => Vec::new(),
+        }
+    }
+
+    /// Install after the manifest naming this checkpoint's roots is durable.
+    /// Returns the pids the published state no longer references.
+    fn install(&mut self) -> Vec<crate::types::PageId> {
+        match self.ckpt.take() {
+            Some(ckpt) => self.dedup_index.install_checkpoint(&self.lock, ckpt),
+            None => Vec::new(),
+        }
+    }
+}
+
+impl Drop for DedupCheckpointGuard<'_> {
     fn drop(&mut self) {
-        self.dedup_index.resume_drainers();
+        if let Some(ckpt) = self.ckpt.take()
+            && !self.published_maybe
+        {
+            self.dedup_index.abort_checkpoint(&self.lock, ckpt);
+        }
     }
 }
 
@@ -666,7 +706,6 @@ impl Db {
         if let Some(mut worker) = self.livelist_condense.lock().take() {
             worker.stop();
         }
-        self.dedup_index.detach_drainers();
         self.wait_apply_idle();
 
         // Stop, but retain, the worker handle in the Option. While it remains
@@ -1358,6 +1397,13 @@ impl Db {
     pub fn grow_device_capacity(&self, new_window_bytes: u64) -> Result<()> {
         let new_pages = new_window_bytes / crate::config::PAGE_SIZE as u64;
         self.page_store.grow_device_capacity(new_pages)
+    }
+
+    /// Fixed page capacity of a device-backed store (`None` for a growable
+    /// file): with [`Self::high_water`] and [`Self::free_list_len`], the free
+    /// headroom a copy-on-write checkpoint can still allocate from.
+    pub fn page_capacity(&self) -> Option<u64> {
+        self.page_store.capacity_pages()
     }
 
     /// Number of reclaimed pages currently available for reuse.

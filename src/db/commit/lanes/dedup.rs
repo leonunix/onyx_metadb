@@ -43,16 +43,11 @@ impl Db {
             refcount_shards[sid].stage_decref_if_positive(bfg, pba, lsn)?;
             Ok(())
         };
-        //         // every dedup put / delete carries an embedded `old_pba`
-        // captured at `Transaction::commit` time. The live apply path
-        // here uses it directly so that replay and live apply produce
-        // the same rc deltas — apply is deterministic from the WAL
-        // alone, which is required because the on-disk dedup_index
-        // data pages are written eagerly per op (only the meta page
-        // is checkpoint-gated). Reading dedup_index here would also
-        // work for the live path, but using the embedded value keeps
-        // the live and replay paths bit-identical and saves a
-        // cuckoo lookup per op.
+        // Every dedup put / delete carries an embedded `old_pba` captured
+        // at `Transaction::commit` time from the logical index (staging
+        // over the cuckoo); using it here saves a lookup per op. The
+        // mutations below only stage into this commit's BFG slot, which
+        // that BFG's checkpoint drains together with these rc deltas.
         let flush_pending_puts =
             |pending_puts: &mut Vec<(Hash8, DedupValue, Option<Pba>, usize)>,
              outcomes: &mut Vec<(usize, ApplyOutcome)>|
@@ -67,7 +62,7 @@ impl Db {
                 let mut put_timings = DedupPutStageTimings::default();
                 let started = std::time::Instant::now();
                 let dropped =
-                    dedup_index.stage_put_many_with_metrics(&entries, lsn, &mut put_timings)?;
+                    dedup_index.stage_put_many_with_metrics(bfg, &entries, lsn, &mut put_timings)?;
                 metrics
                     .record_dedup_forward_put_batch(pending_puts.len() as u64, started.elapsed());
                 metrics.record_dedup_put_stages(put_timings);
@@ -124,6 +119,7 @@ impl Db {
                         let mut put_timings = DedupPutStageTimings::default();
                         let started = std::time::Instant::now();
                         let placed = dedup_index.stage_put_with_metrics(
+                            bfg,
                             *hash,
                             *value,
                             lsn,
@@ -150,7 +146,7 @@ impl Db {
                 WalOp::DedupDelete { hash, old_pba } => {
                     flush_pending_puts(&mut pending_puts, &mut outcomes)?;
                     let started = std::time::Instant::now();
-                    dedup_index.stage_delete(hash, lsn)?;
+                    dedup_index.stage_delete(bfg, hash, lsn)?;
                     metrics.record_dedup_forward_delete(started.elapsed());
                     if let Some(op) = *old_pba {
                         stage_rc_decref_if_live(op)?;
@@ -163,7 +159,7 @@ impl Db {
                     let cur = dedup_index.get(hash)?;
                     let applied = cur.as_ref() == Some(old_value);
                     if applied {
-                        dedup_index.stage_delete(hash, lsn)?;
+                        dedup_index.stage_delete(bfg, hash, lsn)?;
                         metrics.record_dedup_forward_delete(started.elapsed());
                         stage_rc_decref_if_live(old_value.head_pba())?;
                     }
@@ -181,6 +177,7 @@ impl Db {
                     if applied {
                         let mut put_timings = DedupPutStageTimings::default();
                         let placed = dedup_index.stage_put_with_metrics(
+                            bfg,
                             *hash,
                             *new_value,
                             lsn,

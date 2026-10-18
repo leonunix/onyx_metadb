@@ -1613,6 +1613,7 @@ mod promotion;
 mod snapshot;
 mod streaming_flush;
 mod verify_audit;
+pub use verify_audit::{RefcountAudit, RefcountRepair};
 mod volume;
 
 pub use commit::DeferredOutcomeHandle;
@@ -1658,12 +1659,6 @@ impl Drop for Db {
         if let Some(mut worker) = self.livelist_condense.lock().take() {
             worker.stop();
         }
-        // Detach the async dedup-index drainers. Each worker holds an
-        // `Arc<DedupIndex>` (= self.dedup_index), so without joining
-        // them here the index (and the page_store it references) would
-        // never drop and the threads would run forever — the same
-        // circular-shutdown shape as the refcount drainers below.
-        self.dedup_index.detach_drainers();
         // Stop the async reclaim worker only after every independent producer
         // above has joined. The explicit shutdown path drains durably via
         // `drain_deferred_reclaim_durable`; Drop merely prevents IO racing field

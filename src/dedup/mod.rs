@@ -16,10 +16,10 @@
 //! └───────────────────────────────────────────────────────┘
 //! ```
 //!
-//! L2 reuses [`crate::cache::PageCache`] without changes.
+//! L2 reuses [`crate::cache::PageCache`] without changes. Mutations are
+//! staged per BFG and drained into L3 by the checkpoint (see [`index`]).
 
 pub mod cuckoo;
-pub(crate) mod drainer;
 pub mod index;
 pub mod l1_cache;
 pub mod sketch;

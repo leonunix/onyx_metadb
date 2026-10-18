@@ -103,6 +103,11 @@ let drop_report = db.drop_snapshot(snap)?;
 // Cleanup helpers
 let lsn = db.cleanup_dedup_for_dead_pbas(&dead_pbas)?;
 
+// Refcount ledger vs its claims (L2P mappings under rc_authoritative + dedup
+// entries); no snapshots / clones. Repair stages the differences + checkpoints.
+let audit  = db.audit_refcounts(16)?;                  // under / over / samples
+let repair = db.repair_refcounts(/* dry_run */ false, 16)?;
+
 // Diagnostics
 let cache   = db.cache_stats();
 let metrics = db.metrics_snapshot();

@@ -61,10 +61,12 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   `apply_gate.write()` 排干所有 apply，保证采样的 `last_applied_lsn` 和 tree 状态
   对齐。**bump 必须在 drop read gate 之前**，否则 flush 可能采到"tree 含 op N + 
   checkpoint_lsn = N-1"的组合，recovery double-apply（refcount incref 非幂等）。
-- **dedup_index 的 page-shard 锁**（`dedup/cuckoo.rs`）：cuckoo 数据页改写按 page-shard
-  分锁（commit `de2501f`），foreground put / background reader 的等价物变成 read 侧拿
-  `PageCache` 一致视图、write 侧拿 page-shard 锁后回写并 invalidate。**先 read view、
-  后 page IO、释放 read view**；reader 不持锁穿越多页 hop。
+- **dedup_index 写路径 = BFG 分槽 staging + checkpoint 排空**（`dedup/staging.rs`、
+  `dedup/index.rs`）：apply 只把 mutation 合进本 commit BFG 的 staging 槽（读路径先查
+  staging），sync cycle 只排空本 BFG 的槽，在私有页副本上跑 COW txn（`CuckooTxn`），新页 +
+  新 page map 随本轮 manifest 发布后才 install。所有 cuckoo 写者（checkpoint、resize walker、
+  begin/finish）串行在 `DedupIndex::ckpt_lock` 上，**锁序 ckpt_lock → apply_gate**。
+  page-shard 锁只用来让 reader 和 install 的 `page_table` 换页互斥。
 - **refcount 的 shard 锁**（`refcount/shard.rs`；legacy `paged_reverse/` 遵守同样规则）：每
   shard 一组锁（delta lock + array lock）。apply lane worker 持 delta lock 简短地 merge
   ops、再持 array lock flush；read 路径只读 delta，miss 落 array。**改 lock 顺序 = 死
@@ -123,9 +125,27 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   L2P shard roots、refcount shard array roots、dedup_index per-shard cuckoo / level heads
   （以及 legacy paged_reverse heads，如果重新启用）。三步之间断电恢复出来的状态要么是 pre-commit、要么是
   post-commit，不能是中间态。fault injection 覆盖这些切换。
-- 'chained meta pages'（commit `38a19ca`）：refcount / cuckoo（以及 legacy paged_reverse）的 manifest
-  meta 不再受单页大小限制。改这块布局前读 commit `38a19ca` + `055174a` 的回归说明，
-  老 cuckoo 默认值（commit `d9b16cd` 抬升）不能往回退。
+- **没有任何 manifest 可达页被原地改写**（WAL-free 下这是崩溃一致性的唯一来源）：L2P 树、
+  refcount 数据页 + 页表、v27 segment dir、cuckoo 数据页 + 页表全部 COW 到新 pid，根随
+  manifest 发布，旧 pid 发布后才释放。refcount / cuckoo 的 `page_idx -> pid` 表是
+  `page_map.rs` 的 COW 基数树（root → node → data），每次只重写改动路径；老库的
+  'chained meta pages'（commit `38a19ca`）只在 open 时读一次，首个 checkpoint 迁成 page map。
+  崩溃矩阵测试：`tests/crash_consistency_matrix.rs`（每个 sync-cycle 故障点 × 重开后
+  `Db::audit_refcounts` 必须干净）。
+- **持久 free-list bitmap（device 后端）= free ∪ deferred_free ∪ 本次 commit 不再引用、发布后才
+  释放的页**（`PageStore::snapshot_persistable_free_bitmap` + `ManifestStore::stage_free_after_restart`）：
+  checkpoint 收集 L2P retired 快照、rc `pending_superseded`、dedup `checkpoint_superseded`、segment
+  页、L2P 未用预留 + sample 之后取的分配批次（PageBuf `batch_log`）；cold-path commit（open 恢复 /
+  condense-on-open、drop_volume、restore、`commit_refcount_roots`）在 commit 前调
+  `helpers::stage_cold_commit_restart_free`。**新增"commit 之后才 free"的路径必须同样登记**，否则每次
+  崩溃（或离线工具 open 完就退出）都会永久漏页——bitmap 读入后没有任何东西会再找回它们
+  （`metadb-rebuild-free-list` / `Config::device_free_list_scan_on_open` 是唯一的离线回收）。
+- **publish 失败 = 可能已发布**：manifest slot 页写出之后（fsync 前/中/后）出错，重启可能读到这一代。
+  错误路径**不得释放**它引用的任何页（dedup guard `publishing()`、dead/live-list 段、L2P 保护），只恢复
+  内存记录并 poison。只有 slot 写之前的错误才能按"未发布"回滚。
+- **condense 是 COW 的**（一次可重写整张 rc 表）：`flush` 按 device 余量准入 condense
+  （`(capacity − high_water + free − capacity/32) / 2`，按 `allocated_data_pages` 计价），超出的 shard 改
+  append segment，计数 `flush_rc_condense_deferred_headroom`。
 
 ### Snapshot 范围
 

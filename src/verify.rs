@@ -175,6 +175,22 @@ pub fn verify_page_store(
                 .push(format!("page {pid} header decode failed: {err}")),
         }
     }
+    // Device backends persist the free list as a bitmap that also lists pages
+    // superseded or awaiting reclaim when the manifest was written: free after
+    // a restart, but possibly never Free-stamped. Count them free too (a live
+    // page among them is then flagged below as both live and free).
+    if manifest.manifest.free_list_head != NULL_PAGE {
+        match crate::manifest::catalog::read_free_list_run(page_store, manifest.manifest.free_list_head)
+        {
+            Ok(bitmap) => free_pages.extend(crate::manifest::catalog::decode_free_list_bitmap(
+                &bitmap,
+                manifest.manifest.page_high_water,
+            )),
+            Err(err) => report
+                .issues
+                .push(format!("persisted free-list bitmap unreadable: {err}")),
+        }
+    }
     report.free_pages = free_pages.len();
 
     // BFG: per-L2P-page refcounting was DELETED, so there is no
@@ -741,7 +757,9 @@ pub(crate) fn reclaim_orphan_pages(
     )?;
     let mut reclaimed = 0usize;
     for pid in FIRST_DATA_PAGE..page_store.high_water() {
-        if live.contains(pid) {
+        // Already free: e.g. a page an unpublished checkpoint wrote after the
+        // persisted free-list bitmap recorded it as free.
+        if live.contains(pid) || page_store.is_on_free_list(pid) {
             continue;
         }
         let is_free = match page_store.read_page_unchecked(pid) {
@@ -1066,22 +1084,25 @@ fn walk_dead_list_chain(
     Ok(())
 }
 
-/// Walk the dedup_index cuckoo meta chain + every allocated data
-/// page, marking them as live. Cuckoo data pages have no further
+/// Walk the dedup_index cuckoo page map (or legacy meta chain) + every
+/// allocated data page, marking them as live. Cuckoo data pages have no further
 /// outgoing references (no overflow chain like dedup_reverse).
 fn walk_cuckoo_dedup_index(
     page_store: &PageStore,
     meta_pid: PageId,
     live: &mut LivePages,
 ) -> Result<()> {
-    let page_table = crate::paged_meta::walk_chain(
+    let (page_table, map_pids) = crate::page_map::load_table_any_format(
         page_store,
         meta_pid,
+        crate::page_map::PageMapKind::Cuckoo,
         PageType::CuckooData,
         0xFFFF,
-        24, // bucket_count + seed1 + seed2
-        |pid| live.mark(pid),
+        24, // legacy chain head_extra: bucket_count + seed1 + seed2
     )?;
+    for pid in map_pids {
+        live.mark(pid);
+    }
     for pid in page_table {
         // Cuckoo's page-table uses 0 (not NULL_PAGE) as the
         // "unallocated" sentinel — a hole in the bucket → page
@@ -1114,14 +1135,17 @@ fn walk_refcount_paged_array(
     if !seen.insert(meta_pid) {
         return Ok(());
     }
-    let page_table = crate::paged_meta::walk_chain(
+    let (page_table, map_pids) = crate::page_map::load_table_any_format(
         page_store,
         meta_pid,
+        crate::page_map::PageMapKind::Refcount,
         PageType::RefcountArray,
         0xFFFF,
         0,
-        |pid| live.mark(pid),
     )?;
+    for pid in map_pids {
+        live.mark(pid);
+    }
     for pid in page_table {
         // 0 = unallocated (paged-array hole sentinel).
         if pid == 0 || pid == NULL_PAGE {

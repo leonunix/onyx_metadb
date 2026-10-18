@@ -569,10 +569,11 @@ fn round_trip_via_open() {
         let page_store = Arc::new(PageStore::create(&path).unwrap());
         let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
         let s = RcShard::create(page_store, page_cache).unwrap();
-        meta_page_id = s.meta_page_id();
         s.stage(T0, 10, 5, 100).unwrap();
         s.stage(T0, 20, 2, 200).unwrap();
         s.flush().unwrap();
+        // COW: the fold built a new map; its root is what a manifest records.
+        meta_page_id = s.meta_page_id();
     }
     let page_store = Arc::new(PageStore::open(&path).unwrap());
     let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
@@ -609,8 +610,9 @@ fn checkpoint_pipeline_round_trips_through_disk() {
     assert_eq!(ckpt.fresh_page_ids().len(), 2);
 
     s.array.write_staged_pages(&ckpt.staged).unwrap();
-    let new_chain = s.write_meta_chain(&ckpt, 0).unwrap();
-    s.install_meta_chain(new_chain);
+    let map = s.build_map().unwrap().expect("fold changed the table");
+    s.array.page_store().write_sealed_page_runs(map.sealed().to_vec()).unwrap();
+    s.install_map(map);
     assert_eq!(s.get(7).unwrap(), 2);
     assert_eq!(s.get(800).unwrap(), 4);
 }
@@ -622,9 +624,8 @@ fn abort_then_retry_does_not_double_apply_via_replay_skip() {
 
     let ckpt = s.begin_checkpoint_all_slots(false).unwrap();
     s.array.write_staged_pages(&ckpt.staged).unwrap();
-    // Abort remains legal after data-page IO while the stable meta head still
-    // names the old page table. Once meta-chain write submission starts, fresh
-    // pages may be reachable and must be retained instead.
+    // Abort remains legal after data-page IO: the published map still names
+    // the old page table and the fold wrote only fresh pids.
     s.abort_checkpoint(ckpt, 0);
     assert_eq!(s.get(10).unwrap(), 5, "value still observable post-abort");
     s.flush().unwrap();
@@ -637,8 +638,7 @@ fn empty_checkpoint_is_no_op() {
     let (_d, s) = make_shard();
     let ckpt = s.begin_checkpoint_all_slots(false).unwrap();
     assert!(ckpt.is_empty());
-    let new_chain = s.write_meta_chain(&ckpt, 0).unwrap();
-    s.install_meta_chain(new_chain);
+    assert!(s.build_map().unwrap().is_none(), "nothing folded, no map");
     let ckpt2 = s.begin_checkpoint_all_slots(false).unwrap();
     s.abort_checkpoint(ckpt2, 0);
 }

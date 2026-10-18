@@ -251,15 +251,15 @@ impl Db {
             ));
         }
         let _drop_guard = self.drop_gate.write();
-        // No forced BFG sync at entry (mirrors take_snapshot / drop_snapshot /
-        // clone_volume / range_delete). Per-L2P-page refcounting is gone, so
-        // the drop frees pages from an explicit structural reachability set
-        // with no whole-page rc write for a concurrent flush IO phase to
-        // clobber; the targeted `force_compact_l2p_buffers` +
-        // `flush_locked_l2p_shards` below are the only drain this path needs.
-        // `bfg.enter()` pins the current Open BFG; `closing_open` makes it
-        // wait out (not race) a concurrent background roll, so entering the
-        // current Open BFG without rolling it ourselves is safe.
+        // Forced BFG sync first (as in `drop_snapshot`): this op ends in a
+        // full checkpoint, so every data-plane mutation applied before it —
+        // notably the dedup index's staged mutations, which only a sync cycle
+        // drains — must already be durable as one published BFG cut. With
+        // `drop_gate.write` held nothing new stages, so the checkpoint below
+        // carries only this op's own (lifecycle-journaled) effects.
+        // `bfg.enter()` comes AFTER the sync (the roll waits for
+        // `inflight == 0`) and pins the new Open BFG.
+        self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
         // `_bfg_guard.record_lsn(lsn)` (after the WAL submit below) records
         // this op's LSN into `slot_max_lsn(open_bfg)` so WAL prune sees it.
         let _bfg_guard = self.bfg.enter();
@@ -669,7 +669,12 @@ impl Db {
         let dedup_update = {
             let mut mstate = self.manifest_state.lock();
             let dedup_update =
-                self.prepare_dedup_manifest_update(&mut mstate.manifest, dedup_generation)?;
+                self.prepare_dedup_manifest_update(&mut mstate.manifest, dedup_generation, None)?;
+            debug_assert_eq!(
+                self.dedup_index.staging_len(),
+                0,
+                "drop_volume checkpoint with staged dedup mutations (missing forced sync?)"
+            );
             self.refresh_manifest_from_locked(
                 &mut mstate.manifest,
                 &volumes_snap,
@@ -693,6 +698,12 @@ impl Db {
             // this exact PromotionChunk hazard).
             self.stamp_replay_watermarks(&mut mstate.manifest);
             let mut manifest = mstate.manifest.clone();
+            stage_cold_commit_restart_free(
+                &mut mstate.store,
+                &l2p_guards,
+                &self.refcount_shards,
+                &[],
+            );
             mstate.store.commit(&mut manifest)?;
             mstate.manifest = manifest;
             dedup_update
@@ -756,26 +767,19 @@ impl Db {
             self.page_cache.invalidate(pid);
         }
 
-        // BFG: APPLY the promoted-PBA decrefs now —
-        // POST-commit. The refcount array writes data pages IN PLACE (only
-        // previously-hole `page_idx` slots get fresh pids), so staging the decref
-        // + flushing it BEFORE the manifest commit would make it durable while
-        // the clone is still listed in the not-yet-committed manifest; a crash
-        // there is an rc undercount for a live clone = premature free (the CRC
-        // class this port kills). Applying it after `store.commit` removed the
-        // clone makes the dangerous "decref durable + clone present" state
-        // unreachable: the only crash states are (clone present, no decref)
-        // [before the commit] and (clone gone, decref maybe-durable) [here]. A
-        // crash mid-flush loses the decref = data-safe over-pin (never
-        // corruption), strictly smaller than the pre-promoted-PBA reclaim always-leak. On the
-        // no-crash path the committed manifest's refcount roots point at the
-        // in-place-updated data pages, so a completed flush is durable + correct
-        // (the decref is non-WAL and not replay-reconstructed). The drop/apply/
-        // snapshot_views write gates are still held (function scope), so the
-        // survivor state is unchanged since the pre-commit `s0_survivor_pbas`
-        // walk. `checkpoint_lsn` matches the committed manifest's
-        // `refcount_durable_seq`, so the folded page generation stays consistent
-        // with the manifest watermark.
+        // BFG: APPLY the promoted-PBA decrefs now — POST-commit, published by a
+        // second manifest commit. A decref durable while the clone is still
+        // listed is an rc undercount for a live clone = premature free (the CRC
+        // class this port kills); applying it strictly after the commit that
+        // removed the clone makes that state unreachable. The crash states are
+        // (clone present, no decref) [before the first commit], (clone gone, no
+        // decref) [between the two] and (clone gone, decref durable) [after]; a
+        // lost decref is a data-safe over-pin (never corruption). The fold is
+        // COW, so it becomes durable only through `commit_refcount_roots`
+        // naming its roots (the decref is non-WAL and not replay-reconstructed).
+        // The drop/apply/snapshot_views write gates are still held (function
+        // scope), so the survivor state is unchanged since the pre-commit
+        // `s0_survivor_pbas` walk.
         if !s0_promoted.is_empty() {
             for &pba in &s0_promoted {
                 let sid = crate::db::apply::shard_for_key(&self.refcount_shards, pba);
@@ -798,6 +802,7 @@ impl Db {
                 }
             }
             self.flush_all_refcount_shards()?;
+            self.commit_refcount_roots()?;
         }
         // Free the clone's promoted-PBA log segment chain. Like the page-livelist
         // chain above, these segments are page-rc-UNtracked and not in `pages`,
@@ -1489,30 +1494,35 @@ impl Db {
         (xxh3_64(&leaf_idx.to_be_bytes()) as usize) % self.refcount_shards.len()
     }
 
+    /// Stamp the dedup heads into `manifest`. No IO: the dedup index changes
+    /// on disk only through a sync cycle's COW checkpoint, which passes its
+    /// own new roots as `heads = Some((new_root, old_root))`; every other
+    /// commit (lifecycle ops, resize phase commits) re-stamps the heads of
+    /// the last published state (`None`), which is the in-memory state
+    /// whenever no checkpoint is in flight — the dedup writer lock or a
+    /// forced sync guarantees that for those callers.
     pub(super) fn prepare_dedup_manifest_update(
         &self,
         manifest: &mut Manifest,
         generation: Lsn,
+        heads: Option<(PageId, PageId)>,
     ) -> Result<DedupManifestUpdate> {
-        // Cuckoo dedup_index writes data pages synchronously per op;
-        // only its meta page can be dirty here. The meta page id is
-        // stable across opens — the manifest slot only needs to be
-        // re-stamped to the same value. (The legacy `dedup_reverse`
-        // / `paged_reverse` half is gone as of manifest v9.)
-        // Flushes BOTH cuckoo tables' meta during an online resize (no-op for
-        // the frozen OLD table unless a page was allocated).
-        self.dedup_index.flush_meta()?;
         let _ = generation;
+        let (new_head, old_head) = heads.unwrap_or_else(|| {
+            (
+                self.dedup_index.meta_page_id(),
+                self.dedup_index
+                    .old_meta_page_id()
+                    .unwrap_or(crate::types::NULL_PAGE),
+            )
+        });
         manifest.dedup_index_shard_heads =
-            vec![vec![self.dedup_index.meta_page_id()].into_boxed_slice()].into_boxed_slice();
-        // v25: persist the online-resize phase. `Some(old_head)` ⇒ Growing;
-        // `None` ⇒ Single. This single choke point (also hit by flush + snapshot
-        // ops) means every manifest commit records the current phase, so a crash
-        // recovers exactly Single(old) / Growing(new+old) / Single(new).
-        manifest.dedup_migration_old_head = self
-            .dedup_index
-            .old_meta_page_id()
-            .unwrap_or(crate::types::NULL_PAGE);
+            vec![vec![new_head].into_boxed_slice()].into_boxed_slice();
+        // v25: persist the online-resize phase. A non-NULL old head ⇒
+        // Growing; NULL ⇒ Single. Every manifest commit records the current
+        // phase, so a crash recovers exactly Single(old) / Growing(new+old) /
+        // Single(new).
+        manifest.dedup_migration_old_head = old_head;
         Ok(DedupManifestUpdate {
             old_dedup_heads: Vec::new(),
         })
@@ -1543,10 +1553,10 @@ impl Db {
     /// Commit a manifest that differs from the last only in the dedup-index
     /// heads + migration phase. Everything else (volume roots, refcount roots,
     /// `checkpoint_lsn`, replay watermarks) is carried forward unchanged. Caller
-    /// holds `apply_gate.write()`.
+    /// holds the dedup writer lock and `apply_gate.write()`.
     fn commit_dedup_phase_manifest(&self) -> Result<()> {
         let mut mstate = self.manifest_state.lock();
-        let update = self.prepare_dedup_manifest_update(&mut mstate.manifest, 0)?;
+        let update = self.prepare_dedup_manifest_update(&mut mstate.manifest, 0, None)?;
         let mut manifest = mstate.manifest.clone();
         mstate.store.commit(&mut manifest)?;
         mstate.manifest = manifest;
@@ -1560,6 +1570,9 @@ impl Db {
     /// exceed the current modulus (else `DedupIndex::begin_grow` errors).
     pub fn dedup_resize_begin(&self, target_bucket_count: u64) -> Result<()> {
         {
+            // Lock order: dedup writer lock, then the apply gate (the sync
+            // cycle holds the former across its manifest gate window).
+            let dedup = self.dedup_index.ckpt_lock();
             let _apply = self.apply_gate.write();
             if self.dedup_index.is_growing() {
                 return Ok(());
@@ -1570,7 +1583,8 @@ impl Db {
             // does NOT walk OLD to reseed L0 here (that walk is what froze
             // commits for seconds on a large table); the retained pre-grow
             // sketch keeps reads correct in the meantime.
-            self.dedup_index.begin_grow(target_bucket_count, s1, s2)?;
+            self.dedup_index
+                .begin_grow(&dedup, target_bucket_count, s1, s2)?;
             self.commit_dedup_phase_manifest()?;
         }
         // OFF the apply gate: rebuild a NEW-capacity L0 from the OLD ∪ NEW union
@@ -1584,14 +1598,13 @@ impl Db {
     /// Copy up to `max_pages` OLD pages (from `start_page`, wrapping) into NEW.
     /// Returns progress + the resume cursor + `wrapped` (a full pass completed →
     /// the caller may call [`Self::dedup_resize_finish`]). No-op (`growing =
-    /// false`) when not resizing. Bound `max_pages` so the `apply_gate.read()`
-    /// held here stays short (it blocks flush / snapshot writers).
+    /// false`) when not resizing. Takes the dedup writer lock, so bound
+    /// `max_pages` to keep a concurrent checkpoint drain from waiting long.
     pub fn dedup_migrate_step(
         &self,
         start_page: usize,
         max_pages: usize,
     ) -> Result<crate::dedup::MigrateStepStats> {
-        let _apply = self.apply_gate.read();
         let lsn = self.last_applied_lsn_best_effort();
         self.dedup_index.migrate_step(start_page, max_pages, lsn)
     }
@@ -1603,12 +1616,19 @@ impl Db {
     /// Single manifest is durable, so a crash before the free reclaims the pages
     /// on the next open instead of orphaning a still-referenced OLD table.
     pub fn dedup_resize_finish(&self) -> Result<()> {
+        if !self.dedup_index.is_growing() {
+            return Ok(());
+        }
+        // The walker's copies join NEW's map only at a checkpoint; publish
+        // them before dropping OLD (`finish_swap` refuses otherwise).
+        self.flush()?;
         let freed = {
+            let dedup = self.dedup_index.ckpt_lock();
             let _apply = self.apply_gate.write();
             if !self.dedup_index.is_growing() {
                 return Ok(());
             }
-            let freed = self.dedup_index.finish_swap()?;
+            let freed = self.dedup_index.finish_swap(&dedup)?;
             self.commit_dedup_phase_manifest()?;
             freed
         };
@@ -1645,6 +1665,35 @@ impl Db {
             shard.rc.flush()?;
         }
         Ok(())
+    }
+
+    /// Publish the in-memory refcount roots (+ segment-directory heads) with
+    /// a manifest that changes nothing else, then release what the previous
+    /// roots referenced. A cold fold outside a checkpoint writes COW pages + a
+    /// fresh map; it is durable only once a manifest names its root. Caller
+    /// holds `apply_gate.write()`.
+    pub(super) fn commit_refcount_roots(&self) -> Result<()> {
+        let mut mstate = self.manifest_state.lock();
+        let mut manifest = mstate.manifest.clone();
+        manifest.refcount_shard_roots = self
+            .refcount_shards
+            .iter()
+            .map(|shard| shard.rc.meta_page_id())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        if manifest.refcount_delta_run_heads.len() == self.refcount_shards.len() {
+            manifest.refcount_delta_run_heads = self
+                .refcount_shards
+                .iter()
+                .map(|shard| shard.rc.durable_segment_dir_head())
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+        }
+        stage_cold_commit_restart_free(&mut mstate.store, &[], &self.refcount_shards, &[]);
+        mstate.store.commit(&mut manifest)?;
+        mstate.manifest = manifest;
+        drop(mstate);
+        commit_refcount_checkpoint(&self.refcount_shards, self.last_applied_lsn_best_effort())
     }
 
     /// Refresh manifest fields that mirror in-memory state.

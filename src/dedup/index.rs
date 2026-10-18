@@ -1,9 +1,8 @@
 //! `DedupIndex`: four-tier dedup_index facade.
 //!
-//! Composes [L0 sketch](super::FpSketch), [L1 hot
-//! cache](super::L1HotCache), and the [L3 cuckoo table](super::CuckooHash)
-//! into a single `(hash → value)` store with the same shape as the
-//! legacy `ShardedLsm` it replaces.
+//! Composes [L0 sketch](super::FpSketch), the BFG-slotted
+//! [staging](super::staging) layer, [L1 hot cache](super::L1HotCache), and the
+//! [L3 cuckoo table](super::CuckooHash) into a single `(hash → value)` store.
 //!
 //! # Read flow
 //!
@@ -11,52 +10,64 @@
 //! lookup(hash):
 //!   fp = fp_of(hash)
 //!   if !L0.contains(fp) → return None              // 99% all-miss path
-//!   match L1.lookup(fp, hash):
-//!     Hit(value) → return Some(value)
-//!     Miss → consult L3
-//!   match L3.get(hash):
-//!     Some(value) → L1.put(fp, hash, value); return Some(value)
-//!     None → return None
+//!   match staging.lookup(hash):                    // newest staged mutation
+//!     Present(v) → return Some(v); Tombstone → return None
+//!   match L1.lookup(fp, hash): Hit(v) → return Some(v)
+//!   L3 (NEW, then OLD during a resize) → warm L1 → return
 //! ```
 //!
-//! # Write flow
+//! # Write flow: staged, then drained by the checkpoint
 //!
-//! ```text
-//! put(hash, value):
-//!   L3.put(hash, value, lsn)?
-//!   L0.insert(fp(hash))
-//!   L1.put(fp(hash), hash, value)
+//! Apply only stages ([`DedupIndex::stage_put`] / [`DedupIndex::stage_delete`]
+//! into the commit's BFG slot, plus an L0 insert for puts). The sync cycle for
+//! BFG `b` runs [`DedupIndex::prepare_checkpoint`] on slot `b`: a COW txn over
+//! private page copies, sealed into fresh pids with a fresh page map. The
+//! cycle writes those pages with its page batch, publishes the map root in the
+//! manifest, then [`DedupIndex::install_checkpoint`]s: new pids swap in, L0/L1
+//! are fixed up, the slot is cleared, and the superseded pids are returned for
+//! release. On-disk dedup state is therefore always exactly what the last
+//! published manifest names, in step with the refcount ledger and L2P.
 //!
-//! delete(hash):
-//!   L3.delete(hash, lsn)?
-//!   L0.remove(fp(hash))
-//!   L1.evict(fp(hash))
-//! ```
+//! A put the drain cannot place (cuckoo saturated) is dropped: a future dedup
+//! miss. Its apply-time refcount `+1` is deliberately left in place — a bounded
+//! over-count (leak, the safe direction). A compensating `-1` would be wrong:
+//! later slots' mutations on the same hash were applied against the logical
+//! value that still contained the put.
+//!
+//! # Writers
+//!
+//! Every mutation of the cuckoo tables — checkpoint drains, the resize walker,
+//! begin/finish of a resize, the eager standalone wrappers — runs under
+//! `ckpt_lock`. The database's sync cycle holds it from
+//! [`Self::prepare_checkpoint`] through [`Self::install_checkpoint`] (lock
+//! order: `ckpt_lock` before `apply_gate`).
 //!
 //! # Open
 //!
-//! `open()` walks L3 once with [`CuckooHash::iter`] to repopulate the
-//! L0 sketch so `lookup` can short-circuit the all-miss path
-//! immediately. L1 starts empty and warms up under traffic.
+//! `open()` walks L3 once to repopulate the L0 sketch so `lookup` can
+//! short-circuit the all-miss path immediately. L1 starts empty.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::cache::PageCache;
 use crate::dedup_types::{DedupValue, Hash8};
 use crate::error::{MetaDbError, Result};
 use crate::metrics::DedupPutStageTimings;
+use crate::page::Page;
 use crate::page_store::PageStore;
-use crate::types::{Lsn, PageId};
+use crate::types::{Bfg, Lsn, NULL_PAGE, PageId};
 
-use super::cuckoo::{CuckooHash, CuckooPutEntry, ENTRIES_PER_BUCKET};
+#[cfg(test)]
+use super::cuckoo::CuckooPutEntry;
+use super::cuckoo::{CuckooHash, ENTRIES_PER_BUCKET, PutIfAbsentOutcome, TableCheckpoint};
 use super::fp_of;
 use super::l1_cache::{L1HotCache, LookupResult};
 use super::sketch::FpSketch;
 use super::staging::{DedupStaging, StagedLookup, StagedMutation};
-use crate::refcount::overlay::{DrainerHandle, DrainerState};
 
 /// L0 capacity to use given the on-disk cuckoo bucket count. Mirrors
 /// L3 max capacity (`bucket_count × ENTRIES_PER_BUCKET`) so the filter
@@ -68,56 +79,94 @@ fn l0_capacity_for(cuckoo_bucket_count: u64) -> usize {
 /// The swappable core of the dedup index: the L0 fingerprint filter plus the
 /// active cuckoo table (`new`) and, during an online modulus resize, the OLD
 /// (frozen) table being drained into it. Guarded by a single `RwLock` so a
-/// resize (`begin_grow` / `finish_swap`, under the checkpoint barrier) can
-/// re-point all three atomically while readers see a consistent triple. Reads
-/// clone the `Arc`s under a brief read guard and then operate lock-free on the
-/// cuckoo's own internal per-page shard locks — so this lock is uncontended on
-/// the hot path (writes to it happen only at grow/swap, which are rare).
+/// resize can re-point all three atomically while readers see a consistent
+/// triple. Reads clone the `Arc`s under a brief read guard and then operate on
+/// the cuckoo's own per-page shard locks — so this lock is uncontended on the
+/// hot path (it is written only at grow/swap).
 struct DedupState {
-    /// L0 fingerprint filter, sized for `new`'s bucket count. Replaced (seeded
-    /// from OLD) when the modulus grows so the filter tracks the larger table.
+    /// L0 fingerprint filter, sized for `new`'s bucket count.
     sketch: Arc<FpSketch>,
-    /// The active (current / largest) cuckoo table. Every live write targets it.
+    /// The active (current / largest) cuckoo table. Every live put targets it.
     new: Arc<CuckooHash>,
     /// The OLD (smaller, frozen) table during a resize; `None` in steady state.
-    /// Reads fall through to it after `new` misses; the migration walker drains
-    /// it into `new`; dropped at the swap barrier once fully migrated.
     old: Option<Arc<CuckooHash>>,
+}
+
+/// Proof that the caller holds the dedup checkpoint lock.
+pub(crate) type CkptGuard<'a> = MutexGuard<'a, ()>;
+
+/// One BFG's (or, threads-off, every slot's) staged mutations drained into
+/// sealed pages. See the module doc for the lifecycle.
+pub(crate) struct DedupCheckpoint {
+    slots: Vec<usize>,
+    drained: Vec<(Hash8, StagedMutation)>,
+    new: TableCheckpoint,
+    old: Option<TableCheckpoint>,
+    placed: Vec<(Hash8, DedupValue)>,
+    removed: Vec<Hash8>,
+    dropped: Vec<Hash8>,
+}
+
+impl DedupCheckpoint {
+    /// Nothing drained and no map to rewrite: the cycle may skip publishing
+    /// on dedup's account.
+    pub(crate) fn is_noop(&self) -> bool {
+        self.drained.is_empty()
+            && self.new.is_noop()
+            && self.old.as_ref().is_none_or(|old| old.is_noop())
+    }
+
+    pub(crate) fn drained_entries(&self) -> usize {
+        self.drained.len()
+    }
+
+    pub(crate) fn dropped_entries(&self) -> usize {
+        self.dropped.len()
+    }
+
+    /// Fresh pages to write (and sync) before the manifest naming
+    /// [`Self::new_root`] / [`Self::old_root`] is published.
+    pub(crate) fn append_sealed_pages(&self, out: &mut Vec<(PageId, Arc<Page>)>) {
+        self.new.append_sealed_pages(out);
+        if let Some(old) = &self.old {
+            old.append_sealed_pages(out);
+        }
+    }
+
+    /// Manifest `dedup_index_shard_heads[0][0]` after this checkpoint.
+    pub(crate) fn new_root(&self) -> PageId {
+        self.new.root()
+    }
+
+    /// Manifest `dedup_migration_old_head` after this checkpoint.
+    pub(crate) fn old_root(&self) -> PageId {
+        self.old.as_ref().map_or(NULL_PAGE, |old| old.root())
+    }
 }
 
 pub struct DedupIndex {
     state: RwLock<DedupState>,
     l1: L1HotCache,
+    /// Odd while an install swaps pages + fixes L1. A reader warms L1 with a
+    /// value read from L3 only if the epoch was even and unchanged across the
+    /// read, so a page read before an install can never park its stale value
+    /// in L1 after the install.
+    l1_epoch: AtomicU64,
     /// Page store / cache, retained so [`DedupIndex::begin_grow`] can allocate
     /// the larger cuckoo table on demand.
     page_store: Arc<PageStore>,
     page_cache: Arc<PageCache>,
-    /// Per-shard pending cuckoo mutations awaiting the background
-    /// drainer. Only populated when `drainer_enabled` (otherwise
-    /// `stage_*` write the cuckoo eagerly and this stays empty).
+    /// BFG-slotted pending mutations (always on).
     staging: DedupStaging,
-    /// When true, `stage_put`/`stage_delete` defer the blocking cuckoo
-    /// write into `staging` (drained off the commit critical path) and
-    /// reads consult `staging` first. When false, `stage_*` are verbatim
-    /// eager `put`/`delete` and reads skip the staging layer entirely —
-    /// byte-identical to the pre-drainer behaviour.
-    drainer_enabled: bool,
-    /// Per-shard background drainer handles (one per staging shard),
-    /// populated by [`attach_drainers`] after replay and joined by
-    /// [`detach_drainers`] on `Db::drop`. Empty when the drainer is
-    /// disabled. Each worker thread holds an `Arc<DedupIndex>`; the
-    /// detach-before-drop discipline (mirroring the refcount drainer)
-    /// breaks that cycle.
-    drainers: Mutex<Vec<DrainerHandle>>,
+    /// Serialises every writer of the cuckoo tables (module doc).
+    ckpt_lock: Mutex<()>,
 }
 
 impl DedupIndex {
     /// Build a fresh dedup index. `bucket_count` sizes the on-disk
-    /// cuckoo table; pick `entries_target / (4 × load_factor_target)`
-    /// where `load_factor_target` is typically 0.85. `l1_capacity`
-    /// is the maximum number of `(fp → hash, value)` entries kept in
-    /// the in-memory L1 LRU.
-    #[allow(clippy::too_many_arguments)]
+    /// cuckoo table; pick `entries_target / (4 × load_factor_target)`.
+    /// `l1_capacity` is the maximum number of `(fp → hash, value)` entries
+    /// kept in the in-memory L1 LRU.
     pub fn create(
         page_store: Arc<PageStore>,
         page_cache: Arc<PageCache>,
@@ -126,7 +175,6 @@ impl DedupIndex {
         seed1: u64,
         seed2: u64,
         staging_shards: usize,
-        drainer_enabled: bool,
     ) -> Result<Self> {
         let cuckoo = CuckooHash::create(
             page_store.clone(),
@@ -136,19 +184,35 @@ impl DedupIndex {
             seed2,
         )?;
         let l0_capacity = l0_capacity_for(cuckoo.bucket_count());
-        Ok(Self {
-            state: RwLock::new(DedupState {
+        Ok(Self::with_state(
+            page_store,
+            page_cache,
+            DedupState {
                 sketch: Arc::new(FpSketch::with_capacity(l0_capacity)),
                 new: Arc::new(cuckoo),
                 old: None,
-            }),
+            },
+            l1_capacity,
+            staging_shards,
+        ))
+    }
+
+    fn with_state(
+        page_store: Arc<PageStore>,
+        page_cache: Arc<PageCache>,
+        state: DedupState,
+        l1_capacity: usize,
+        staging_shards: usize,
+    ) -> Self {
+        Self {
+            state: RwLock::new(state),
             l1: L1HotCache::new(l1_capacity),
+            l1_epoch: AtomicU64::new(0),
             page_store,
             page_cache,
             staging: DedupStaging::new(staging_shards),
-            drainer_enabled,
-            drainers: Mutex::new(Vec::new()),
-        })
+            ckpt_lock: Mutex::new(()),
+        }
     }
 
     /// Reopen at `meta_page_id` (recorded in the manifest). Walks L3
@@ -159,30 +223,24 @@ impl DedupIndex {
         meta_page_id: PageId,
         l1_capacity: usize,
         staging_shards: usize,
-        drainer_enabled: bool,
     ) -> Result<Self> {
         let cuckoo = CuckooHash::open(page_store.clone(), page_cache.clone(), meta_page_id)?;
         // Size L0 to mirror the on-disk cuckoo capacity rather than the
-        // current load. The cuckoo filter cannot grow once allocated;
-        // sizing it at 4 × bucket_count keeps load < 0.95 even after
-        // L3 fills up, avoiding the saturation fallback.
+        // current load (the filter cannot grow once allocated).
         let sketch = Arc::new(FpSketch::with_capacity(l0_capacity_for(
             cuckoo.bucket_count(),
         )));
-        let l1 = L1HotCache::new(l1_capacity);
-        let me = Self {
-            state: RwLock::new(DedupState {
+        let me = Self::with_state(
+            page_store,
+            page_cache,
+            DedupState {
                 sketch,
                 new: Arc::new(cuckoo),
                 old: None,
-            }),
-            l1,
-            page_store,
-            page_cache,
-            staging: DedupStaging::new(staging_shards),
-            drainer_enabled,
-            drainers: Mutex::new(Vec::new()),
-        };
+            },
+            l1_capacity,
+            staging_shards,
+        );
         me.rebuild_l0_from_l3()?;
         Ok(me)
     }
@@ -191,9 +249,7 @@ impl DedupIndex {
     /// `new_meta_pid` and the OLD (frozen) table at `old_meta_pid`, size L0 for
     /// the NEW capacity + reseed from the union, and resume in the Growing
     /// phase. The migration walker re-walks OLD from page 0 (idempotent
-    /// `put_if_absent`), so a partially-migrated NEW is finished without loss.
-    /// Called by `Db::open` when `manifest.dedup_migration_old_head` is set.
-    #[allow(clippy::too_many_arguments)]
+    /// put-if-absent), so a partially-migrated NEW is finished without loss.
     pub fn open_growing(
         page_store: Arc<PageStore>,
         page_cache: Arc<PageCache>,
@@ -201,36 +257,30 @@ impl DedupIndex {
         old_meta_pid: PageId,
         l1_capacity: usize,
         staging_shards: usize,
-        drainer_enabled: bool,
     ) -> Result<Self> {
         let new_table = CuckooHash::open(page_store.clone(), page_cache.clone(), new_meta_pid)?;
         let old_table = CuckooHash::open(page_store.clone(), page_cache.clone(), old_meta_pid)?;
         let sketch = Arc::new(FpSketch::with_capacity(l0_capacity_for(
             new_table.bucket_count(),
         )));
-        let me = Self {
-            state: RwLock::new(DedupState {
+        let me = Self::with_state(
+            page_store,
+            page_cache,
+            DedupState {
                 sketch,
                 new: Arc::new(new_table),
                 old: Some(Arc::new(old_table)),
-            }),
-            l1: L1HotCache::new(l1_capacity),
-            page_store,
-            page_cache,
-            staging: DedupStaging::new(staging_shards),
-            drainer_enabled,
-            drainers: Mutex::new(Vec::new()),
-        };
+            },
+            l1_capacity,
+            staging_shards,
+        );
         me.rebuild_l0_from_l3()?; // unions NEW + OLD fingerprints
         Ok(me)
     }
 
     /// Snapshot the current `(sketch, new, old)` triple under a brief read
     /// guard, cloning the `Arc`s so the caller operates without holding the
-    /// state lock (the cuckoo tables carry their own internal locks). This is
-    /// the single choke point every routed read/write goes through, so a
-    /// concurrent resize either happens fully before or fully after any given
-    /// operation's snapshot.
+    /// state lock.
     fn snapshot(&self) -> (Arc<FpSketch>, Arc<CuckooHash>, Option<Arc<CuckooHash>>) {
         let st = self.state.read();
         (st.sketch.clone(), st.new.clone(), st.old.clone())
@@ -251,14 +301,19 @@ impl DedupIndex {
         Ok(())
     }
 
-    /// Meta-page id of the ACTIVE (NEW) cuckoo table — recorded in the manifest
-    /// as `dedup_index_shard_heads[0][0]`.
+    /// Take the writer lock (see the module doc).
+    pub(crate) fn ckpt_lock(&self) -> CkptGuard<'_> {
+        self.ckpt_lock.lock()
+    }
+
+    /// Head of the ACTIVE (NEW) cuckoo table as the published manifest names
+    /// it — `dedup_index_shard_heads[0][0]`.
     pub fn meta_page_id(&self) -> PageId {
         self.state.read().new.meta_page_id()
     }
 
-    /// Meta-page id of the OLD (frozen) cuckoo table during a resize, or `None`
-    /// in steady state — recorded in the manifest as `dedup_migration_old_head`.
+    /// Head of the OLD (frozen) cuckoo table during a resize, or `None` in
+    /// steady state — `dedup_migration_old_head`.
     pub fn old_meta_page_id(&self) -> Option<PageId> {
         self.state.read().old.as_ref().map(|o| o.meta_page_id())
     }
@@ -268,98 +323,82 @@ impl DedupIndex {
         self.state.read().old.is_some()
     }
 
-    /// Bucket count (modulus) of the ACTIVE (NEW) table — the current/target
-    /// modulus.
+    /// Bucket count (modulus) of the ACTIVE (NEW) table.
     pub fn bucket_count(&self) -> u64 {
         self.state.read().new.bucket_count()
     }
 
     /// Hash seeds of the ACTIVE table, so a resize can build the larger table
-    /// with the same seeds (the modulus differs, so the bucket mapping still
-    /// changes — reusing seeds is standard and avoids threading them through
-    /// the onyx trigger path).
+    /// with the same seeds.
     pub fn current_seeds(&self) -> (u64, u64) {
         self.state.read().new.seeds()
     }
 
-    /// Single-key lookup. Walks L0 → L1 → L3. Promotes L3 hits into
-    /// L1 so the next lookup short-circuits to memory.
+    fn warm_l1(&self, epoch: u64, fp: u32, hash: Hash8, value: DedupValue) {
+        if epoch & 1 == 0 && self.l1_epoch.load(Ordering::Acquire) == epoch {
+            self.l1.put(fp, hash, value);
+        }
+    }
+
+    /// Single-key lookup. Walks L0 → staging → L1 → L3.
     pub fn get(&self, hash: &Hash8) -> Result<Option<DedupValue>> {
         let fp = fp_of(hash);
+        let epoch = self.l1_epoch.load(Ordering::Acquire);
         let (sketch, new, old) = self.snapshot();
         if !sketch.contains(fp) {
             return Ok(None);
         }
-        // Staging shadows the cuckoo for not-yet-drained mutations. It is
-        // checked AFTER the L0 short-circuit (so the all-miss fast path
-        // is untouched) and BEFORE L1/cuckoo. `stage_put` inserts the fp
-        // into L0, so any staged Put passes the L0 gate above and is
-        // observed here. Skipped entirely when the drainer is disabled
-        // (staging is always empty then) → byte-identical fast path.
-        if self.drainer_enabled {
-            match self.staging.lookup(hash) {
-                StagedLookup::Present(value) => return Ok(Some(value)),
-                StagedLookup::Tombstone => return Ok(None),
-                StagedLookup::Absent => {}
-            }
+        // `stage_put` inserts the fp into L0, so any staged Put passes the L0
+        // gate above and is observed here.
+        match self.staging.lookup(hash) {
+            StagedLookup::Present(value) => return Ok(Some(value)),
+            StagedLookup::Tombstone => return Ok(None),
+            StagedLookup::Absent => {}
         }
         if let LookupResult::Hit(value) = self.l1.lookup(fp, hash) {
             return Ok(Some(value));
         }
-        // NEW then OLD: NEW is always ≥ as fresh (all live writes target it;
-        // OLD is frozen during a resize), so the first hit wins.
+        // NEW then OLD: NEW is always ≥ as fresh (all live puts target it).
         if let Some(value) = new.get(hash)? {
-            self.l1.put(fp, *hash, value);
+            self.warm_l1(epoch, fp, *hash, value);
             return Ok(Some(value));
         }
         if let Some(old) = &old
             && let Some(value) = old.get(hash)?
         {
-            self.l1.put(fp, *hash, value);
+            self.warm_l1(epoch, fp, *hash, value);
             return Ok(Some(value));
         }
         Ok(None)
     }
 
-    /// Batched lookup. Output order matches input order. Holds the L0
-    /// read lock once across every fingerprint check, then the L1 mutex
-    /// once across the surviving candidates, before falling through to
-    /// L3 only for the residual misses. Most workloads see 90 %+ of
-    /// hashes short-circuit in the L0 sketch, so this collapses N ×
-    /// (L0 + L1) lock pairs to two.
+    /// Batched lookup. Output order matches input order.
     pub fn multi_get(&self, hashes: &[Hash8]) -> Result<Vec<Option<DedupValue>>> {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
+        let epoch = self.l1_epoch.load(Ordering::Acquire);
         let fps: Vec<u32> = hashes.iter().map(fp_of).collect();
         let (sketch, new, old) = self.snapshot();
         let in_l0 = sketch.contains_batch(&fps);
 
         let mut out: Vec<Option<DedupValue>> = vec![None; hashes.len()];
-
-        // Collect indices that survived L0 — these are the only ones
-        // worth touching staging / L1 / L3 for. When the drainer is on,
-        // a staged Put/Delete shadows the cuckoo: resolve it here and
-        // drop the index from the L1/cuckoo residual. Survivors that are
-        // `Absent` in staging fall through unchanged.
         let mut l1_pairs: Vec<(u32, Hash8)> = Vec::new();
         let mut l1_indices: Vec<usize> = Vec::new();
         for (i, &alive) in in_l0.iter().enumerate() {
             if !alive {
                 continue;
             }
-            if self.drainer_enabled {
-                match self.staging.lookup(&hashes[i]) {
-                    StagedLookup::Present(value) => {
-                        out[i] = Some(value);
-                        continue;
-                    }
-                    StagedLookup::Tombstone => {
-                        out[i] = None;
-                        continue;
-                    }
-                    StagedLookup::Absent => {}
+            match self.staging.lookup(&hashes[i]) {
+                StagedLookup::Present(value) => {
+                    out[i] = Some(value);
+                    continue;
                 }
+                StagedLookup::Tombstone => {
+                    out[i] = None;
+                    continue;
+                }
+                StagedLookup::Absent => {}
             }
             l1_pairs.push((fps[i], hashes[i]));
             l1_indices.push(i);
@@ -369,7 +408,6 @@ impl DedupIndex {
         for ((idx, l1_result), pair) in l1_indices.iter().zip(l1_results).zip(l1_pairs.iter()) {
             match l1_result {
                 LookupResult::Hit(value) => out[*idx] = Some(value),
-                // NEW then OLD for the residual L1 misses.
                 LookupResult::Miss => {
                     let mut found = new.get(&pair.1)?;
                     if found.is_none()
@@ -377,28 +415,267 @@ impl DedupIndex {
                     {
                         found = old.get(&pair.1)?;
                     }
-                    match found {
-                        Some(value) => {
-                            self.l1.put(pair.0, pair.1, value);
-                            out[*idx] = Some(value);
-                        }
-                        None => out[*idx] = None,
+                    if let Some(value) = found {
+                        self.warm_l1(epoch, pair.0, pair.1, value);
                     }
+                    out[*idx] = found;
                 }
             }
         }
         Ok(out)
     }
 
+    // ---- apply path: staging ----
+
+    /// Stage a `(hash → value)` put into `bfg`'s slot. Always accepted
+    /// (`Ok(true)`): a saturation drop can only happen when the checkpoint
+    /// drains the slot (module doc).
+    pub fn stage_put(&self, bfg: Bfg, hash: Hash8, value: DedupValue, lsn: Lsn) -> Result<bool> {
+        self.staging.merge_put(bfg, hash, value, lsn);
+        // Reflect the staged entry in L0 so reads pass the short-circuit and
+        // consult staging. L1 is warmed by the install.
+        self.state.read().sketch.insert(fp_of(&hash));
+        Ok(true)
+    }
+
+    /// [`Self::stage_put`] with stage timings.
+    pub(crate) fn stage_put_with_metrics(
+        &self,
+        bfg: Bfg,
+        hash: Hash8,
+        value: DedupValue,
+        lsn: Lsn,
+        timings: &mut DedupPutStageTimings,
+    ) -> Result<bool> {
+        self.staging.merge_put(bfg, hash, value, lsn);
+        let started = std::time::Instant::now();
+        self.state.read().sketch.insert(fp_of(&hash));
+        timings.l0_insert += started.elapsed();
+        Ok(true)
+    }
+
+    /// Batch stage. Returns the hashes dropped (always empty: drops happen
+    /// at drain time).
+    pub(crate) fn stage_put_many_with_metrics(
+        &self,
+        bfg: Bfg,
+        entries: &[(Hash8, DedupValue)],
+        lsn: Lsn,
+        timings: &mut DedupPutStageTimings,
+    ) -> Result<Vec<Hash8>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sketch = self.state.read().sketch.clone();
+        for (hash, value) in entries {
+            self.staging.merge_put(bfg, *hash, *value, lsn);
+            let started = std::time::Instant::now();
+            sketch.insert(fp_of(hash));
+            timings.l0_insert += started.elapsed();
+        }
+        Ok(Vec::new())
+    }
+
+    /// Stage a delete (tombstone) into `bfg`'s slot. L0 / L1 are fixed up by
+    /// the install, and only if the entry really existed.
+    pub fn stage_delete(&self, bfg: Bfg, hash: &Hash8, lsn: Lsn) -> Result<()> {
+        self.staging.merge_delete(bfg, *hash, lsn);
+        Ok(())
+    }
+
+    pub(crate) fn staging_len(&self) -> usize {
+        self.staging.total_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staging_slot_len(&self, slot: usize) -> usize {
+        self.staging.slot_len(slot)
+    }
+
+    // ---- checkpoint ----
+
+    /// Drain the staging `slots` into a COW checkpoint. Nothing is installed
+    /// and staging is untouched: reads keep seeing the slots until
+    /// [`Self::install_checkpoint`]. Also folds in a map rewrite when the
+    /// resize walker installed pages since the last checkpoint (or a legacy
+    /// meta chain still needs migrating).
+    pub(crate) fn prepare_checkpoint(
+        &self,
+        _guard: &CkptGuard<'_>,
+        slots: &[usize],
+        generation: Lsn,
+    ) -> Result<DedupCheckpoint> {
+        // Apply in LSN order: deterministic, and on a saturated table the
+        // earlier promotes win the free slots, as they did when applied.
+        let mut drained = self.staging.collect(slots);
+        drained.sort_unstable_by_key(|(hash, m)| (m.lsn(), *hash));
+        let (_, new, old) = self.snapshot();
+        let mut placed = Vec::new();
+        let mut removed = Vec::new();
+        let mut dropped = Vec::new();
+
+        let mut new_txn = new.txn();
+        let mut old_txn = old.as_ref().map(|old| old.txn());
+        new_txn.prefetch(drained.iter().map(|(hash, _)| *hash))?;
+        if let Some(txn) = old_txn.as_mut() {
+            txn.prefetch(
+                drained
+                    .iter()
+                    .filter(|(_, m)| matches!(m, StagedMutation::Delete { .. }))
+                    .map(|(hash, _)| *hash),
+            )?;
+        }
+        // Deletes first: they free slots the puts may need.
+        for (hash, m) in &drained {
+            if let StagedMutation::Delete { .. } = m {
+                let in_old = match old_txn.as_mut() {
+                    Some(txn) => txn.delete(hash)?,
+                    None => false,
+                };
+                let in_new = new_txn.delete(hash)?;
+                if in_old || in_new {
+                    removed.push(*hash);
+                }
+            }
+        }
+        for (hash, m) in &drained {
+            if let StagedMutation::Put { value, .. } = m {
+                // During a resize, puts go to NEW without eviction so the
+                // walker and the drain can never place two copies of a hash.
+                let ok = if old.is_some() {
+                    new_txn.put_overwrite(*hash, *value)? != PutIfAbsentOutcome::Dropped
+                } else {
+                    new_txn.put(*hash, *value)?
+                };
+                if ok {
+                    placed.push((*hash, *value));
+                } else {
+                    dropped.push(*hash);
+                }
+            }
+        }
+
+        let new_set = new_txn.finish(generation)?;
+        let old_set = match old_txn {
+            Some(txn) => match txn.finish(generation) {
+                Ok(set) => Some(set),
+                Err(err) => {
+                    new.abort_pages(new_set);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+        let new_ckpt = match new.build_checkpoint(new_set, generation) {
+            Ok(ckpt) => ckpt,
+            Err(err) => {
+                if let (Some(old), Some(set)) = (&old, old_set) {
+                    old.abort_pages(set);
+                }
+                return Err(err);
+            }
+        };
+        let old_ckpt = match (&old, old_set) {
+            (Some(old), Some(set)) => match old.build_checkpoint(set, generation) {
+                Ok(ckpt) => Some(ckpt),
+                Err(err) => {
+                    new.abort_checkpoint(new_ckpt);
+                    return Err(err);
+                }
+            },
+            _ => None,
+        };
+        if !dropped.is_empty() {
+            tracing::warn!(
+                dropped = dropped.len(),
+                "dedup cuckoo saturated during checkpoint drain; promotes dropped \
+                 (their refcount +1 stays: bounded over-count)"
+            );
+        }
+        Ok(DedupCheckpoint {
+            slots: slots.to_vec(),
+            drained,
+            new: new_ckpt,
+            old: old_ckpt,
+            placed,
+            removed,
+            dropped,
+        })
+    }
+
+    /// The pids [`Self::install_checkpoint`] will return for `ckpt`.
+    pub(crate) fn checkpoint_superseded(
+        &self,
+        _guard: &CkptGuard<'_>,
+        ckpt: &DedupCheckpoint,
+    ) -> Vec<PageId> {
+        let (_, new, old) = self.snapshot();
+        let mut out = new.checkpoint_superseded(&ckpt.new);
+        if let (Some(old), Some(old_ckpt)) = (&old, &ckpt.old) {
+            out.extend(old.checkpoint_superseded(old_ckpt));
+        }
+        out
+    }
+
+    /// Install a checkpoint whose manifest is now durable: swap in the new
+    /// pages + map, fix L0/L1, clear the drained staging entries. Returns the
+    /// pids the published state no longer references, for the caller to free.
+    pub(crate) fn install_checkpoint(
+        &self,
+        _guard: &CkptGuard<'_>,
+        ckpt: DedupCheckpoint,
+    ) -> Vec<PageId> {
+        let (sketch, new, old) = self.snapshot();
+        self.l1_epoch.fetch_add(1, Ordering::AcqRel);
+        let DedupCheckpoint {
+            slots,
+            drained,
+            new: new_ckpt,
+            old: old_ckpt,
+            placed,
+            removed,
+            dropped,
+        } = ckpt;
+        let mut freed = new.install_checkpoint(new_ckpt);
+        if let (Some(old), Some(old_ckpt)) = (&old, old_ckpt) {
+            freed.extend(old.install_checkpoint(old_ckpt));
+        }
+        for hash in &removed {
+            let fp = fp_of(hash);
+            sketch.remove(fp);
+            self.l1.evict(fp);
+        }
+        for hash in &dropped {
+            self.l1.evict(fp_of(hash));
+        }
+        for (hash, value) in &placed {
+            self.l1.put(fp_of(hash), *hash, *value);
+        }
+        self.staging.clear_exact(&slots, &drained);
+        self.l1_epoch.fetch_add(1, Ordering::AcqRel);
+        freed
+    }
+
+    /// Discard a checkpoint that will not be published. Staging still holds
+    /// its mutations (the next attempt re-drains them).
+    pub(crate) fn abort_checkpoint(&self, _guard: &CkptGuard<'_>, ckpt: DedupCheckpoint) {
+        let (_, new, old) = self.snapshot();
+        new.abort_checkpoint(ckpt.new);
+        if let (Some(old), Some(old_ckpt)) = (&old, ckpt.old) {
+            old.abort_checkpoint(old_ckpt);
+        }
+    }
+
+    // ---- eager standalone mutation (tests / tools; bypasses staging) ----
+
+    /// Eager put for a standalone index: writes + installs immediately, so it
+    /// must never be mixed with checkpointed use of the same index.
     pub fn put(&self, hash: Hash8, value: DedupValue, lsn: Lsn) -> Result<()> {
+        let _guard = self.ckpt_lock();
         let (sketch, new, old_present) = {
             let st = self.state.read();
             (st.sketch.clone(), st.new.clone(), st.old.is_some())
         };
-        // Steady state keeps the evicting hard-error `put`; during a resize the
-        // insert must be atomic against the migration walker (same ≤2-page
-        // locks), so route through `put_overwrite_atomic` (soft-drop instead of
-        // eviction — unreachable at NEW's provisioned load).
         let placed = if old_present {
             new.put_overwrite_atomic(hash, value, lsn)?
         } else {
@@ -413,42 +690,8 @@ impl DedupIndex {
         Ok(())
     }
 
-    /// Returns `Ok(true)` if placed, `Ok(false)` if the cuckoo was
-    /// saturated and the entry was dropped (see `CuckooHash::put_with_metrics`).
-    /// L0/L1 are warmed only on a real placement — an L0 fp reservation
-    /// with no backing L3 entry would shadow fingerprint siblings.
-    pub(crate) fn put_with_metrics(
-        &self,
-        hash: Hash8,
-        value: DedupValue,
-        lsn: Lsn,
-        timings: &mut DedupPutStageTimings,
-    ) -> Result<bool> {
-        let (sketch, new, old_present) = {
-            let st = self.state.read();
-            (st.sketch.clone(), st.new.clone(), st.old.is_some())
-        };
-        let placed = if old_present {
-            new.put_overwrite_atomic(hash, value, lsn)?
-        } else {
-            new.put_with_metrics(hash, value, lsn, timings)?
-        };
-        if !placed {
-            return Ok(false);
-        }
-        let fp = fp_of(&hash);
-        let started = std::time::Instant::now();
-        sketch.insert(fp);
-        timings.l0_insert += started.elapsed();
-        let started = std::time::Instant::now();
-        self.l1.put(fp, hash, value);
-        timings.l1_put += started.elapsed();
-        Ok(true)
-    }
-
-    /// Batch put. Returns the set of hashes DROPPED because the cuckoo
-    /// was saturated (empty = all placed). L0/L1 are warmed only for
-    /// placed entries.
+    /// Eager batch put (standalone). Returns the hashes dropped on saturation.
+    #[cfg(test)]
     pub(crate) fn put_many_with_metrics(
         &self,
         entries: &[(Hash8, DedupValue)],
@@ -458,14 +701,12 @@ impl DedupIndex {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
+        let _guard = self.ckpt_lock();
         let (sketch, new, old_present) = {
             let st = self.state.read();
             (st.sketch.clone(), st.new.clone(), st.old.is_some())
         };
         let dropped = if old_present {
-            // Growing: per-entry atomic overwrite-or-insert into NEW so each
-            // serialises with the migration walker (no page-batch fast path
-            // during the transient resize window).
             let mut d = Vec::new();
             for (hash, value) in entries {
                 if !new.put_overwrite_atomic(*hash, *value, lsn)? {
@@ -483,41 +724,30 @@ impl DedupIndex {
                 .collect();
             new.put_many_with_metrics(&cuckoo_entries, lsn, timings)?
         };
+        let mut last: HashMap<Hash8, DedupValue> = HashMap::new();
         for (hash, value) in entries {
-            if !dropped.is_empty() && dropped.contains(hash) {
+            last.insert(*hash, *value);
+        }
+        for (hash, value) in last {
+            if dropped.contains(&hash) {
                 continue;
             }
-            let fp = fp_of(hash);
-            let started = std::time::Instant::now();
+            let fp = fp_of(&hash);
             sketch.insert(fp);
-            timings.l0_insert += started.elapsed();
-            let started = std::time::Instant::now();
-            self.l1.put(fp, *hash, *value);
-            timings.l1_put += started.elapsed();
+            self.l1.put(fp, hash, value);
         }
         Ok(dropped)
     }
 
+    /// Eager delete (standalone). Only updates L0 / L1 when L3 really held
+    /// the entry: the L0 sketch is reference-counted by fingerprint, so an
+    /// unconditional remove for an absent hash would evict a live sibling.
     pub fn delete(&self, hash: &Hash8, lsn: Lsn) -> Result<()> {
-        // Order matters: clear L3 first so a concurrent reader that
-        // sees fp ∈ L0 falls through to L3 and gets `None`. After
-        // L3 returns clear, removing fp from L0 is safe.
-        //
-        // Only update L0 / L1 when L3 actually had this entry. The L0
-        // sketch is reference-counted by fingerprint; multiple distinct
-        // hashes sharing the low 32 bits land on the same fp slot, so
-        // an unconditional `sketch.remove` for an absent hash would
-        // evict L0 reservations belonging to live siblings.
+        let _guard = self.ckpt_lock();
         let (sketch, new, old) = self.snapshot();
-        // OLD-before-NEW lock ordering (matches `migrate_page_into`): a
-        // concurrent copy of this hash takes the OLD page-shard lock before the
-        // NEW one, so delete and copy serialise on OLD and the entry can't be
-        // resurrected. Clearing OLD first also means a copy that lands AFTER our
-        // OLD clear re-reads the now-absent OLD entry and skips.
-        let removed_old = if let Some(old) = &old {
-            old.delete(hash, lsn)?
-        } else {
-            false
+        let removed_old = match &old {
+            Some(old) => old.delete(hash, lsn)?,
+            None => false,
         };
         let removed_new = new.delete(hash, lsn)?;
         if removed_old || removed_new {
@@ -528,347 +758,25 @@ impl DedupIndex {
         Ok(())
     }
 
-    // ---- staging layer (async dedup-index drainer) ----
-    //
-    // `stage_*` are the apply-path entry points. With the drainer
-    // disabled they are verbatim eager `put`/`delete` (byte-identical to
-    // the pre-drainer behaviour). With it enabled they merge into the
-    // in-RAM `staging` map and warm L0 (so `get`'s L0 short-circuit does
-    // not hide the staged entry); the blocking cuckoo write is deferred
-    // to `drain_shard_once`, run by the background drainer / checkpoint
-    // barrier ().
-
-    /// Stage a `(hash → value)` put.
-    /// Eager (bare / replay) put. Returns `Ok(true)` if placed, `Ok(false)` if
-    /// the cuckoo was saturated and the entry was dropped.
-    ///
-    /// Drainer-off it routes through `put_with_metrics` (the **drop-on-
-    /// saturation** path), NOT the hard-erroring `put`: this is the apply path
-    /// used by staged commits AND WAL replay, so a saturated cuckoo must degrade
-    /// to a skipped promote (a future dedup miss) instead of failing the commit
-    /// — and, critically, instead of re-erroring on every replay and wedging
-    /// recovery. This mirrors the lane path (`put_many_with_metrics` in
-    /// `apply_dedup_indices_to`); before this the bare path called `put`, which
-    /// left saturation as a hard `Corruption` (the exact P0 the drop backstop
-    /// was meant to close, on a path it had missed).
-    pub fn stage_put(&self, hash: Hash8, value: DedupValue, lsn: Lsn) -> Result<bool> {
-        if !self.drainer_enabled {
-            let mut timings = DedupPutStageTimings::default();
-            return self.put_with_metrics(hash, value, lsn, &mut timings);
-        }
-        self.staging.merge_put(hash, value, lsn);
-        // Reflect the staged entry in L0 so reads pass the short-circuit
-        // and consult staging. L1 is intentionally NOT warmed here:
-        // staging is authoritative for staged hashes, and the drainer
-        // warms L1 with the value it writes to the cuckoo. (Matches the
-        // eager path's unconditional `sketch.insert`; the rare orphaned
-        // +1 from a put-then-delete that never reaches the cuckoo is
-        // bounded and self-heals on reopen via `rebuild_l0_from_l3`.)
-        self.state.read().sketch.insert(fp_of(&hash));
-        Ok(true)
-    }
-
-    /// Returns `Ok(true)` if placed/accepted, `Ok(false)` if dropped on
-    /// cuckoo saturation. Drainer-off: mirrors `put_with_metrics`.
-    /// Drainer-on: staging always accepts (`Ok(true)`); any saturation
-    /// drop happens later in `drain_shard_once`.
-    pub(crate) fn stage_put_with_metrics(
-        &self,
-        hash: Hash8,
-        value: DedupValue,
-        lsn: Lsn,
-        timings: &mut DedupPutStageTimings,
-    ) -> Result<bool> {
-        if !self.drainer_enabled {
-            return self.put_with_metrics(hash, value, lsn, timings);
-        }
-        self.staging.merge_put(hash, value, lsn);
-        let started = std::time::Instant::now();
-        self.state.read().sketch.insert(fp_of(&hash));
-        timings.l0_insert += started.elapsed();
-        Ok(true)
-    }
-
-    /// Batch stage. Returns hashes DROPPED on cuckoo saturation (empty =
-    /// none). Drainer-off: mirrors `put_many_with_metrics`. Drainer-on:
-    /// staging accepts everything (returns empty); saturation drops
-    /// happen at drain time.
-    pub(crate) fn stage_put_many_with_metrics(
-        &self,
-        entries: &[(Hash8, DedupValue)],
-        lsn: Lsn,
-        timings: &mut DedupPutStageTimings,
-    ) -> Result<Vec<Hash8>> {
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !self.drainer_enabled {
-            return self.put_many_with_metrics(entries, lsn, timings);
-        }
-        let sketch = self.state.read().sketch.clone();
-        for (hash, value) in entries {
-            self.staging.merge_put(*hash, *value, lsn);
-            let started = std::time::Instant::now();
-            sketch.insert(fp_of(hash));
-            timings.l0_insert += started.elapsed();
-        }
-        Ok(Vec::new())
-    }
-
-    /// Stage a delete (tombstone).
-    pub fn stage_delete(&self, hash: &Hash8, lsn: Lsn) -> Result<()> {
-        if !self.drainer_enabled {
-            return self.delete(hash, lsn);
-        }
-        // Do not touch L0/L1: the staging tombstone shadows reads (a hash
-        // that passes the L0 gate consults staging first → `Tombstone` →
-        // None). The drainer fixes up L0/L1 when it applies the delete to
-        // the cuckoo (`self.delete` below).
-        self.staging.merge_delete(*hash, lsn);
-        Ok(())
-    }
-
-    /// Drain one shard's staged mutations into the on-disk cuckoo: swap
-    /// `active`→`draining`, apply puts (page-grouped batch) + deletes,
-    /// then clear `draining`. Draining entries stay visible to readers
-    /// until the cuckoo write completes. Returns the entry count drained.
-    /// Caller (background drainer / checkpoint barrier) serialises drains
-    /// of a given shard.
-    pub(crate) fn drain_shard_once(&self, shard: usize) -> Result<usize> {
-        let snapshot = self.staging.swap_active_to_draining(shard);
-        if snapshot.is_empty() {
-            return Ok(0);
-        }
-        let n = snapshot.len();
-        // Each hash appears exactly once (last-LSN-wins map) so puts and
-        // deletes never collide and cross-hash order is irrelevant. The
-        // cuckoo page `generation` is a monotonic high-water stamp (never
-        // a skip gate), so batching puts at the max lsn is correct.
-        let apply = || -> Result<()> {
-            let (new, old_present) = {
-                let st = self.state.read();
-                (st.new.clone(), st.old.is_some())
-            };
-            let mut cuckoo_entries: Vec<CuckooPutEntry> = Vec::new();
-            let mut max_put_lsn: Lsn = 0;
-            let mut deletes: Vec<(Hash8, Lsn)> = Vec::new();
-            for (hash, m) in &snapshot {
-                match m {
-                    StagedMutation::Put { value, lsn } => {
-                        cuckoo_entries.push(CuckooPutEntry {
-                            hash: *hash,
-                            value: *value,
-                        });
-                        max_put_lsn = max_put_lsn.max(*lsn);
-                    }
-                    StagedMutation::Delete { lsn } => deletes.push((*hash, *lsn)),
-                }
-            }
-            if !cuckoo_entries.is_empty() {
-                let mut timings = DedupPutStageTimings::default();
-                // Cuckoo only — L0 already carries each fp from
-                // `stage_put`; warm L1 with the drained value separately
-                // so post-drain reads hit memory. During a resize the drain
-                // must use the same walker-serialising atomic insert into NEW.
-                let dropped = if old_present {
-                    let mut d = Vec::new();
-                    for entry in &cuckoo_entries {
-                        if !new.put_overwrite_atomic(entry.hash, entry.value, max_put_lsn)? {
-                            d.push(entry.hash);
-                        }
-                    }
-                    d
-                } else {
-                    new.put_many_with_metrics(&cuckoo_entries, max_put_lsn, &mut timings)?
-                };
-                if !dropped.is_empty() {
-                    // Table saturated during drain: drop these promotes
-                    // (a future dedup miss, not a failure). Their rc was
-                    // already staged at apply time, so this is a bounded
-                    // rc OVER-count (leak, the safe direction) until the
-                    // entry is re-promoted or reclaimed by GC. Critically,
-                    // we must NOT re-stage or error — that would wedge the
-                    // flush/checkpoint barrier (`preempt_and_drain_for_checkpoint`).
-                    tracing::warn!(
-                        dropped = dropped.len(),
-                        "dedup cuckoo saturated during drain; promotes dropped (bounded rc over-count)"
-                    );
-                }
-                for entry in &cuckoo_entries {
-                    if !dropped.is_empty() && dropped.contains(&entry.hash) {
-                        continue;
-                    }
-                    self.l1.put(fp_of(&entry.hash), entry.hash, entry.value);
-                }
-            }
-            for (hash, lsn) in &deletes {
-                // `self.delete` clears the cuckoo and, only if it actually
-                // removed an entry, decrements L0 + evicts L1 — matching
-                // the `+1` a prior drained `stage_put` added to L0.
-                self.delete(hash, *lsn)?;
-            }
-            Ok(())
-        };
-        match apply() {
-            Ok(()) => {
-                self.staging.clear_draining(shard);
-                Ok(n)
-            }
-            Err(err) => {
-                // Cuckoo put/delete are idempotent, so a partial apply +
-                // full re-stage + retry is safe. Restore the snapshot
-                // into `active` (last-LSN-wins preserves any newer
-                // post-swap mutations) and clear `draining` so the next
-                // swap's "draining is empty" invariant holds.
-                for (hash, m) in &snapshot {
-                    self.staging.merge_mutation(*hash, *m);
-                }
-                self.staging.clear_draining(shard);
-                Err(err)
-            }
-        }
-    }
-
-    /// Synchronously drain every shard's staging into the cuckoo. Used by
-    /// the checkpoint barrier before sampling `checkpoint_lsn`, and by
-    /// tests. Caller must ensure no background drainer is concurrently
-    /// draining the same shards (the barrier preempts them first).
-    pub(crate) fn drain_all(&self) -> Result<usize> {
-        let mut total = 0;
-        for shard in 0..self.staging.shard_count() {
-            total += self.drain_shard_once(shard)?;
-        }
-        Ok(total)
-    }
-
-    /// Spawn one background drainer thread per staging shard. Called by
-    /// `Db::open`/`create` AFTER replay (so the drainer never races
-    /// mid-replay state), mirroring `RcShard::attach_drainer`. No-op when
-    /// the drainer is disabled or already attached.
-    pub(crate) fn attach_drainers(
-        self: &Arc<Self>,
-        cfg: &crate::config::Config,
-        metrics: Arc<crate::metrics::MetaMetrics>,
-    ) {
-        if !self.drainer_enabled {
-            return;
-        }
-        let mut slot = self.drainers.lock();
-        if !slot.is_empty() {
-            return;
-        }
-        let shard_count = self.staging.shard_count();
-        tracing::info!(
-            shards = shard_count,
-            interval_ms = cfg.dedup_drainer_interval_ms,
-            threshold = cfg.dedup_drainer_threshold_entries,
-            "dedup-drainer: attaching drainer threads"
-        );
-        for shard_idx in 0..shard_count {
-            let state = Arc::new(DrainerState::new());
-            let worker = super::drainer::DedupDrainerWorker {
-                shard_idx,
-                dedup_index: self.clone(),
-                interval_ms: cfg.dedup_drainer_interval_ms,
-                threshold_entries: cfg.dedup_drainer_threshold_entries,
-                state: state.clone(),
-                metrics: metrics.clone(),
-            };
-            let join = std::thread::Builder::new()
-                .name(format!("dedup-drainer-{shard_idx}"))
-                .spawn(move || {
-                    crate::affinity::bind_current(
-                        crate::affinity::ThreadRole::DedupDrainer,
-                        shard_idx,
-                    );
-                    worker.run();
-                })
-                .expect("failed to spawn dedup drainer thread");
-            slot.push(DrainerHandle::new(state, join));
-        }
-    }
-
-    /// Signal shutdown + join every drainer thread. Idempotent. Called
-    /// by `Db::drop` BEFORE the `Arc<DedupIndex>` last-drop so the
-    /// worker→index Arc cycle is broken.
-    pub(crate) fn detach_drainers(&self) {
-        let mut slot = self.drainers.lock();
-        for handle in slot.iter_mut() {
-            handle.shutdown();
-        }
-        slot.clear();
-    }
-
-    /// Checkpoint barrier: preempt every drainer (wait for any in-flight
-    /// cycle to wind down) then synchronously final-drain all staging
-    /// into the cuckoo. Must run before the dedup manifest/`flush_meta`
-    /// update and the buffer-seq sample so `checkpoint_lsn` never
-    /// advances past an undrained staged entry. Caller re-arms the
-    /// drainers via [`resume_drainers`] (RAII guard in flush). No-op when
-    /// the drainer is disabled (staging is empty then).
-    pub(crate) fn preempt_and_drain_for_checkpoint(
-        &self,
-        metrics: &crate::metrics::MetaMetrics,
-    ) -> Result<()> {
-        if !self.drainer_enabled {
-            return Ok(());
-        }
-        let started = std::time::Instant::now();
-        {
-            let slot = self.drainers.lock();
-            for handle in slot.iter() {
-                handle.preempt_and_wait();
-            }
-        }
-        metrics.record_dedup_drainer_checkpoint_wait(started.elapsed());
-        // Drainers are paused; drain everything into the cuckoo.
-        self.drain_all()?;
-        Ok(())
-    }
-
-    /// Re-arm the drainers after the checkpoint barrier. Idempotent.
-    pub(crate) fn resume_drainers(&self) {
-        let slot = self.drainers.lock();
-        for handle in slot.iter() {
-            handle.resume();
-        }
-    }
-
-    pub(crate) fn staging_shard_count(&self) -> usize {
-        self.staging.shard_count()
-    }
-
-    pub(crate) fn staging_active_len(&self, shard: usize) -> usize {
-        self.staging.active_len(shard)
-    }
-
-    pub(crate) fn staging_total_active_len(&self) -> usize {
-        self.staging.total_active_len()
-    }
-
-    pub(crate) fn drainer_enabled(&self) -> bool {
-        self.drainer_enabled
-    }
-
-    pub fn flush_meta(&self) -> Result<bool> {
+    /// Write both tables' page maps now (standalone indexes only — a
+    /// database publishes maps through its checkpoints).
+    #[cfg(test)]
+    pub(crate) fn write_maps_standalone(&self) -> Result<()> {
+        let _guard = self.ckpt_lock();
         let (_, new, old) = self.snapshot();
-        let mut wrote = new.flush_meta()?;
+        new.write_map_standalone()?;
         if let Some(old) = &old {
-            wrote |= old.flush_meta()?;
+            old.write_map_standalone()?;
         }
-        Ok(wrote)
+        Ok(())
     }
 
+    // ---- scans ----
+
+    /// Every live `(hash, value)` of the LOGICAL index: OLD ∪ NEW (NEW wins)
+    /// with every staged mutation applied on top.
     pub fn iter(&self) -> Result<Vec<(Hash8, DedupValue)>> {
         let (_, new, old) = self.snapshot();
-        // Fast path: steady state (no OLD table) + no drainer overlay → return
-        // the single table's iter directly (byte-identical to the old path).
-        if old.is_none() && !self.drainer_enabled {
-            return new.iter();
-        }
-        // Union OLD then NEW (NEW is fresher, so it overwrites), then overlay
-        // any not-yet-drained staged mutations so callers (the soak reference
-        // model, `iter_dedup`) see a complete logical snapshot.
         let mut map: HashMap<Hash8, DedupValue> = HashMap::new();
         if let Some(old) = &old {
             for (hash, value) in old.iter()? {
@@ -878,15 +786,13 @@ impl DedupIndex {
         for (hash, value) in new.iter()? {
             map.insert(hash, value);
         }
-        if self.drainer_enabled {
-            for (hash, m) in self.staging.snapshot_all() {
-                match m {
-                    StagedMutation::Put { value, .. } => {
-                        map.insert(hash, value);
-                    }
-                    StagedMutation::Delete { .. } => {
-                        map.remove(&hash);
-                    }
+        for (hash, m) in self.staging.snapshot_all() {
+            match m {
+                StagedMutation::Put { value, .. } => {
+                    map.insert(hash, value);
+                }
+                StagedMutation::Delete { .. } => {
+                    map.remove(&hash);
                 }
             }
         }
@@ -894,30 +800,25 @@ impl DedupIndex {
     }
 
     /// Resumable, bounded scan over the on-disk cuckoo forward index — see
-    /// [`crate::dedup::cuckoo::Cuckoo::scan_from`]. Returns up to `limit` live
-    /// `(hash, value)` pairs from cursor `(page_idx, slot)`, the resume cursor,
-    /// and a `wrapped` flag (full pass completed).
+    /// [`CuckooHash::scan_from`]. Returns up to `limit` live `(hash, value)`
+    /// pairs from cursor `(page_idx, slot)`, the resume cursor, and a
+    /// `wrapped` flag (full pass completed).
     ///
-    /// Unlike [`Self::iter`] this does NOT overlay not-yet-drained staged
-    /// mutations (a page-range scan cannot locate them): callers see the
-    /// committed on-disk state, and a staged put becomes visible once drained.
-    /// That is sufficient for the background orphan-reclaim sweep, whose
-    /// correctness rests on the onyx Gate-2 confirm scan + guarded delete, not
-    /// on scan completeness.
+    /// Unlike [`Self::iter`] this does NOT overlay staged mutations (a
+    /// page-range scan cannot locate them): callers see the last checkpointed
+    /// state. That suffices for the orphan-reclaim sweep, whose correctness
+    /// rests on the onyx Gate-2 confirm + guarded delete, not completeness.
     pub fn scan_from(
         &self,
         page_idx: usize,
         slot: usize,
         limit: usize,
     ) -> Result<(Vec<(Hash8, DedupValue)>, usize, usize, bool)> {
-        // Scans the ACTIVE (NEW) table only. During a resize, OLD-only entries
-        // are not yet visible to the orphan-reclaim sweep, which is correct: it
-        // rests on the onyx Gate-2 confirm + guarded delete, not scan
-        // completeness, and the walker migrates OLD into NEW shortly.
+        // ACTIVE (NEW) table only; OLD-only entries surface once migrated.
         self.state.read().new.scan_from(page_idx, slot, limit)
     }
 
-    /// Walk every allocated data page id (used by verifier) — union of both
+    /// Every allocated data page id (verifier / prewarm) — union of both
     /// tables during a resize.
     pub fn data_page_ids(&self) -> Vec<PageId> {
         let (_, new, old) = self.snapshot();
@@ -928,12 +829,8 @@ impl DedupIndex {
         ids
     }
 
-    /// Highest page id the dedup index physically references (meta chain + data
-    /// pages), across BOTH tables during a resize. The device-path open MUST
-    /// fold this into the bounded-scan ceiling — the cuckoo meta chain is
-    /// generation-stable + in-place, so it can recover ahead of an older
-    /// manifest's `page_high_water`. See
-    /// [`crate::dedup::cuckoo::CuckooHash::max_referenced_page_id`].
+    /// Highest page id the dedup index physically references, across both
+    /// tables during a resize.
     pub fn max_referenced_page_id(&self) -> PageId {
         let (_, new, old) = self.snapshot();
         let mut max = new.max_referenced_page_id();
@@ -943,11 +840,10 @@ impl DedupIndex {
         max
     }
 
-    /// Every page id the dedup index physically references (meta head + meta
-    /// chain + data pages), across BOTH tables during a resize. The device-path
-    /// open removes these from the persisted free-list bitmap so `allocate()`
-    /// never re-hands a live dedup page — see
-    /// [`crate::dedup::cuckoo::CuckooHash::referenced_page_ids`].
+    /// Every page id the dedup index physically references (maps / legacy
+    /// chains, data pages, pids awaiting release), across both tables during
+    /// a resize. The device-path open removes these from the persisted
+    /// free-list bitmap so `allocate()` never re-hands a live dedup page.
     pub fn referenced_page_ids(&self) -> Vec<PageId> {
         let (_, new, old) = self.snapshot();
         let mut ids = new.referenced_page_ids();
@@ -957,10 +853,8 @@ impl DedupIndex {
         ids
     }
 
-    /// Approximate live entry count. Tracks the cuckoo's running counter; for
-    /// an exact figure call [`recount`]. During a resize this SUMS both tables,
-    /// so it is an UPPER bound (a migrated-but-not-yet-swapped entry is counted
-    /// in both) — fine for load-factor reporting; exact once Single again.
+    /// Approximate live entry count (sums both tables during a resize, so an
+    /// upper bound there).
     pub fn approx_len(&self) -> u64 {
         let (_, new, old) = self.snapshot();
         new.approx_len() + old.as_ref().map(|o| o.approx_len()).unwrap_or(0)
@@ -978,21 +872,22 @@ impl DedupIndex {
     // ---- online modulus resize (incremental two-table migration) ----
     //
     // begin_grow / migrate_step / finish_swap implement the Elastic-Cuckoo
-    // style resize. The Single→Growing and Growing→Single transitions
-    // (`begin_grow` / `finish_swap`) MUST run under the checkpoint barrier
-    // (`apply_gate.write()`) with the migration walker quiesced — no in-flight
-    // put/delete/get/migrate_step — so re-pointing the state triple and freeing
-    // OLD's pages can't race a live operation. `migrate_step` runs OUTSIDE the
-    // barrier (concurrent with the front end); its safety rests on the
-    // OLD-before-NEW lock ordering in `CuckooHash::migrate_page_into`.
+    // style resize, all under `ckpt_lock`. The Single→Growing and
+    // Growing→Single transitions are made durable by the caller with a
+    // dedup-phase manifest commit (`Db::dedup_resize_*`).
 
     /// Enter the Growing phase: allocate a fresh table with `new_bucket_count`
-    /// buckets (must exceed the current modulus), demote the current table to
-    /// OLD (insert-frozen), and reseed L0 at the new capacity from OLD's
-    /// fingerprints. The new (empty) table's meta is flushed so its head pid is
-    /// durable before the caller records it in the manifest. Errors if already
-    /// Growing. Caller holds the checkpoint barrier.
-    pub(crate) fn begin_grow(&self, new_bucket_count: u64, seed1: u64, seed2: u64) -> Result<()> {
+    /// buckets (must exceed the current modulus) and demote the current table
+    /// to OLD (insert-frozen). The new (empty) table's map is written so its
+    /// head is durable before the caller records it in the manifest. Errors if
+    /// already Growing.
+    pub(crate) fn begin_grow(
+        &self,
+        _guard: &CkptGuard<'_>,
+        new_bucket_count: u64,
+        seed1: u64,
+        seed2: u64,
+    ) -> Result<()> {
         let mut st = self.state.write();
         if st.old.is_some() {
             return Err(MetaDbError::InvalidArgument(
@@ -1012,42 +907,21 @@ impl DedupIndex {
             seed1,
             seed2,
         )?;
-        // Durable head before the manifest references it (external-pages-first).
-        new_table.flush_meta()?;
         let demoted = st.new.clone();
         st.old = Some(demoted);
         st.new = Arc::new(new_table);
-        // Deliberately KEEP the existing sketch here. It already covers OLD's
-        // fingerprints, and the front end keeps inserting NEW's fps into it, so
-        // reads stay correct through the whole Growing phase: a cuckoo FILTER
-        // never yields a false negative, and as the (OLD-capacity) sketch fills
-        // toward NEW's larger working set it saturates and degrades to
-        // contains()==true — still no missed dedup, only a rising false-positive
-        // rate (extra table probes). `reseed_l0_after_grow`, called by
-        // `dedup_resize_begin` immediately after it RELEASES `apply_gate.write`,
-        // rebuilds a NEW-capacity sketch off the gate to restore the FPR.
-        //
-        // This is the fix for the box-observed multi-second commit stall / fio
-        // 断流: the old code walked the entire soon-to-be-OLD table to reseed a
-        // fresh sketch RIGHT HERE, under both `state.write()` AND (via the
-        // caller) `apply_gate.write()`, blocking every commit for the duration
-        // (seconds on a ~1M-entry table).
+        // Deliberately KEEP the existing sketch: it covers OLD's fingerprints
+        // and the front end keeps inserting NEW's, so reads stay correct (a
+        // cuckoo filter never false-negatives; a saturated one degrades to
+        // contains()==true). `reseed_l0_after_grow` rebuilds a NEW-capacity
+        // sketch off the apply gate to restore the false-positive rate.
         Ok(())
     }
 
     /// Rebuild the L0 sketch at NEW's capacity from the OLD ∪ NEW fingerprint
-    /// union, then install it. Called by [`crate::db::Db::dedup_resize_begin`]
-    /// AFTER it releases `apply_gate.write` — so the (potentially multi-second)
-    /// walk never stalls commits. Correctness during the walk is carried by the
-    /// retained pre-grow sketch (see `begin_grow`); this only restores a
-    /// low-false-positive filter. A crash before/during this is harmless: reopen
-    /// resumes Growing and rebuilds L0 from the union in `open_growing`.
-    ///
-    /// A handful of front-end puts landing in the retained sketch during the
-    /// walk (but after their table page was visited) can be missed by the fresh
-    /// sketch → a bounded, transient dedup-ratio dip (never a correctness
-    /// issue — a missed L0 hit is a dedup miss, not wrong data), self-healing on
-    /// the next reopen L0 rebuild.
+    /// union, then install it. Runs off the apply gate; correctness during the
+    /// walk is carried by the retained pre-grow sketch (see `begin_grow`).
+    /// Staged puts are re-inserted so a staged-only hash stays visible.
     pub(crate) fn reseed_l0_after_grow(&self) -> Result<()> {
         let (new, old) = {
             let st = self.state.read();
@@ -1065,29 +939,30 @@ impl DedupIndex {
             sketch.insert(fp_of(&hash));
             Ok(())
         })?;
+        for (hash, m) in self.staging.snapshot_all() {
+            if let StagedMutation::Put { .. } = m {
+                sketch.insert(fp_of(&hash));
+            }
+        }
         let mut st = self.state.write();
-        // Only install if still Growing. If a concurrent finish_swap already
-        // ended the resize, the retained sketch it kept still covers NEW (OLD's
-        // originals + the front end's NEW inserts), so leaving it is correct —
-        // we just skip swapping in a sketch built from a now-stale OLD snapshot.
         if st.old.is_some() {
             st.sketch = Arc::new(sketch);
         }
         Ok(())
     }
 
-    /// Copy up to `max_pages` OLD pages (starting at `start_page`, wrapping) into
-    /// NEW via [`CuckooHash::migrate_page_into`]. Returns the accumulated tally,
-    /// the next page cursor, and `wrapped` (a full pass over OLD completed → the
-    /// caller may request the swap). No-op (`growing = false`) when not Growing.
-    /// Runs concurrently with the front end; the OLD-before-NEW lock ordering
-    /// keeps it race-free.
+    /// Copy up to `max_pages` OLD pages (starting at `start_page`, wrapping)
+    /// into NEW (put-if-absent, never overwriting a fresher NEW value). The
+    /// copies go to fresh pids installed immediately and join NEW's map at the
+    /// next checkpoint; a crash before it loses only idempotent copies (the
+    /// reopened walker re-walks OLD from page 0).
     pub(crate) fn migrate_step(
         &self,
         start_page: usize,
         max_pages: usize,
         lsn: Lsn,
     ) -> Result<MigrateStepStats> {
+        let _guard = self.ckpt_lock();
         let (new, old) = {
             let st = self.state.read();
             (st.new.clone(), st.old.clone())
@@ -1119,17 +994,33 @@ impl DedupIndex {
             ..MigrateStepStats::default()
         };
         let mut wrapped = false;
+        let mut txn = new.txn();
         for _ in 0..max_pages {
-            let s = old.migrate_page_into(&new, pi, lsn)?;
-            acc.inserted += s.inserted;
-            acc.already_present += s.already_present;
-            acc.dropped += s.dropped;
+            let entries = old.page_entries(pi)?;
+            txn.prefetch(entries.iter().map(|(hash, _)| *hash))?;
+            for (hash, value) in entries {
+                match txn.put_if_absent(hash, value)? {
+                    PutIfAbsentOutcome::Inserted => acc.inserted += 1,
+                    PutIfAbsentOutcome::AlreadyPresent => acc.already_present += 1,
+                    PutIfAbsentOutcome::Dropped => acc.dropped += 1,
+                }
+            }
             pi += 1;
             if pi >= page_count {
                 pi = 0;
                 wrapped = true;
                 break;
             }
+        }
+        let set = txn.finish(lsn)?;
+        if !set.is_empty() {
+            let mut sealed = Vec::new();
+            set.append_sealed_pages(&mut sealed);
+            if let Err(err) = self.page_store.write_sealed_page_runs(sealed) {
+                new.abort_pages(set);
+                return Err(err);
+            }
+            new.install_pages(set);
         }
         acc.next_page = pi;
         acc.wrapped = wrapped;
@@ -1138,19 +1029,31 @@ impl DedupIndex {
 
     /// Complete the resize: drop the OLD table and return its physically
     /// referenced page ids for the caller to free AFTER the swap-to-Single
-    /// manifest (`dedup_migration_old_head = NULL_PAGE`) is durable. Returns an
-    /// empty vec if not Growing. Caller holds the checkpoint barrier with the
-    /// walker quiesced (so no in-flight reader/copier holds an OLD `Arc` whose
-    /// pages we are about to free).
-    pub(crate) fn finish_swap(&self) -> Result<Vec<PageId>> {
+    /// manifest is durable. Refuses while NEW still has walker copies not yet
+    /// covered by a published map (the caller checkpoints first). Returns an
+    /// empty vec if not Growing.
+    pub(crate) fn finish_swap(&self, _guard: &CkptGuard<'_>) -> Result<Vec<PageId>> {
         let mut st = self.state.write();
-        let Some(old) = st.old.take() else {
+        let Some(old) = st.old.as_ref() else {
             return Ok(Vec::new());
         };
+        if st.new.map_needs_write() || old.map_needs_write() {
+            return Err(MetaDbError::InvalidArgument(
+                "dedup resize finish: tables carry unpublished changes; checkpoint first".into(),
+            ));
+        }
+        let old = st.old.take().expect("checked above");
         drop(st);
-        // The RAM for `old` is released once the last in-flight `Arc` clone
-        // drops; the caller frees the returned on-disk pages after durability.
         Ok(old.referenced_page_ids())
+    }
+
+    /// Standalone-index variant of [`Self::finish_swap`] (tests): writes the
+    /// maps first so the precondition holds.
+    #[cfg(test)]
+    pub(crate) fn finish_swap_standalone(&self) -> Result<Vec<PageId>> {
+        self.write_maps_standalone()?;
+        let guard = self.ckpt_lock();
+        self.finish_swap(&guard)
     }
 
     /// Snapshot of the resize state for `onyx status` and metrics.
@@ -1227,543 +1130,4 @@ pub struct TierSizes {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn make_index() -> (TempDir, DedupIndex) {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("pages");
-        let page_store = Arc::new(PageStore::create(&path).unwrap());
-        let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-        let idx =
-            DedupIndex::create(page_store, page_cache, 64, 16, 0xDEAD, 0xBEEF, 4, false).unwrap();
-        (dir, idx)
-    }
-
-    fn make_index_staged() -> (TempDir, DedupIndex) {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("pages");
-        let page_store = Arc::new(PageStore::create(&path).unwrap());
-        let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-        // drainer_enabled = true: stage_* defer into the staging layer
-        // and reads consult it first.
-        let idx =
-            DedupIndex::create(page_store, page_cache, 64, 16, 0xDEAD, 0xBEEF, 4, true).unwrap();
-        (dir, idx)
-    }
-
-    #[test]
-    fn staged_put_visible_before_and_after_drain() {
-        let (_d, idx) = make_index_staged();
-        idx.stage_put(h(0xAA), dv(7), 100).unwrap();
-        // Visible via staging before any drain.
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(7)));
-        assert_eq!(idx.multi_get(&[h(0xAA)]).unwrap(), vec![Some(dv(7))]);
-        assert_eq!(idx.staging_total_active_len(), 1);
-        // Drain into the cuckoo: still visible, now from disk; staging empty.
-        let drained = idx.drain_all().unwrap();
-        assert_eq!(drained, 1);
-        assert_eq!(idx.staging_total_active_len(), 0);
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(7)));
-    }
-
-    #[test]
-    fn staged_delete_tombstones_a_drained_entry() {
-        let (_d, idx) = make_index_staged();
-        idx.stage_put(h(0xAA), dv(7), 100).unwrap();
-        idx.drain_all().unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(7)));
-        // Tombstone shadows the on-disk entry immediately.
-        idx.stage_delete(&h(0xAA), 101).unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), None);
-        assert_eq!(idx.multi_get(&[h(0xAA)]).unwrap(), vec![None]);
-        // After draining the delete, the cuckoo entry is gone.
-        idx.drain_all().unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), None);
-    }
-
-    #[test]
-    fn staged_put_overwrites_before_drain_last_lsn_wins() {
-        let (_d, idx) = make_index_staged();
-        idx.stage_put(h(0xAA), dv(7), 100).unwrap();
-        idx.stage_put(h(0xAA), dv(9), 101).unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(9)));
-        idx.drain_all().unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(9)));
-    }
-
-    #[test]
-    fn staged_iter_includes_undrained_entries() {
-        let (_d, idx) = make_index_staged();
-        idx.stage_put(h(1), dv(1), 100).unwrap();
-        idx.drain_all().unwrap();
-        idx.stage_put(h(2), dv(2), 101).unwrap();
-        idx.stage_delete(&h(1), 102).unwrap();
-        // iter must reflect the drained h(2)... wait h(2) is staged, h(1) drained+tombstoned.
-        let mut got = idx.iter().unwrap();
-        got.sort_by_key(|(hh, _)| hh[0]);
-        assert_eq!(got, vec![(h(2), dv(2))]);
-    }
-
-    fn h(byte: u8) -> Hash8 {
-        let mut x = [0u8; 8];
-        x.fill(byte);
-        x
-    }
-
-    fn dv(byte: u8) -> DedupValue {
-        let mut x = [0u8; 28];
-        x[0] = byte;
-        DedupValue(x)
-    }
-
-    #[test]
-    fn empty_get_short_circuits_at_l0() {
-        let (_d, idx) = make_index();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), None);
-        assert_eq!(idx.tier_sizes().l0_distinct_fps, 0);
-    }
-
-    #[test]
-    fn put_then_get_round_trip() {
-        let (_d, idx) = make_index();
-        idx.put(h(0xAA), dv(7), 100).unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(7)));
-        // L0 + L1 populated.
-        assert_eq!(idx.tier_sizes().l0_distinct_fps, 1);
-        assert_eq!(idx.tier_sizes().l1_entries, 1);
-    }
-
-    #[test]
-    fn put_many_round_trips_and_keeps_last_duplicate() {
-        let (_d, idx) = make_index();
-        let mut timings = DedupPutStageTimings::default();
-        idx.put_many_with_metrics(
-            &[(h(0xAA), dv(1)), (h(0xBB), dv(2)), (h(0xAA), dv(3))],
-            100,
-            &mut timings,
-        )
-        .unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(3)));
-        assert_eq!(idx.get(&h(0xBB)).unwrap(), Some(dv(2)));
-    }
-
-    #[test]
-    fn delete_of_absent_hash_does_not_evict_fp_collision_sibling() {
-        // Regression for db_proptest::db_vs_reference_with_reopens.
-        // The L0 sketch is reference-counted by 32-bit fingerprint
-        // (`fp_of(hash) = u32::from_le_bytes(hash[..4])`). Two distinct
-        // hashes that share the same low 4 bytes also share an L0
-        // counter slot. Deleting an *absent* hash must not decrement
-        // that counter — otherwise the live sibling becomes invisible
-        // because L0 short-circuits to `None` first.
-        //
-        // Pick `a` and `b` that differ only past byte 3 so they share
-        // a fingerprint.
-        let a = [0u8, 0, 0, 0, 0, 0, 0, 0];
-        let b = [0u8, 0, 0, 0, 0, 0, 0, 1];
-        assert_eq!(fp_of(&a), fp_of(&b), "test setup must collide");
-
-        let (_d, idx) = make_index();
-        idx.put(a, dv(0xAA), 100).unwrap();
-        // `b` was never inserted; deleting it is a no-op at L3 and
-        // must leave L0 / L1 entries for `a` intact.
-        idx.delete(&b, 101).unwrap();
-        assert_eq!(
-            idx.get(&a).unwrap(),
-            Some(dv(0xAA)),
-            "fp-collision sibling must still be observable after no-op delete"
-        );
-    }
-
-    #[test]
-    fn put_then_get_all_zero_hash_round_trips() {
-        // Regression: the all-zero hash (`Hash8([0; 8])`) maps to fp_of() = 0,
-        // and an all-zero DedupValue is a valid payload. Both must round-trip
-        // through L0 (sketch) + L1 (cache) + L3 (cuckoo) get.
-        let (_d, idx) = make_index();
-        let zero_hash = [0u8; 8];
-        let zero_value = DedupValue([0u8; 28]);
-        idx.put(zero_hash, zero_value, 100).unwrap();
-        assert_eq!(
-            idx.get(&zero_hash).unwrap(),
-            Some(zero_value),
-            "all-zero hash + all-zero value must be observable post-put"
-        );
-        // Also validate via multi_get (fast path used by lookup_dedup_hits).
-        let multi = idx.multi_get(&[zero_hash]).unwrap();
-        assert_eq!(multi, vec![Some(zero_value)]);
-    }
-
-    #[test]
-    fn delete_removes_all_tiers() {
-        let (_d, idx) = make_index();
-        idx.put(h(0xAA), dv(7), 100).unwrap();
-        idx.delete(&h(0xAA), 101).unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), None);
-        assert_eq!(idx.tier_sizes().l0_distinct_fps, 0);
-        assert_eq!(idx.tier_sizes().l1_entries, 0);
-    }
-
-    #[test]
-    fn miss_does_not_warm_l1() {
-        let (_d, idx) = make_index();
-        idx.put(h(0xAA), dv(7), 100).unwrap();
-        // Lookup a hash that isn't there: L0 will reject (fp differs),
-        // L1 stays empty for it.
-        assert_eq!(idx.get(&h(0xBB)).unwrap(), None);
-        assert_eq!(idx.tier_sizes().l1_entries, 1, "only the one put hit L1");
-    }
-
-    #[test]
-    fn batched_multi_get_preserves_order() {
-        let (_d, idx) = make_index();
-        idx.put(h(1), dv(1), 100).unwrap();
-        idx.put(h(2), dv(2), 101).unwrap();
-        let got = idx.multi_get(&[h(2), h(99), h(1), h(2)]).unwrap();
-        assert_eq!(got, vec![Some(dv(2)), None, Some(dv(1)), Some(dv(2))]);
-    }
-
-    #[test]
-    fn put_overwrites_value() {
-        let (_d, idx) = make_index();
-        idx.put(h(0xAA), dv(7), 100).unwrap();
-        idx.put(h(0xAA), dv(9), 101).unwrap();
-        assert_eq!(idx.get(&h(0xAA)).unwrap(), Some(dv(9)));
-        assert_eq!(idx.approx_len(), 1);
-    }
-
-    #[test]
-    fn open_rebuilds_l0_but_l1_starts_cold() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("pages");
-        let meta_page_id;
-        {
-            let page_store = Arc::new(PageStore::create(&path).unwrap());
-            let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-            let idx = DedupIndex::create(page_store, page_cache, 64, 16, 0xDEAD, 0xBEEF, 4, false)
-                .unwrap();
-            meta_page_id = idx.meta_page_id();
-            for i in 0..30u8 {
-                idx.put(h(i), dv(i), (100 + i as u64) as Lsn).unwrap();
-            }
-            idx.flush_meta().unwrap();
-        }
-        let page_store = Arc::new(PageStore::open(&path).unwrap());
-        let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-        let idx = DedupIndex::open(page_store, page_cache, meta_page_id, 16, 4, false).unwrap();
-        // L0 fully restored.
-        assert!(idx.tier_sizes().l0_distinct_fps >= 30);
-        // L1 starts empty.
-        assert_eq!(idx.tier_sizes().l1_entries, 0);
-        // Lookups still work; fill L1 along the way.
-        for i in 0..30u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)));
-        }
-        assert!(idx.tier_sizes().l1_entries > 0);
-    }
-
-    #[test]
-    fn iter_yields_all_pairs_in_disk_order() {
-        let (_d, idx) = make_index();
-        for i in 0..20u8 {
-            idx.put(h(i), dv(i), 100).unwrap();
-        }
-        let mut live = idx.iter().unwrap();
-        live.sort_by_key(|(h, _)| h[0]);
-        assert_eq!(live.len(), 20);
-        for (i, (hash, value)) in live.iter().enumerate() {
-            assert_eq!(*hash, h(i as u8));
-            assert_eq!(*value, dv(i as u8));
-        }
-    }
-
-    // ── online modulus resize (two-table migration) ──────────────
-
-    fn migrate_to_completion(idx: &DedupIndex) {
-        let mut cursor = 0;
-        let mut guard = 0;
-        loop {
-            let s = idx.migrate_step(cursor, 4, 1_000_000).unwrap();
-            assert!(s.growing, "migrate_step must report growing until swap");
-            cursor = s.next_page;
-            guard += 1;
-            assert!(guard < 100_000, "migration must terminate");
-            if s.wrapped {
-                break;
-            }
-        }
-    }
-
-    #[test]
-    fn grow_migrate_swap_preserves_all_entries() {
-        let (_d, idx) = make_index(); // 64 buckets
-        for i in 0..100u8 {
-            idx.put(h(i), dv(i), 100 + i as u64).unwrap();
-        }
-        idx.begin_grow(256, 0x1111, 0x2222).unwrap();
-        assert!(idx.is_growing());
-        assert_eq!(idx.bucket_count(), 256);
-        // Everything still visible, routed to OLD (NEW starts empty).
-        for i in 0..100u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "pre-migrate i={i}");
-        }
-        migrate_to_completion(&idx);
-        for i in 0..100u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "post-migrate i={i}");
-        }
-        // Swap to Single; OLD pages returned for the caller to free.
-        let freed = idx.finish_swap().unwrap();
-        assert!(!idx.is_growing());
-        assert!(!freed.is_empty(), "OLD had allocated pages to reclaim");
-        // All entries now served by NEW alone.
-        for i in 0..100u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "post-swap i={i}");
-        }
-        assert_eq!(idx.recount().unwrap(), 100);
-    }
-
-    #[test]
-    fn growing_reads_route_new_then_old() {
-        let (_d, idx) = make_index();
-        idx.put(h(1), dv(11), 100).unwrap(); // A → soon-OLD table
-        idx.begin_grow(256, 7, 9).unwrap();
-        idx.put(h(2), dv(22), 200).unwrap(); // B → NEW
-        assert_eq!(idx.get(&h(1)).unwrap(), Some(dv(11)), "A resolves from OLD");
-        assert_eq!(idx.get(&h(2)).unwrap(), Some(dv(22)), "B resolves from NEW");
-        assert_eq!(
-            idx.multi_get(&[h(1), h(2), h(3)]).unwrap(),
-            vec![Some(dv(11)), Some(dv(22)), None]
-        );
-    }
-
-    #[test]
-    fn growing_front_end_overwrite_beats_stale_old_copy() {
-        let (_d, idx) = make_index();
-        idx.put(h(1), dv(11), 100).unwrap();
-        idx.begin_grow(256, 7, 9).unwrap();
-        // Front-end writes a fresher value → NEW.
-        idx.put(h(1), dv(99), 200).unwrap();
-        assert_eq!(idx.get(&h(1)).unwrap(), Some(dv(99)));
-        // Walker carries the stale OLD copy; put_if_absent must NOT clobber NEW.
-        migrate_to_completion(&idx);
-        assert_eq!(
-            idx.get(&h(1)).unwrap(),
-            Some(dv(99)),
-            "fresher NEW value survives migration"
-        );
-        idx.finish_swap().unwrap();
-        assert_eq!(idx.get(&h(1)).unwrap(), Some(dv(99)));
-    }
-
-    #[test]
-    fn delete_during_growing_removes_from_both_and_is_not_resurrected() {
-        let (_d, idx) = make_index();
-        idx.put(h(1), dv(11), 100).unwrap();
-        idx.begin_grow(256, 7, 9).unwrap();
-        idx.delete(&h(1), 200).unwrap();
-        assert_eq!(idx.get(&h(1)).unwrap(), None, "deleted while growing");
-        // Migration re-reads OLD (entry already cleared) → skip; no resurrection.
-        migrate_to_completion(&idx);
-        assert_eq!(idx.get(&h(1)).unwrap(), None, "walker must not resurrect");
-        idx.finish_swap().unwrap();
-        assert_eq!(idx.get(&h(1)).unwrap(), None);
-    }
-
-    #[test]
-    fn growing_reads_correct_before_and_after_off_gate_l0_reseed() {
-        // Issue C fix: `begin_grow` no longer walks OLD to reseed L0 under the
-        // apply gate (that walk was the multi-second commit stall / fio 断流).
-        // It keeps the pre-grow sketch instead, and `reseed_l0_after_grow` runs
-        // OFF the gate. Reads must stay correct across all three sub-states.
-        let (_d, idx) = make_index(); // 64 buckets → L0 capacity 256
-        for i in 0..200u8 {
-            idx.put(h(i), dv(i), 100 + i as u64).unwrap();
-        }
-        // Big NEW so post-grow inserts never saturate the TABLE; the point is to
-        // saturate the retained OLD-sized SKETCH, not the table.
-        idx.begin_grow(4096, 7, 9).unwrap();
-        // (1) Immediately after begin_grow — retained sketch still covers OLD.
-        for i in 0..200u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "post-begin i={i}");
-        }
-        // (2) Front-end inserts into NEW push the retained (256-cap) sketch past
-        //     saturation → contains()==true. A cuckoo FILTER never false-
-        //     negatives, so every entry (OLD + NEW) must still be found.
-        for i in 200..255u8 {
-            idx.put(h(i), dv(i), 300 + i as u64).unwrap();
-        }
-        for i in 0..255u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "pre-reseed i={i}");
-        }
-        // (3) Off-gate reseed installs a NEW-capacity sketch; reads still exact.
-        idx.reseed_l0_after_grow().unwrap();
-        for i in 0..255u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "post-reseed i={i}");
-        }
-        // And the migration still completes + swaps cleanly on top of it.
-        migrate_to_completion(&idx);
-        idx.finish_swap().unwrap();
-        for i in 0..255u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "post-swap i={i}");
-        }
-    }
-
-    #[test]
-    fn concurrent_front_end_and_migration_never_loses_entries() {
-        // Stress the migration races under real threads: readers must ALWAYS
-        // see every live entry (no drop / no error) while the walker migrates
-        // and a writer overwrites concurrently; no duplicate/resurrection.
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        let (_d, idx) = make_index(); // 64 buckets → 3 OLD pages
-        let idx = Arc::new(idx);
-        for i in 0..200u8 {
-            idx.put(h(i), dv(i), 100 + i as u64).unwrap();
-        }
-        idx.begin_grow(1024, 7, 9).unwrap(); // 16× → ample headroom, no saturation
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let read_errors = Arc::new(AtomicU64::new(0));
-        let read_none = Arc::new(AtomicU64::new(0));
-
-        let readers: Vec<_> = (0..4)
-            .map(|_| {
-                let idx = idx.clone();
-                let stop = stop.clone();
-                let re = read_errors.clone();
-                let rn = read_none.clone();
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        for i in 0..200u8 {
-                            match idx.get(&h(i)) {
-                                Ok(Some(_)) => {}
-                                Ok(None) => {
-                                    rn.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(_) => {
-                                    re.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    }
-                })
-            })
-            .collect();
-
-        let writer = {
-            let idx = idx.clone();
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let mut round = 0u64;
-                while !stop.load(Ordering::Relaxed) {
-                    for i in 0..200u8 {
-                        // Overwrite with a fresh value (fresh-wins path).
-                        idx.put(h(i), dv(i.wrapping_add(1)), 5000 + round).unwrap();
-                    }
-                    round += 1;
-                }
-            })
-        };
-
-        // Drive the migration to completion concurrently with reads + writes.
-        let mut cursor = 0usize;
-        let mut guard = 0;
-        loop {
-            let s = idx.migrate_step(cursor, 1, 9000).unwrap();
-            cursor = s.next_page;
-            guard += 1;
-            assert!(guard < 1_000_000);
-            if s.wrapped {
-                break;
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        writer.join().unwrap();
-        for r in readers {
-            r.join().unwrap();
-        }
-
-        assert_eq!(
-            read_errors.load(Ordering::Relaxed),
-            0,
-            "no get may error during migration"
-        );
-        assert_eq!(
-            read_none.load(Ordering::Relaxed),
-            0,
-            "no live entry may momentarily read as None during migration (dropped entry)"
-        );
-
-        idx.finish_swap().unwrap();
-        for i in 0..200u8 {
-            assert!(idx.get(&h(i)).unwrap().is_some(), "post-swap i={i}");
-        }
-        assert_eq!(
-            idx.recount().unwrap(),
-            200,
-            "no duplicate / no loss after swap"
-        );
-    }
-
-    #[test]
-    fn open_growing_resumes_and_completes_migration() {
-        // Crash-recovery of a mid-resize database: persist BOTH cuckoo metas
-        // (Growing), reopen via `open_growing`, and confirm the migration
-        // resumes and completes without losing any entry.
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("pages");
-        let (new_pid, old_pid);
-        {
-            let page_store = Arc::new(PageStore::create(&path).unwrap());
-            let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-            let idx =
-                DedupIndex::create(page_store, page_cache, 64, 16, 0xAA, 0xBB, 4, false).unwrap();
-            for i in 0..80u8 {
-                idx.put(h(i), dv(i), 100 + i as u64).unwrap();
-            }
-            idx.begin_grow(256, 0xCC, 0xDD).unwrap();
-            // Partially migrate, then persist both tables' metas (mid-resize).
-            idx.migrate_step(0, 1, 1000).unwrap();
-            idx.flush_meta().unwrap();
-            new_pid = idx.meta_page_id();
-            old_pid = idx.old_meta_page_id().expect("growing → OLD head present");
-        }
-        // Reopen mid-resize from the two persisted heads.
-        let page_store = Arc::new(PageStore::open(&path).unwrap());
-        let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-        let idx = DedupIndex::open_growing(page_store, page_cache, new_pid, old_pid, 16, 4, false)
-            .unwrap();
-        assert!(idx.is_growing(), "reopen resumes Growing");
-        assert_eq!(idx.bucket_count(), 256);
-        for i in 0..80u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "resume visible i={i}");
-        }
-        // Finish the migration and swap to Single.
-        migrate_to_completion(&idx);
-        for i in 0..80u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "post-resume i={i}");
-        }
-        idx.finish_swap().unwrap();
-        assert!(!idx.is_growing());
-        for i in 0..80u8 {
-            assert_eq!(idx.get(&h(i)).unwrap(), Some(dv(i)), "post-swap i={i}");
-        }
-        assert_eq!(idx.recount().unwrap(), 80);
-    }
-
-    #[test]
-    fn begin_grow_rejects_smaller_or_concurrent() {
-        let (_d, idx) = make_index(); // 64
-        assert!(
-            idx.begin_grow(64, 1, 2).is_err(),
-            "must exceed current modulus"
-        );
-        assert!(idx.begin_grow(32, 1, 2).is_err());
-        idx.begin_grow(256, 1, 2).unwrap();
-        assert!(
-            idx.begin_grow(1024, 1, 2).is_err(),
-            "no second concurrent resize"
-        );
-    }
-}
+mod tests;

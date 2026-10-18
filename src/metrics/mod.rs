@@ -553,6 +553,7 @@ pub struct MetaMetrics {
     flush_rc_segment_dir_pages: AtomicU64,
     flush_rc_segment_overlay_entries_max: AtomicU64,
     flush_rc_segment_condenses: AtomicU64,
+    flush_rc_condense_deferred_headroom: AtomicU64,
     flush_io_us: AtomicU64,
     flush_io_max_us: AtomicU64,
     flush_io_seal_us: AtomicU64,

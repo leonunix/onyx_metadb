@@ -369,12 +369,17 @@ impl Db {
     /// natural [`flush`](Self::flush) captures the new snapshot list.
     pub fn drop_snapshot(&self, id: SnapshotId) -> Result<Option<DropReport>> {
         let _drop_guard = self.drop_gate.write();
-        // No forced BFG sync. The page-rc decrefs now `stage` into the array
-        // and free under a fold-consistent
-        // read, so the flush-IO-drain barrier is unnecessary. `bfg.enter()`
-        // pins the current Open BFG; `closing_open` makes it wait out (not
-        // race) a concurrent background roll, so entering without first
-        // rolling the BFG ourselves is safe.
+        // Forced BFG sync first. This op ends in a full checkpoint (all L2P
+        // buffers + every rc slot folded, replay watermarks advanced), so every
+        // data-plane mutation applied before it must be durable as one
+        // published BFG cut — the dedup index above all, whose staged
+        // mutations only a sync cycle drains. With `drop_gate.write` held no
+        // commit can stage more, so after the sync the checkpoint below
+        // carries only this op's own (lifecycle-journaled) effects.
+        // `bfg.enter()` must come AFTER the sync (the roll waits for
+        // `inflight == 0`); it pins the new Open BFG and `closing_open` makes
+        // it wait out a concurrent background roll.
+        self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
         //
         // gate-shrink: `_bfg_guard.record_lsn(lsn)` (below)
         // records this lifecycle op's WAL LSN into `slot_max_lsn(open_bfg)`
@@ -482,7 +487,12 @@ impl Db {
         let dedup_update = {
             let mut mstate = self.manifest_state.lock();
             let dedup_update =
-                self.prepare_dedup_manifest_update(&mut mstate.manifest, dedup_generation)?;
+                self.prepare_dedup_manifest_update(&mut mstate.manifest, dedup_generation, None)?;
+            debug_assert_eq!(
+                self.dedup_index.staging_len(),
+                0,
+                "drop_snapshot checkpoint with staged dedup mutations (missing forced sync?)"
+            );
             self.refresh_manifest_from_locked(
                 &mut mstate.manifest,
                 &volumes_snap,
@@ -498,6 +508,12 @@ impl Db {
             // `apply_gate.write`. See `stamp_replay_watermarks`.
             self.stamp_replay_watermarks(&mut mstate.manifest);
             let mut manifest = mstate.manifest.clone();
+            stage_cold_commit_restart_free(
+                &mut mstate.store,
+                &l2p_guards,
+                &self.refcount_shards,
+                &[],
+            );
             mstate.store.commit(&mut manifest)?;
             mstate.manifest = manifest;
             dedup_update

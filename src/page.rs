@@ -163,6 +163,11 @@ pub enum PageType {
     /// record count, data-page ids). Layout is owned by
     /// [`crate::refcount::segment_dir`].
     RefcountSegmentDir = 17,
+    /// Root or interior node of a COW page map ([`crate::page_map`]): the
+    /// `page_idx -> PageId` table of the dedup cuckoo and of each refcount
+    /// shard's array. Rewritten into fresh page ids on every change (never in
+    /// place); `key_count` is the node level, or `ROOT_MARKER` for the root.
+    PageMap = 18,
 }
 
 impl PageType {
@@ -186,6 +191,7 @@ impl PageType {
             15 => Self::ManifestCatalog,
             16 => Self::RefcountDeltaRun,
             17 => Self::RefcountSegmentDir,
+            18 => Self::PageMap,
             _ => return Err(MetaDbError::UnknownPageType(v)),
         })
     }

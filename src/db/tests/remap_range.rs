@@ -1262,14 +1262,14 @@ fn rc_delta_run_persist_appends_segments_then_condense_on_open_replays() {
         assert_eq!(db2.get_refcount(old).unwrap(), 0, "reopen: pba {old} rc==0");
     }
     let m2 = db2.manifest();
-    // Stable-head model: condense-on-open EMPTIES each directory in place but
-    // KEEPS its reserved head (non-NULL). Directory emptiness is proven by the
-    // persist-OFF reopen below, which refuses if any un-condensed segment remained.
+    // COW directories: condense-on-open empties every directory, and an empty
+    // directory is a NULL head. The persist-OFF reopen below also refuses if
+    // any un-condensed segment remained.
     assert!(
         m2.refcount_delta_run_heads
             .iter()
-            .all(|&h| h != crate::types::NULL_PAGE),
-        "reserved directory heads stay allocated across condense"
+            .all(|&h| h == crate::types::NULL_PAGE),
+        "condensed directories are NULL heads"
     );
     drop(db2);
 
@@ -1337,8 +1337,9 @@ fn rc_delta_run_persist_crash_post_seg_write_before_manifest_recovers() {
     db.flush().unwrap();
     assert_eq!(db.get_refcount(10001).unwrap(), 1);
 
-    // Arm the append post-seg-write fault; the 2nd flush writes the segment +
-    // in-place directory durably, then crashes before the manifest commit.
+    // Arm the append post-seg-write fault; the 2nd flush writes its segment,
+    // directory and dedup pages durably, then crashes before the manifest
+    // commit.
     faults.install(
         FaultPoint::RcDeltaRunPostSegWriteBeforeManifest,
         1,
@@ -1350,20 +1351,22 @@ fn rc_delta_run_persist_crash_post_seg_write_before_manifest_recovers() {
     faults.clear();
     drop(db);
 
-    // Reopen: the STABLE head resolves to the durable in-place directory listing
-    // BOTH segments → condense-on-open folds them. rc for the crashed dedup put is
-    // RECOVERED, so every live dedup entry keeps rc >= 1 (the audit invariant).
+    // Reopen at the last PUBLISHED checkpoint: the crashed cycle's dedup put,
+    // its rc delta and its segment are all gone together (a WAL-free crash
+    // loses the whole unpublished BFG; onyx's LV2 replay re-derives it). Nothing
+    // is recovered "ahead": a durable dedup entry without its rc +1, or an rc
+    // +1 without its entry, is exactly the drift this layout rules out.
     let db2 = Db::open_with_config(rc_persist_dedup_cfg(dir.path())).unwrap();
     assert_eq!(db2.get_refcount(10001).unwrap(), 1, "1st dedup rc preserved");
     assert_eq!(
         db2.get_refcount(10002).unwrap(),
-        1,
-        "2nd dedup rc RECOVERED — no premature-free of the deduped block (the P0)"
+        0,
+        "the unpublished checkpoint's rc delta must not survive"
     );
     assert_eq!(
         db2.get_dedup(&dhash(2)).unwrap(),
-        Some(dedup_val_for_pba(10002)),
-        "2nd dedup entry is durable (in-place cuckoo)"
+        None,
+        "the unpublished checkpoint's dedup entry must not survive"
     );
     // Every live dedup member has rc >= 1 (the standalone audit invariant the box
     // soak enforces): no entry left with rc==0.
@@ -1383,7 +1386,7 @@ fn rc_delta_run_persist_crash_post_seg_write_before_manifest_recovers() {
     off.rc_delta_run_persist_enabled = false;
     let db3 = Db::open_with_config(off).unwrap();
     assert_eq!(db3.get_refcount(10001).unwrap(), 1);
-    assert_eq!(db3.get_refcount(10002).unwrap(), 1);
+    assert_eq!(db3.get_refcount(10002).unwrap(), 0);
 }
 
 /// persist requires the streaming BFG checkpoint; the config cross-check refuses
@@ -1600,3 +1603,94 @@ fn rc_authoritative_checkpoint_then_reopen_preserves_rc() {
         );
     }
 }
+
+/// A copy-on-write condense allocates fresh pages up to the shard's whole
+/// table. On a device whose free headroom cannot cover that, the condense is
+/// postponed (the shard appends a segment instead) rather than running the
+/// device into `CapacityExhausted`, and rc stays exact (box 2026-10-16).
+#[test]
+fn rc_condense_is_postponed_when_device_headroom_cannot_cover_it() {
+    const SPREAD: u64 = 1500;
+    let per_page = crate::refcount::ENTRIES_PER_PAGE as u64;
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(2_800));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    let mut cfg = rc_persist_cfg(dir.path());
+    cfg.rc_condense_interval_cycles = 2;
+    cfg.dedup_cuckoo_buckets = 256;
+    // Each L2P shard reserves a 256-page allocation run up front.
+    cfg.shards_per_partition = 2;
+    let db = Db::create_on_device_with_faults(
+        cfg,
+        FaultController::disabled(),
+        page_device,
+        journal_device,
+    )
+    .unwrap();
+
+    // One mapping per refcount page, so the first condense builds SPREAD
+    // base pages.
+    for i in 0..SPREAD {
+        remap(&db, i, remap_val(i * per_page, 1), None);
+    }
+    for _ in 0..3 {
+        db.flush().unwrap();
+    }
+    assert!(db.metrics_snapshot().flush_rc_segment_condenses >= 1);
+    let capacity = db.page_capacity().unwrap();
+    let headroom = capacity - db.high_water() + db.free_list_len() as u64;
+    assert!(
+        headroom < SPREAD,
+        "precondition: a full condense ({SPREAD} pages) must not fit in {headroom}"
+    );
+
+    // Touch every base page again; the due condense cannot fit.
+    for i in 0..SPREAD {
+        remap(&db, i, remap_val(i * per_page + 1, 2), None);
+    }
+    for _ in 0..3 {
+        db.flush().unwrap();
+    }
+    assert!(db.metrics_snapshot().flush_rc_condense_deferred_headroom >= 1);
+    for i in (0..SPREAD).step_by(97) {
+        assert_eq!(db.get_refcount(i * per_page).unwrap(), 0, "old pba of lba {i}");
+        assert_eq!(db.get_refcount(i * per_page + 1).unwrap(), 1, "new pba of lba {i}");
+    }
+}
+
+/// The headroom gate prices a condense by the shard's DATA pages: a sparse
+/// table (one mapped page per thousand indices) with ample headroom condenses
+/// on schedule and is never postponed.
+#[test]
+fn rc_condense_of_a_sparse_table_is_not_postponed_with_ample_headroom() {
+    let stride = crate::refcount::ENTRIES_PER_PAGE as u64 * 1_000;
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    let mut cfg = rc_persist_cfg(dir.path());
+    cfg.rc_condense_interval_cycles = 2;
+    cfg.dedup_cuckoo_buckets = 256;
+    cfg.shards_per_partition = 2;
+    let db = Db::create_on_device_with_faults(
+        cfg,
+        FaultController::disabled(),
+        page_device,
+        journal_device,
+    )
+    .unwrap();
+    for round in 0u64..4 {
+        for i in 0u64..100 {
+            remap(&db, i, remap_val(i * stride + round, round as u8 + 1), None);
+        }
+        db.flush().unwrap();
+        db.flush().unwrap();
+    }
+    let metrics = db.metrics_snapshot();
+    assert!(metrics.flush_rc_segment_condenses >= 2, "{}", metrics.flush_rc_segment_condenses);
+    assert_eq!(metrics.flush_rc_condense_deferred_headroom, 0);
+    for i in (0u64..100).step_by(9) {
+        assert_eq!(db.get_refcount(i * stride + 3).unwrap(), 1);
+        assert_eq!(db.get_refcount(i * stride + 2).unwrap(), 0);
+    }
+}
+

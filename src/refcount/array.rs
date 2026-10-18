@@ -21,13 +21,27 @@
 //!     birth_lsn[slot]: u64 LE  (offset slot*12 + 4)
 //!   336 × 12 = 4032 B (no slack)
 //!
-//! ## Meta page chain (PageType::RefcountArray, `key_count = META_KEY_COUNT_MARKER`)
-//! Each meta page carries a fixed 16 B chain header (`chunk_len: u32`,
-//! reserved `u32`, `next_meta_pid: u64`) followed by a slice of the
-//! page table (`[u64; chunk_len]`). The head meta page id is recorded
-//! in the manifest; continuation pages are reachable via the chain
-//! pointer. The chain grows / shrinks as the page table does — see
-//! [`crate::paged_meta`].
+//! ## Page table
+//! The `page_idx -> PageId` table is a COW [`crate::page_map::PageMap`] whose
+//! root is the shard's entry in `manifest.refcount_shard_roots`. Databases
+//! written before the page map carry a linked meta chain instead
+//! ([`crate::paged_meta`], `PageType::RefcountArray` with
+//! `key_count = META_KEY_COUNT_MARKER`); it is read at open and superseded
+//! by the first map build.
+//!
+//! # Crash model: COW, published with the manifest
+//!
+//! A fold never rewrites a data page the published manifest can reach: a
+//! page staged for the first time since its map was built gets a FRESH pid
+//! (`page_table[idx]` swings to it; the old pid is superseded), and only a
+//! pid allocated since the last map build — still unreachable from any
+//! published root — is rewritten in place. [`PagedRefcountArray::build_map`]
+//! writes the changed map nodes into fresh pids too. The caller writes every
+//! fresh page, records the new root in the manifest, and after the manifest
+//! is durable calls [`PagedRefcountArray::published`], which releases the
+//! pids that root no longer references. A crash anywhere recovers the ledger
+//! exactly as the last published manifest names it, in step with the L2P and
+//! dedup state of the same checkpoint.
 //!
 //! # Concurrency
 //!
@@ -35,7 +49,7 @@
 //! with the apply lane on it. Refcount reads are infrequent vs L2P
 //! reads, so the mutex coarsen does not show up in metrics.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -45,9 +59,10 @@ use super::RcEntry;
 use crate::cache::PageCache;
 use crate::error::{MetaDbError, Result};
 use crate::page::{PAGE_PAYLOAD_SIZE, Page, PageHeader, PageType};
+use crate::page_map::{PageMap, PageMapCheckpoint, PageMapKind};
 use crate::page_store::{IoLaneClass, PageStore};
 use crate::paged_meta;
-use crate::types::{Lsn, PageId, Pba};
+use crate::types::{Lsn, NULL_PAGE, PageId, Pba};
 
 use super::delta::Pending;
 
@@ -74,19 +89,20 @@ const _: () = {
 pub struct PagedRefcountArray {
     page_store: Arc<PageStore>,
     page_cache: Arc<PageCache>,
-    meta_page_id: PageId,
     inner: Mutex<Inner>,
     allocated_data_pages: AtomicUsize,
 }
 
-/// One sealed data page produced by a sample-phase stage. Tracks
-/// whether the underlying page id was freshly allocated (page_idx was
-/// a hole pre-stage) so abort can free it cleanly.
+/// One sealed data page produced by a sample-phase stage. Tracks whether
+/// the page id was freshly allocated for a hole (`is_fresh`) or COW'd off a
+/// published page (`replaced` = the superseded pid, else 0), so abort can
+/// put the old mapping back.
 pub struct StagedPage {
     pub page_id: PageId,
     pub page_idx: usize,
     pub sealed: Arc<Page>,
     pub is_fresh: bool,
+    pub replaced: PageId,
 }
 
 /// Compact checkpoint bookkeeping retained after a streaming data-page write
@@ -96,6 +112,38 @@ pub(super) struct StagedPageMeta {
     pub page_id: PageId,
     pub page_idx: usize,
     pub is_fresh: bool,
+    pub replaced: PageId,
+}
+
+impl StagedPageMeta {
+    /// Whether abort can restore this page's pre-fold mapping (a fresh hole
+    /// or a COW copy); an in-place rewrite of a private pid cannot.
+    pub(super) fn revertible(&self) -> bool {
+        self.is_fresh || self.replaced != 0
+    }
+}
+
+/// A built page-map checkpoint awaiting its write ([`PagedRefcountArray::install_map`]).
+pub struct RcMapCheckpoint {
+    map: PageMapCheckpoint,
+    dirty_len: usize,
+}
+
+impl RcMapCheckpoint {
+    pub(crate) fn root(&self) -> PageId {
+        self.map.root()
+    }
+
+    pub(crate) fn sealed(&self) -> &[(PageId, Arc<Page>)] {
+        &self.map.sealed
+    }
+}
+
+/// A built-and-written map not yet confirmed published: the pids it stops
+/// referencing are released once a manifest naming `root` is durable.
+struct PendingPublish {
+    root: PageId,
+    superseded: Vec<PageId>,
 }
 
 /// The full set of sealed pages from one shard's sample-phase work,
@@ -136,22 +184,32 @@ impl StagedDeltas {
                 page_id: page.page_id,
                 page_idx: page.page_idx,
                 is_fresh: page.is_fresh,
+                replaced: page.replaced,
             })
             .collect()
     }
 }
 
 struct Inner {
-    /// Mirrors the on-disk page table. Length is the highest
+    /// Mirrors the in-memory page table. Length is the highest
     /// page_idx ever written + 1; interior holes hold `PageId(0)`.
     page_table: Vec<PageId>,
-    /// Meta page chain in order, head first. The head pid is fixed
-    /// (recorded in the manifest); continuation pages are allocated /
-    /// freed by `flush_meta_locked` as the table grows or shrinks.
-    meta_chain: Vec<PageId>,
-    /// Set on every write that grows or mutates `page_table`. Cleared
-    /// after the meta page is rewritten in `flush_meta_locked`.
-    meta_dirty: bool,
+    /// Layout of `page_table` as last built ([`PagedRefcountArray::build_map`]).
+    map: PageMap,
+    /// Legacy linked meta chain this shard was opened from; superseded by
+    /// the first map build.
+    legacy_chain: Vec<PageId>,
+    /// `page_idx` whose pid changed since `map` was built.
+    dirty: Vec<usize>,
+    /// Data pids allocated since the last map build: unreachable from any
+    /// built (let alone published) map, so a later fold in the same window
+    /// may rewrite them in place.
+    private: HashSet<PageId>,
+    /// Pids replaced since the last map build. Still reachable from the
+    /// published state; they move to the next built map's release list.
+    superseded: Vec<PageId>,
+    /// Built maps awaiting publication, oldest first.
+    pending_publish: Vec<PendingPublish>,
     /// Dirty-staged page overlay: pid -> sealed (or placeholder) page
     /// content for every staged-but-not-yet-durable data page. The rc
     /// analogue of the paged tree's `PageBuf` dirty set.
@@ -190,43 +248,64 @@ struct StagePageBase {
     page_idx: usize,
     page_id: PageId,
     is_fresh: bool,
+    /// Superseded pid when this base is a COW copy, else 0.
+    replaced: PageId,
     base: Option<Arc<Page>>,
 }
 
 impl PagedRefcountArray {
-    /// Create a fresh shard backing store. Allocates the meta page
-    /// from `page_store`. The returned `meta_page_id()` must be
-    /// recorded in the manifest.
+    /// Create a fresh shard backing store and write its (empty) page map.
+    /// The returned `meta_page_id()` must be recorded in the manifest.
     pub fn create(page_store: Arc<PageStore>, page_cache: Arc<PageCache>) -> Result<Self> {
-        let meta_page_id = page_store.allocate()?;
-        let inner = Inner {
-            page_table: Vec::new(),
-            meta_chain: vec![meta_page_id],
-            meta_dirty: false,
-            staged_overlay: HashMap::new(),
-        };
-        let me = Self {
+        let me = Self::with_inner(
             page_store,
             page_cache,
-            meta_page_id,
-            inner: Mutex::new(inner),
-            allocated_data_pages: AtomicUsize::new(0),
-        };
-        // Persist an empty meta page so `open()` after a clean restart
-        // sees a valid header rather than uninitialised bytes.
-        let mut guard = me.inner.lock();
-        me.flush_meta_locked(&mut guard)?;
-        drop(guard);
+            Vec::new(),
+            PageMap::empty(PageMapKind::Refcount),
+            Vec::new(),
+        );
+        // Fresh pids: nothing published references this shard yet.
+        me.write_map_now()?;
         Ok(me)
     }
 
-    /// Open an existing shard. Walks the meta chain rooted at
-    /// `meta_page_id` and rebuilds the in-memory page table.
+    fn with_inner(
+        page_store: Arc<PageStore>,
+        page_cache: Arc<PageCache>,
+        page_table: Vec<PageId>,
+        map: PageMap,
+        legacy_chain: Vec<PageId>,
+    ) -> Self {
+        let allocated_data_pages = page_table.iter().filter(|&&pid| pid != 0).count();
+        Self {
+            page_store,
+            page_cache,
+            inner: Mutex::new(Inner {
+                page_table,
+                map,
+                legacy_chain,
+                dirty: Vec::new(),
+                private: HashSet::new(),
+                superseded: Vec::new(),
+                pending_publish: Vec::new(),
+                staged_overlay: HashMap::new(),
+            }),
+            allocated_data_pages: AtomicUsize::new(allocated_data_pages),
+        }
+    }
+
+    /// Open an existing shard at its manifest root: a page-map root, or the
+    /// head of a legacy linked meta chain.
     pub fn open(
         page_store: Arc<PageStore>,
         page_cache: Arc<PageCache>,
         meta_page_id: PageId,
     ) -> Result<Self> {
+        let head = page_store.read_page(meta_page_id)?;
+        if PageMap::is_root_page(&head)? {
+            let (map, table, _) = PageMap::open(&page_store, meta_page_id, PageMapKind::Refcount)?;
+            return Ok(Self::with_inner(page_store, page_cache, table, map, Vec::new()));
+        }
         let read = paged_meta::read_chain(
             &page_store,
             meta_page_id,
@@ -234,23 +313,133 @@ impl PagedRefcountArray {
             META_KEY_COUNT_MARKER,
             0,
         )?;
-        let allocated_data_pages = read.page_table.iter().filter(|&&pid| pid != 0).count();
-        Ok(Self {
+        Ok(Self::with_inner(
             page_store,
             page_cache,
-            meta_page_id,
-            inner: Mutex::new(Inner {
-                page_table: read.page_table,
-                meta_chain: read.chain_pids,
-                meta_dirty: false,
-                staged_overlay: HashMap::new(),
-            }),
-            allocated_data_pages: AtomicUsize::new(allocated_data_pages),
-        })
+            read.page_table,
+            PageMap::empty(PageMapKind::Refcount),
+            read.chain_pids,
+        ))
     }
 
+    /// Root of the shard's in-memory page map — the value the next manifest
+    /// commit records (the legacy chain head before the first map build).
     pub fn meta_page_id(&self) -> PageId {
-        self.meta_page_id
+        let inner = self.inner.lock();
+        if inner.map.root() != NULL_PAGE {
+            inner.map.root()
+        } else {
+            inner.legacy_chain.first().copied().unwrap_or(NULL_PAGE)
+        }
+    }
+
+    /// Build the page-map checkpoint for every table change since the last
+    /// build (a full map for a fresh or legacy-chain shard). `None` when the
+    /// map is unchanged. Nothing is installed: the caller writes
+    /// [`RcMapCheckpoint::sealed`], then [`Self::install_map`]s it.
+    pub fn build_map(&self) -> Result<Option<RcMapCheckpoint>> {
+        let (map, table, dirty) = {
+            let inner = self.inner.lock();
+            if inner.dirty.is_empty() && inner.map.root() != NULL_PAGE {
+                return Ok(None);
+            }
+            (inner.map.clone(), inner.page_table.clone(), inner.dirty.clone())
+        };
+        let dirty_len = dirty.len();
+        let map = map.checkpoint(&self.page_store, &[], &table, &dirty, 0)?;
+        Ok(Some(RcMapCheckpoint { map, dirty_len }))
+    }
+
+    /// Install a map checkpoint whose pages are written. From here
+    /// [`Self::meta_page_id`] names it; the pids it stops referencing are
+    /// released by [`Self::published`] once a manifest naming it is durable.
+    pub fn install_map(&self, ckpt: RcMapCheckpoint) {
+        let RcMapCheckpoint { map, dirty_len } = ckpt;
+        let mut inner = self.inner.lock();
+        let root = map.root();
+        let mut superseded = std::mem::take(&mut inner.superseded);
+        superseded.extend(map.superseded.iter().copied());
+        superseded.append(&mut inner.legacy_chain);
+        inner.pending_publish.push(PendingPublish { root, superseded });
+        inner.map = map.into_next();
+        let dirty_len = dirty_len.min(inner.dirty.len());
+        inner.dirty.drain(..dirty_len);
+        inner.private.clear();
+    }
+
+    /// Discard a built map checkpoint that will not be installed.
+    pub fn abort_map(&self, ckpt: RcMapCheckpoint) {
+        let pids = ckpt.map.fresh_pids();
+        if let Err(err) = self.page_store.free_many(&pids, 0) {
+            tracing::warn!(
+                pages = pids.len(),
+                error = %err,
+                "abort_map: failed to free unwritten page-map pids"
+            );
+        }
+    }
+
+    /// A manifest naming `root` is durable: return every pid no root at or
+    /// after it references, for the caller to free. A root that is not a
+    /// pending built map (e.g. a commit carrying an older root forward) is a
+    /// no-op.
+    pub fn published(&self, root: PageId) -> Vec<PageId> {
+        let mut inner = self.inner.lock();
+        let Some(pos) = inner.pending_publish.iter().rposition(|p| p.root == root) else {
+            return Vec::new();
+        };
+        inner
+            .pending_publish
+            .drain(..=pos)
+            .flat_map(|p| p.superseded)
+            .collect()
+    }
+
+    /// What [`Self::published`]`(root)` will release, without releasing it.
+    pub fn pending_superseded(&self, root: PageId) -> Vec<PageId> {
+        let inner = self.inner.lock();
+        let Some(pos) = inner.pending_publish.iter().rposition(|p| p.root == root) else {
+            return Vec::new();
+        };
+        inner.pending_publish[..=pos]
+            .iter()
+            .flat_map(|p| p.superseded.iter().copied())
+            .collect()
+    }
+
+    /// Free pids returned by [`Self::published`], invalidating their cache
+    /// entries first so a stale page can never be read after reuse.
+    pub(super) fn free_released(&self, pids: &[PageId], generation: Lsn) {
+        for &pid in pids {
+            self.page_cache.invalidate(pid);
+        }
+        if !pids.is_empty()
+            && let Err(err) = self.page_store.free_many(pids, generation)
+        {
+            tracing::warn!(
+                pages = pids.len(),
+                error = %err,
+                "refcount array: failed to free superseded pages (leak only)"
+            );
+        }
+    }
+
+    /// Queue pids the in-memory state stopped referencing outside a fold (e.g.
+    /// condensed segment pages) for release with the next published map.
+    pub(super) fn retire_after_publish(&self, pids: Vec<PageId>) {
+        self.inner.lock().superseded.extend(pids);
+    }
+
+    /// Build + write + install the map right now (fresh shard / tests).
+    fn write_map_now(&self) -> Result<()> {
+        if let Some(ckpt) = self.build_map()? {
+            if let Err(err) = self.page_store.write_sealed_page_runs(ckpt.sealed().to_vec()) {
+                self.abort_map(ckpt);
+                return Err(err);
+            }
+            self.install_map(ckpt);
+        }
+        Ok(())
     }
 
     /// Populate the shared cache with every allocated refcount data page.
@@ -448,7 +637,8 @@ impl PagedRefcountArray {
     /// Apply a batch of pending deltas to the on-disk array. Groups
     /// by data page so each page is read+written exactly once. Marks
     /// the meta page dirty if any new data pages were allocated.
-    /// The caller must subsequently call [`flush_meta`] to persist
+    /// The caller must subsequently build + write the page map
+    /// ([`Self::build_map`]) and publish it.
     /// the meta page.
     ///
     /// Implemented as `stage_deltas_in_memory` followed by
@@ -629,7 +819,6 @@ impl PagedRefcountArray {
             for &page_idx in page_idxs {
                 if page_idx >= inner.page_table.len() {
                     inner.page_table.resize(page_idx + 1, 0);
-                    inner.meta_dirty = true;
                 }
                 if inner.page_table[page_idx] == 0 {
                     let page_id = match self.page_store.allocate() {
@@ -641,7 +830,8 @@ impl PagedRefcountArray {
                         }
                     };
                     inner.page_table[page_idx] = page_id;
-                    inner.meta_dirty = true;
+                    inner.dirty.push(page_idx);
+                    inner.private.insert(page_id);
                     self.allocated_data_pages.fetch_add(1, Ordering::Relaxed);
 
                     // Publish a valid zero base atomically with the new pid.
@@ -654,6 +844,7 @@ impl PagedRefcountArray {
                         page_idx,
                         page_id,
                         is_fresh: true,
+                        replaced: 0,
                         base: None,
                     });
                     continue;
@@ -662,21 +853,50 @@ impl PagedRefcountArray {
                 let page_id = inner.page_table[page_idx];
                 let base = inner.staged_overlay.get(&page_id).cloned();
                 let position = page_bases.len();
-                page_bases.push(StagePageBase {
-                    page_idx,
-                    page_id,
-                    is_fresh: false,
-                    base,
-                });
+                if inner.private.contains(&page_id) {
+                    // Not yet in any built map: rewrite in place.
+                    page_bases.push(StagePageBase {
+                        page_idx,
+                        page_id,
+                        is_fresh: false,
+                        replaced: 0,
+                        base,
+                    });
+                } else {
+                    // Reachable from a built / published map: COW into a
+                    // fresh pid. The swing happens with the base read below
+                    // (`base == None` until then), and the published pid stays
+                    // intact until the root that drops it is durable.
+                    let fresh = match self.page_store.allocate() {
+                        Ok(fresh) => fresh,
+                        Err(err) => {
+                            drop(inner);
+                            self.abort_unstaged_page_bases(page_bases);
+                            return Err(err);
+                        }
+                    };
+                    inner.private.insert(fresh);
+                    page_bases.push(StagePageBase {
+                        page_idx,
+                        page_id: fresh,
+                        is_fresh: false,
+                        replaced: page_id,
+                        base,
+                    });
+                }
                 if page_bases[position].base.is_none() {
                     clean_positions.push(position);
                 }
             }
         }
 
+        // A COW base reads the REPLACED (published) page.
         let clean_page_ids: Vec<PageId> = clean_positions
             .iter()
-            .map(|&position| page_bases[position].page_id)
+            .map(|&position| match page_bases[position].replaced {
+                0 => page_bases[position].page_id,
+                replaced => replaced,
+            })
             .collect();
         let clean_pages = match self.page_cache.get_many(&clean_page_ids) {
             Ok(clean_pages) => clean_pages,
@@ -689,6 +909,26 @@ impl PagedRefcountArray {
         for (position, page) in clean_positions.into_iter().zip(clean_pages) {
             page_bases[position].base = Some(page);
         }
+        // Swing every COW slot to its fresh pid, publishing the (unchanged)
+        // base under the fresh pid in the same `inner` critical section so a
+        // reader resolving the new pid never falls through to its unwritten
+        // disk backing.
+        {
+            let mut inner = self.inner.lock();
+            for page_base in &page_bases {
+                if page_base.replaced == 0 {
+                    continue;
+                }
+                let base = page_base
+                    .base
+                    .clone()
+                    .expect("COW base resolved above");
+                inner.staged_overlay.insert(page_base.page_id, base);
+                inner.page_table[page_base.page_idx] = page_base.page_id;
+                inner.dirty.push(page_base.page_idx);
+                inner.superseded.push(page_base.replaced);
+            }
+        }
         Ok(page_bases)
     }
 
@@ -697,28 +937,46 @@ impl PagedRefcountArray {
     /// state to undo and are simply dropped.
     fn abort_unstaged_page_bases(&self, page_bases: impl IntoIterator<Item = StagePageBase>) {
         for page_base in page_bases {
-            if !page_base.is_fresh {
+            if !page_base.is_fresh && page_base.replaced == 0 {
                 continue;
             }
-            {
-                let mut inner = self.inner.lock();
-                if page_base.page_idx < inner.page_table.len()
-                    && inner.page_table[page_base.page_idx] == page_base.page_id
-                {
-                    inner.page_table[page_base.page_idx] = 0;
-                    inner.meta_dirty = true;
+            self.revert_fresh_pid(page_base.page_idx, page_base.page_id, page_base.replaced);
+        }
+    }
+
+    /// Undo one fresh-hole or COW allocation that never became durable:
+    /// point `page_idx` back at its previous pid (0 for a hole), forget the
+    /// fresh pid, and free it. The previous page is intact (never written).
+    fn revert_fresh_pid(&self, page_idx: usize, page_id: PageId, replaced: PageId) {
+        {
+            let mut inner = self.inner.lock();
+            if page_idx < inner.page_table.len() && inner.page_table[page_idx] == page_id {
+                inner.page_table[page_idx] = replaced;
+                if replaced == 0 {
                     self.allocated_data_pages.fetch_sub(1, Ordering::Relaxed);
                 }
-                inner.staged_overlay.remove(&page_base.page_id);
             }
-            self.page_cache.invalidate(page_base.page_id);
-            if let Err(err) = self.page_store.free(page_base.page_id, 0) {
-                tracing::warn!(
-                    page_id = page_base.page_id,
-                    error = %err,
-                    "abort_unstaged_page_bases: failed to free fresh page id"
-                );
+            if replaced != 0
+                && let Some(pos) = inner.superseded.iter().rposition(|&p| p == replaced)
+            {
+                inner.superseded.remove(pos);
             }
+            inner.private.remove(&page_id);
+            // Must precede `page_store.free`: once the pid can be recycled,
+            // a lingering overlay entry would shadow whatever the new owner
+            // writes there. (`dirty` may keep the idx: a no-op map rebuild.)
+            inner.staged_overlay.remove(&page_id);
+        }
+        self.page_cache.invalidate(page_id);
+        if replaced != 0 {
+            self.page_cache.invalidate(replaced);
+        }
+        if let Err(err) = self.page_store.free(page_id, 0) {
+            tracing::warn!(
+                page_id,
+                error = %err,
+                "refcount array abort: failed to free fresh page id"
+            );
         }
     }
 
@@ -733,6 +991,7 @@ impl PagedRefcountArray {
             page_idx,
             page_id,
             is_fresh,
+            replaced,
             base,
         } = page_base;
 
@@ -831,6 +1090,7 @@ impl PagedRefcountArray {
             page_idx,
             sealed,
             is_fresh,
+            replaced,
         })
     }
 
@@ -948,165 +1208,44 @@ impl PagedRefcountArray {
         self.inner.lock().page_table.clone()
     }
 
-    /// Snapshot of the current meta chain; fresh clone, takes the inner
-    /// lock briefly. Caller passes this as `existing_chain` to
-    /// `paged_meta::write_chain` outside the apply gate.
-    pub fn meta_chain_snapshot(&self) -> Vec<PageId> {
-        self.inner.lock().meta_chain.clone()
-    }
-
-    /// Read every page id owned by the durable array rooted at `meta_page_id`:
-    /// the stable meta head, its continuations, and all non-hole data pages.
-    /// Device open uses this to reconcile a persisted free bitmap after a crash
-    /// in which the stable head became durable before the next manifest slot.
+    /// Read every page id owned by the durable array rooted at `meta_page_id`
+    /// (either format): the page map (or legacy meta chain) and all non-hole
+    /// data pages. Device open uses this to reconcile a persisted free bitmap
+    /// against the published state.
     pub(crate) fn referenced_page_ids(
         page_store: &PageStore,
         meta_page_id: PageId,
     ) -> Result<Vec<PageId>> {
-        let read = paged_meta::read_chain(
+        let (table, mut pids) = crate::page_map::load_table_any_format(
             page_store,
             meta_page_id,
+            PageMapKind::Refcount,
             PageType::RefcountArray,
             META_KEY_COUNT_MARKER,
             0,
         )?;
-        let mut pids = read.chain_pids;
-        pids.extend(read.page_table.into_iter().filter(|pid| *pid != 0));
+        pids.extend(table.into_iter().filter(|pid| *pid != 0));
         Ok(pids)
-    }
-
-    /// Outside-gate IO: write a fresh meta chain whose entries are
-    /// `snapshot_page_table` and whose existing chain is
-    /// `snapshot_meta_chain`. Returns the new chain (head first).
-    /// Does NOT install the new chain into `inner` — that is
-    /// [`Self::install_meta_chain`]'s job. The head pid is stable
-    /// (`existing_chain[0]`), so the manifest needs no per-flush
-    /// update — it always references the head pid recorded at create.
-    ///
-    /// Cold-path shim (snapshot / drop_volume / `RcShard::flush`); the
-    /// flush hot path uses [`Self::build_meta_chain_external`] +
-    /// folds the sealed pages into the global checkpoint batch.
-    pub fn write_meta_chain_external(
-        &self,
-        snapshot_page_table: &[PageId],
-        snapshot_meta_chain: &[PageId],
-        free_lsn: Lsn,
-    ) -> Result<Vec<PageId>> {
-        let (new_chain, sealed_pages, to_free) =
-            self.build_meta_chain_external(snapshot_page_table, snapshot_meta_chain)?;
-        self.write_built_meta_chain_external(sealed_pages, to_free, free_lsn)?;
-        Ok(new_chain)
-    }
-
-    /// Outside-gate, **no-IO** companion of
-    /// [`Self::write_meta_chain_external`]: builds + seals every page in
-    /// the new chain entirely in memory, returning the chain layout for
-    /// the caller to drive a single batched
-    /// [`PageStore::write_sealed_page_runs`] across many shards' meta
-    /// chains. The caller is then responsible for the
-    /// `invalidate + page_store.free` of the trailing pids and the
-    /// `page_cache.replace_or_insert` of the sealed pages.
-    ///
-    /// Used by `flush_with_gate` to fold every refcount shard's
-    /// meta-chain pages into the same global submission as the L2P /
-    /// refcount data pages — replacing N synchronous per-page
-    /// `write_page` round-trips with one io_uring batch.
-    pub fn build_meta_chain_external(
-        &self,
-        snapshot_page_table: &[PageId],
-        snapshot_meta_chain: &[PageId],
-    ) -> Result<(Vec<PageId>, Vec<(PageId, Arc<Page>)>, Vec<PageId>)> {
-        paged_meta::build_chain_pages(
-            &self.page_store,
-            PageType::RefcountArray,
-            META_KEY_COUNT_MARKER,
-            &[],
-            snapshot_page_table,
-            snapshot_meta_chain,
-        )
-    }
-
-    /// Persist a meta chain that was built separately by
-    /// [`Self::build_meta_chain_external`]. Once write submission starts the
-    /// stable head may reference this chain's fresh data pages, so callers must
-    /// not roll those pages back on an error.
-    ///
-    /// Reclaim of trailing old-chain pages is best-effort after the new bytes
-    /// land. Leaking one old continuation is recoverable; returning an error
-    /// that tempts a caller to free newly reachable data pages is not.
-    pub(super) fn write_built_meta_chain_external(
-        &self,
-        sealed_pages: Vec<(PageId, Arc<Page>)>,
-        to_free: Vec<PageId>,
-        free_lsn: Lsn,
-    ) -> Result<()> {
-        self.page_store
-            .write_sealed_page_runs(sealed_pages.clone())?;
-
-        for (pid, page) in sealed_pages {
-            self.page_cache.replace_or_insert(pid, page);
-        }
-        for pid in to_free {
-            self.page_cache.invalidate(pid);
-            if let Err(err) = self.page_store.free(pid, free_lsn) {
-                tracing::warn!(
-                    page_id = pid,
-                    error = %err,
-                    "write_built_meta_chain_external: failed to free old continuation page"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Install a freshly-written meta chain. Briefly takes
-    /// `inner.lock()`. Clears `meta_dirty` because the on-disk chain
-    /// now matches `inner.page_table` (sample-phase mutated the table
-    /// under the gate; no concurrent path mutates page_table outside
-    /// of sample).
-    pub fn install_meta_chain(&self, new_chain: Vec<PageId>) {
-        let mut inner = self.inner.lock();
-        inner.meta_chain = new_chain;
-        inner.meta_dirty = false;
     }
 
     /// Roll back state mutated by [`Self::stage_deltas_in_memory`].
     /// Best-effort; failures are logged via tracing and otherwise
     /// ignored — abort runs on an error path and a subsequent
     /// `RcShard::stage` retry must converge regardless.
-    pub fn abort_staged_deltas(&self, staged: &StagedDeltas, free_lsn: Lsn) {
+    pub fn abort_staged_deltas(&self, staged: &StagedDeltas, _free_lsn: Lsn) {
         for staged_page in &staged.pages {
-            if staged_page.is_fresh {
-                {
-                    let mut inner = self.inner.lock();
-                    if staged_page.page_idx < inner.page_table.len()
-                        && inner.page_table[staged_page.page_idx] == staged_page.page_id
-                    {
-                        inner.page_table[staged_page.page_idx] = 0;
-                        inner.meta_dirty = true;
-                        self.allocated_data_pages.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    // Must precede `page_store.free`: once the pid can
-                    // be recycled, a lingering overlay entry would
-                    // shadow whatever the new owner writes there.
-                    // Unconditional (no ptr_eq): the page_table entry
-                    // is gone, so no read can resolve this pid anyway.
-                    inner.staged_overlay.remove(&staged_page.page_id);
-                }
-                self.page_cache.invalidate(staged_page.page_id);
-                if let Err(err) = self.page_store.free(staged_page.page_id, free_lsn) {
-                    tracing::warn!(
-                        page_id = staged_page.page_id,
-                        error = %err,
-                        "abort_staged_deltas: failed to free fresh page id"
-                    );
-                }
+            if staged_page.is_fresh || staged_page.replaced != 0 {
+                // Fresh hole or COW copy: the previous mapping is intact.
+                self.revert_fresh_pid(
+                    staged_page.page_idx,
+                    staged_page.page_id,
+                    staged_page.replaced,
+                );
             } else {
-                // Pre-existing page: drop the overlay entry (ptr_eq
-                // gated — never clobber a newer fold's re-staging) and
-                // invalidate the LRU so subsequent reads fall through
-                // to disk truth (which still reflects the pre-stage
-                // content, since we never wrote this page).
+                // Private page rewritten in place, not yet written: drop the
+                // overlay entry (ptr_eq gated — never clobber a newer fold's
+                // re-staging) and invalidate the LRU so subsequent reads fall
+                // through to disk truth (the pre-stage content).
                 {
                     let mut inner = self.inner.lock();
                     if inner
@@ -1123,31 +1262,12 @@ impl PagedRefcountArray {
     }
 
     /// Streaming checkpoints no longer retain page payload Arcs after their
-    /// write CQEs complete. Before the global meta-chain write starts, existing
-    /// pages stay installed (their bytes already include the folded deltas) and
-    /// unreachable fresh allocations can be rolled back from compact metadata.
-    /// Once the stable meta head may have been overwritten, this is forbidden.
-    pub(super) fn abort_streamed_fresh_pages(&self, pages: &[StagedPageMeta], free_lsn: Lsn) {
-        for page in pages.iter().filter(|page| page.is_fresh) {
-            {
-                let mut inner = self.inner.lock();
-                if page.page_idx < inner.page_table.len()
-                    && inner.page_table[page.page_idx] == page.page_id
-                {
-                    inner.page_table[page.page_idx] = 0;
-                    inner.meta_dirty = true;
-                    self.allocated_data_pages.fetch_sub(1, Ordering::Relaxed);
-                }
-                inner.staged_overlay.remove(&page.page_id);
-            }
-            self.page_cache.invalidate(page.page_id);
-            if let Err(err) = self.page_store.free(page.page_id, free_lsn) {
-                tracing::warn!(
-                    page_id = page.page_id,
-                    error = %err,
-                    "abort_streamed_fresh_pages: failed to free fresh page id"
-                );
-            }
+    /// write CQEs complete. Fresh-hole and COW pages can still be rolled back
+    /// from compact metadata (their previous mapping is intact); a private
+    /// page rewritten in place keeps its folded bytes.
+    pub(super) fn abort_streamed_fresh_pages(&self, pages: &[StagedPageMeta], _free_lsn: Lsn) {
+        for page in pages.iter().filter(|page| page.revertible()) {
+            self.revert_fresh_pid(page.page_idx, page.page_id, page.replaced);
         }
     }
 
@@ -1162,36 +1282,14 @@ impl PagedRefcountArray {
         &self.page_store
     }
 
-    /// Persist the meta chain if it has been mutated since the last
-    /// flush. Returns `true` when a write actually happened.
+    /// Build + write + install the map now (standalone arrays / tests; a
+    /// database writes maps with its checkpoint batch). Returns whether a
+    /// map was written.
+    #[cfg(test)]
     pub fn flush_meta(&self) -> Result<bool> {
-        let mut inner = self.inner.lock();
-        if !inner.meta_dirty {
-            return Ok(false);
-        }
-        self.flush_meta_locked(&mut inner)?;
-        inner.meta_dirty = false;
-        Ok(true)
-    }
-
-    fn flush_meta_locked(&self, inner: &mut parking_lot::MutexGuard<'_, Inner>) -> Result<()> {
-        // The free LSN passed to `paged_meta::write_chain` is used to
-        // stamp the deferred-free entry on shrink. Use the highest
-        // generation observed across the page table so the deferred
-        // entry sorts after the last committed write.
-        let free_lsn: Lsn = 0;
-        let new_chain = paged_meta::write_chain(
-            &self.page_store,
-            &self.page_cache,
-            PageType::RefcountArray,
-            META_KEY_COUNT_MARKER,
-            &[],
-            &inner.page_table,
-            &inner.meta_chain,
-            free_lsn,
-        )?;
-        inner.meta_chain = new_chain;
-        Ok(())
+        let built = self.inner.lock().dirty.len();
+        self.write_map_now()?;
+        Ok(built > 0)
     }
 
     /// Iterate every (pba, RcEntry) where `rc > 0`. Order is

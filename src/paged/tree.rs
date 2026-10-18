@@ -117,6 +117,12 @@ pub(crate) struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Pids this checkpoint's root stops referencing; freed once a manifest
+    /// naming the root is durable.
+    pub(crate) fn retired_page_ids(&self) -> impl Iterator<Item = PageId> + '_ {
+        self.retired_pages.iter().copied()
+    }
+
     pub(crate) fn write_dirty_pages(&self) -> Result<FlushedSnapshot> {
         let flushed = self.dirty.write()?;
         Ok(flushed)
@@ -772,9 +778,20 @@ impl PagedL2p {
         self.buf.release_unused_allocations(generation)
     }
 
-    #[cfg(test)]
+    /// Pages [`Self::checkpoint_committed`] will free (superseded since the
+    /// last checkpoint).
+    pub(crate) fn retired_page_ids(&self) -> Vec<PageId> {
+        self.retired_pages.iter().copied().collect()
+    }
+
+    /// Ids the tree's allocation pool reserved but has not used yet.
     pub(crate) fn unused_allocation_ids(&self) -> Vec<PageId> {
         self.buf.unused_allocation_ids()
+    }
+
+    /// See [`crate::paged::cache::PageBuf::begin_batch_window`].
+    pub(crate) fn begin_batch_window(&self) -> std::sync::Arc<parking_lot::Mutex<Vec<PageId>>> {
+        self.buf.begin_batch_window()
     }
 
     pub(crate) fn checkpoint_retired_page_committed(&mut self, pid: PageId) -> Option<PageId> {

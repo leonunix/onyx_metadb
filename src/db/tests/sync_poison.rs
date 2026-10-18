@@ -4,9 +4,10 @@
 //! blocked permanently in `promote_to_syncing` (threads-off) or
 //! `wait_until_synced` (threads-on). The fix poisons the sync subsystem (BFG
 //! `aborted` flag + `sync_poison` latch) so subsequent forced-sync ops fail fast
-//! with a "restart required" error, and a reopen recovers cleanly from the prior
-//! durable manifest (the faulted commit never toggled the double-buffered
-//! manifest slot).
+//! with a "restart required" error, and a reopen recovers cleanly from whichever
+//! generation is on disk: the prior one, or — when the faulted sync came after
+//! the slot write — the faulted one, so its error path frees nothing that
+//! generation references.
 //!
 //! There is NO test-harness timeout in this repo, so a regression would HANG
 //! the binary rather than fail. Every hang-prone call runs on a spawned thread
@@ -305,5 +306,54 @@ fn concurrent_take_snapshots_no_hang_no_corruption_on_faulted_sync() {
             "verify after concurrent faulted sync (attempt {attempt}): {:?}",
             report.issues
         );
+    }
+}
+
+/// A sync that fails after the manifest slot write (`ManifestFsyncBefore`) is
+/// MAYBE published: the slot may be on disk, and a restart loads it. The error
+/// path must free nothing that generation references — in particular not the
+/// fresh page dead-list segments recording the snapshot-pinned pages the
+/// overwrites retired. Before the fix it freed them; the poisoned process then
+/// reclaimed (Free-stamped) them and the reopen found completeness holes
+/// (first caught by metadb-soak once its fault cycles could reach a verify).
+#[test]
+fn maybe_published_sync_failure_frees_nothing_the_new_generation_references() {
+    for threads in [false, true] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let faults = FaultController::new();
+        let mut cfg = crate::config::Config::new(dir.path());
+        cfg.shards_per_partition = 1;
+        cfg.bfg_threads_enabled = threads;
+        let db = Db::create_with_config_and_faults(cfg.clone(), faults.clone()).unwrap();
+        let vol = db.create_volume().unwrap();
+        for i in 0u64..400 {
+            db.insert(vol, i, v(1)).unwrap();
+        }
+        db.flush().unwrap();
+        db.take_snapshot(vol).unwrap();
+        // Overwrites leave the snapshot-pinned leaves off the head: the next
+        // checkpoint drains them into page dead-list segments.
+        for i in 0u64..400 {
+            db.insert(vol, i, v(2)).unwrap();
+        }
+        faults.install(FaultPoint::ManifestFsyncBefore, 1, FaultAction::Error);
+        assert!(db.flush().is_err(), "threads={threads}: the fault must fail the sync");
+        assert!(faults.fired(FaultPoint::ManifestFsyncBefore));
+        // The poisoned process keeps reclaiming whatever it freed.
+        db.page_store.try_reclaim().unwrap();
+        drop(db);
+
+        let db = Db::open_with_config(cfg).unwrap();
+        let report = db
+            .verify(VerifyOptions {
+                check_birth_shadow: true,
+                ..VerifyOptions::default()
+            })
+            .unwrap();
+        assert!(report.is_clean(), "threads={threads}: {:?}", report.issues);
+        for i in (0u64..400).step_by(37) {
+            let got = db.get(vol, i).unwrap();
+            assert!(got == Some(v(1)) || got == Some(v(2)), "threads={threads} lba {i}: {got:?}");
+        }
     }
 }
