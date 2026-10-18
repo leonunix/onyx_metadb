@@ -22,6 +22,7 @@ fn run_parent(cfg: ParentConfig) -> Result<ExitCode, String> {
     let mut restarts = 0u64;
     let mut verifies = 0u64;
     let mut fault_cycles = 0u64;
+    let mut faults_fired = 0u64;
     let mut deadlock_detected = false;
     let mut last_error = None;
     let mut onyx_stats = OnyxStats::default();
@@ -72,6 +73,48 @@ fn run_parent(cfg: ParentConfig) -> Result<ExitCode, String> {
             &mut events,
         ) {
             Ok(()) => {}
+            // The armed fault fired. A failed sync cycle poisons the child's
+            // persistence subsystem (restart required), so every later op —
+            // including the cycle-end refcount sum — errors with the fault's
+            // message. That is exactly the state a crash at the fault point
+            // leaves: recover it like a scheduled restart (kill, reopen,
+            // verify; the next child audits the refcounts) and go on without
+            // a fault. Legacy is excluded: its reopen check compares against a
+            // model that already applied this cycle's acked, not yet durable
+            // ops (a scheduled restart only lands after the cycle-end flush).
+            Err(err)
+                if child_fault.is_some()
+                    && cfg.workload != Workload::Legacy
+                    && err.contains("fault injected") =>
+            {
+                faults_fired += 1;
+                events.write(
+                    "fault_fired",
+                    &format!(
+                        "cycle={} fault={} err={}",
+                        cycles,
+                        fault_label(child_fault),
+                        escape_json(&err)
+                    ),
+                )?;
+                let mut running_child = child.take().expect("child exists when its fault fired");
+                if let Err(err) = kill_and_verify_child(
+                    &cfg,
+                    &mut running_child,
+                    cycles,
+                    &model,
+                    &onyx_model,
+                    &snapshots,
+                    &mut restarts,
+                    &mut verifies,
+                    &mut events,
+                ) {
+                    last_error = Some(err);
+                    break;
+                }
+                child_fault = None;
+                continue;
+            }
             Err(err) => {
                 last_error = Some(err);
                 if let Some(mut running_child) = child.take() {
@@ -140,6 +183,7 @@ fn run_parent(cfg: ParentConfig) -> Result<ExitCode, String> {
         restarts,
         verifies,
         fault_cycles,
+        faults_fired,
         onyx_ops: onyx_stats.onyx_ops,
         guard_hit: onyx_stats.guard_hit,
         guard_miss: onyx_stats.guard_miss,

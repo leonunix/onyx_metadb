@@ -339,6 +339,7 @@ struct Summary {
     restarts: u64,
     verifies: u64,
     fault_cycles: u64,
+    faults_fired: u64,
     onyx_ops: u64,
     guard_hit: u64,
     guard_miss: u64,
