@@ -169,7 +169,18 @@ fn verify_reopened_db(
     threads: usize,
     workload: Workload,
 ) -> onyx_metadb::Result<onyx_metadb::VerifyReport> {
-    let db = Db::open(path)?;
+    // The child's modes, so the reopen runs the recovery under test, but no
+    // background mutator: a BFG checkpoint or condense in flight while verify
+    // scans would show its unpublished pages (and its unreclaimed frees) as
+    // orphans. `offline_audit` lets a persist manifest open with threads off.
+    let mut cfg = soak_db_config(path);
+    cfg.offline_audit = true;
+    cfg.bfg_threads_enabled = false;
+    cfg.async_reclaim_enabled = false;
+    cfg.livelist_condense_min_segments = 0;
+    cfg.lineage_gc_enabled = false;
+    cfg.l2p_writeback_enabled = false;
+    let db = Db::open_with_config(cfg)?;
     match workload {
         Workload::Legacy => verify_live_db(&db, model, threads)?,
         Workload::Onyx | Workload::OnyxConcurrent => {

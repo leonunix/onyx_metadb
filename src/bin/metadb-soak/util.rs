@@ -2,6 +2,18 @@ fn open_or_create_with_faults(
     path: &Path,
     faults: Arc<FaultController>,
 ) -> onyx_metadb::Result<Arc<Db>> {
+    let cfg = soak_db_config(path);
+    match Db::open_with_config_and_faults(cfg.clone(), faults.clone()) {
+        Ok(db) => Ok(db),
+        Err(_) => Db::create_with_config_and_faults(cfg, faults),
+    }
+}
+
+/// The Db config every soak process uses (child and the parent's post-kill
+/// verify alike), driven by the `METADB_SOAK_*` environment the parent's
+/// children inherit. The verify reopen must run the same modes: its open is
+/// the recovery under test, and a persist manifest refuses a persist-off open.
+fn soak_db_config(path: &Path) -> onyx_metadb::Config {
     // BFG: let the soak drive the background livelist-condense
     // worker at a low segment threshold so a short run actually exercises it
     // concurrently with flush/drop/promote (the default is 16; a short soak
@@ -99,10 +111,7 @@ fn open_or_create_with_faults(
             .filter(|&k| k >= 1)
             .unwrap_or(4);
     }
-    match Db::open_with_config_and_faults(cfg.clone(), faults.clone()) {
-        Ok(db) => Ok(db),
-        Err(_) => Db::create_with_config_and_faults(cfg, faults),
-    }
+    cfg
 }
 
 fn parse_fault_point(raw: &str) -> Result<FaultPoint, String> {
