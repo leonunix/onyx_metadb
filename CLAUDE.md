@@ -140,6 +140,11 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   `helpers::stage_cold_commit_restart_free`。**新增"commit 之后才 free"的路径必须同样登记**，否则每次
   崩溃（或离线工具 open 完就退出）都会永久漏页——bitmap 读入后没有任何东西会再找回它们
   （`metadb-rebuild-free-list` / `Config::device_free_list_scan_on_open` 是唯一的离线回收）。
+- **open 的 lifecycle replay**（崩溃后重放 checkpoint 之后的 Discard / drop / clone 记录）：合成 LSN 从
+  `max(checkpoint_lsn, max durable_seq) + 1` 起编（buffer 模式下 `checkpoint_lsn` = min durable_seq 常为 0，
+  从它起编会让 replay 的 COW 页 birth 低于 snapshot、rc delta 被 replay-skip 吞掉、clone 的 B 偏低）；replay
+  产生的页死亡和 clone livelist 事件在 recovery commit 前 seal（`seal_page_dead_list_accumulator` /
+  `seal_page_live_list`）。soak 的 fault 模式是唯一能走到这里的测试（中途崩溃）。
 - **publish 失败 = 可能已发布**：manifest slot 页写出之后（fsync 前/中/后）出错，重启可能读到这一代。
   错误路径**不得释放**它引用的任何页（dedup guard `publishing()`、dead/live-list 段、L2P 保护），只恢复
   内存记录并 poison。只有 slot 写之前的错误才能按"未发布"回滚。

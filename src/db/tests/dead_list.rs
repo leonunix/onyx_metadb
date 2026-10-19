@@ -1030,3 +1030,117 @@ fn s1_snapshot_overwrite_preserves_old_via_birth_no_divergence() {
     .unwrap();
     assert!(report.is_clean(), "verify issues: {:?}", report.issues);
 }
+
+/// A crash after a discard on a snapshotted volume replays the discard at
+/// open. Its COWs kill snapshot-pinned pages, and the post-replay commit makes
+/// those roots durable, so it must seal the deaths into the head chain in the
+/// same commit — otherwise exiting (or crashing) before the next checkpoint
+/// leaves a completeness hole. First found by metadb-soak's fault mode, whose
+/// mid-workload crashes were the first to leave a discard for replay.
+#[test]
+fn replayed_discard_seals_its_page_deaths_in_the_recovery_commit() {
+    let (dir, db) = mk_db();
+    for i in 0u64..300 {
+        db.insert(0, i, v(i as u8)).unwrap();
+    }
+    db.flush().unwrap();
+    db.take_snapshot(0).unwrap();
+    db.range_delete(0, 0, 300).unwrap();
+    // Crash: no checkpoint covers the discard.
+    drop(db);
+
+    // Reopen replays the discard; exit at once.
+    drop(Db::open(dir.path()).unwrap());
+    let report = crate::verify::verify_path(
+        dir.path(),
+        crate::verify::VerifyOptions {
+            strict: false,
+            check_birth_shadow: true,
+            check_clone_livelist: false,
+            check_clone_birth_shadow: false,
+        },
+    )
+    .unwrap();
+    assert!(report.is_clean(), "verify issues after replayed discard: {:?}", report.issues);
+}
+
+/// Clone counterpart of `replayed_discard_seals_its_page_deaths_in_the_recovery_commit`:
+/// a discard replayed on a clone frees clone-private pages and COWs new ones,
+/// recording livelist ALLOC/FREE events. The recovery commit makes the clone's
+/// roots durable, so those events must reach its durable livelist in the
+/// same commit.
+#[test]
+fn replayed_discard_on_a_clone_persists_its_livelist_events() {
+    let (dir, db) = mk_db();
+    let src = db.create_volume().unwrap();
+    for i in 0u64..300 {
+        db.insert(src, i, v(i as u8)).unwrap();
+    }
+    let snap = db.take_snapshot(src).unwrap();
+    let clone = db.clone_volume(snap).unwrap();
+    for i in 0u64..300 {
+        db.insert(clone, i, v((i as u8).wrapping_add(7))).unwrap();
+    }
+    db.flush().unwrap();
+    db.range_delete(clone, 0, 150).unwrap();
+    // Crash: no checkpoint covers the discard.
+    drop(db);
+
+    drop(Db::open(dir.path()).unwrap());
+    let report = crate::verify::verify_path(
+        dir.path(),
+        crate::verify::VerifyOptions {
+            strict: false,
+            check_birth_shadow: true,
+            check_clone_livelist: true,
+            check_clone_birth_shadow: false,
+        },
+    )
+    .unwrap();
+    assert!(report.is_clean(), "verify issues after replayed clone discard: {:?}", report.issues);
+}
+
+fn verify_birth_shadow(dir: &std::path::Path) -> crate::verify::VerifyReport {
+    crate::verify::verify_path(
+        dir,
+        crate::verify::VerifyOptions {
+            strict: false,
+            check_birth_shadow: true,
+            check_clone_livelist: true,
+            check_clone_birth_shadow: false,
+        },
+    )
+    .unwrap()
+}
+
+/// Replayed lifecycle ops run with synthetic LSNs. In buffer mode
+/// `checkpoint_lsn` (the min durable_seq) can sit at 0 while active shards
+/// carry pages born far above it, so numbering replay from it gave every page
+/// a replayed discard COWs a birth BELOW the snapshot it came after — the
+/// birth-authoritative pinning oracle then sees a head-private page as
+/// snapshot-pinned (and a replayed clone would see source pages as
+/// clone-private). Replay must number above the durable frontier.
+#[test]
+fn replayed_ops_number_lsns_above_the_durable_frontier() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = crate::Config::new(dir.path());
+    cfg.l2p_buffer_enabled = true;
+    cfg.bfg_threads_enabled = true;
+    {
+        let db = Db::create_with_config(cfg.clone()).unwrap();
+        for i in 0u64..400 {
+            db.insert(0, i, v(i as u8)).unwrap();
+        }
+        db.flush().unwrap();
+        for i in 0u64..400 {
+            db.insert(0, i * 300, v((i as u8).wrapping_add(1))).unwrap();
+        }
+        db.flush().unwrap();
+        db.take_snapshot(0).unwrap();
+        db.range_delete(0, 0, 200).unwrap();
+        // Crash: no checkpoint covers the discard.
+    }
+    drop(Db::open_with_config(cfg).unwrap());
+    let report = verify_birth_shadow(dir.path());
+    assert!(report.is_clean(), "{:?}", &report.issues[..report.issues.len().min(4)]);
+}

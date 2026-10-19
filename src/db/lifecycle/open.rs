@@ -858,13 +858,22 @@ impl Db {
         // Buffer-as-sole-journal lifecycle replay: replay any uncovered
         // lifecycle records into the freshly-opened in-memory state.
         // Lifecycle records carry a monotonic `seq` but not an LSN; we
-        // synthesise replay LSNs sequentially starting from
-        // `manifest.checkpoint_lsn + 1` so every page generation
-        // stamp the original apply wrote is strictly >= our replay
-        // LSN, and the `header.generation >= lsn` idempotency guard
-        // in `apply_drop_snapshot_pages` correctly fires SKIP on a page
-        // already processed before the crash.
-        let mut last_applied = manifest.checkpoint_lsn;
+        // synthesise replay LSNs sequentially ABOVE the durable frontier
+        // (`max(checkpoint_lsn, max(durable_seq))`). A replayed op's effects
+        // are not in any durable page — the checkpoint that would make them
+        // durable also covers the record — so it must stamp and stage like a
+        // brand-new op: page births above every durable birth and snapshot
+        // `created_lsn` (else a replayed discard's COW'd pages read as
+        // snapshot-pinned, a replayed clone's birth bound `B` reads source
+        // pages as clone-private, and the pinning decisions free pages a
+        // snapshot still reaches), refcount deltas above every durable page
+        // generation (else the stage-time replay-skip drops them). Numbering
+        // from `checkpoint_lsn + 1` — the min durable_seq, 0 in buffer mode
+        // while active shards sit far above it — did all three. Replay
+        // idempotency no longer leans on low LSNs: a dropped snapshot's pages
+        // are recognised by their Free type (`harvest_and_free`), a discard
+        // rescans the live L2P.
+        let mut last_applied = manifest.checkpoint_lsn.max(manifest.max_durable_seq());
         // Highest LSN any durable page generation can carry: every shard's
         // durable_seq, not just their min (`checkpoint_lsn`, the replay floor).
         // Captured before the post-replay refresh below rewrites them.
@@ -981,6 +990,19 @@ impl Db {
             };
             let mut l2p_guards = lock_all_l2p_shards_for(&sorted);
             flush_locked_l2p_shards(&mut l2p_guards)?;
+            // Replayed lifecycle ops (a Discard's range delete, a drop's
+            // cascade) COW snapshot-pinned pages — recording their deaths —
+            // and, on clones, allocate/free clone-private pages — recording
+            // livelist events. The commit below makes those roots durable, so
+            // both must reach their durable chains in it (the live paths seal
+            // before their commits too). Without this, exiting or crashing
+            // before the next checkpoint leaves a page-deadlist completeness
+            // hole and an under/over-logged clone livelist.
+            let seal_cut = last_applied.max(durable_frontier);
+            for vol in &sorted {
+                crate::db::snapshot::seal_page_dead_list_accumulator(&page_store, vol, seal_cut)?;
+                crate::db::snapshot::seal_page_live_list(&page_store, vol, seal_cut)?;
+            }
             // v27 (S3) condense-on-open: fold each shard's loaded segments into
             // the base BEFORE the force-fold below (which bypasses replay-skip),
             // then free the folded segment pages + old directory AFTER the commit.

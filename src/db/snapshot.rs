@@ -1143,63 +1143,7 @@ impl Db {
     /// anchor bump). Restores the accumulator on IO failure so the aborted
     /// drop is retryable.
     fn seal_page_dead_list_accumulator(&self, vol: &Volume, cut: Lsn) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        // H1: drain EVERY shard accumulator at the uniform `cut`. Sound here
-        // (unlike the steady flush, which must use a per-shard bound) because
-        // drop_snapshot's `force_compact` folded every shard to
-        // `last_applied == cut` under `drop_gate.write`, so each shard's durable
-        // root reflects all its deaths <= cut. The per-shard drains merge into
-        // ONE segment (single chain); `provenance` lets the IO-failure path
-        // restore each sub-vec to its own accumulator so the drop is retryable.
-        let mut records: Vec<crate::deadlist::DeadRecord> = Vec::new();
-        let mut provenance: Vec<(usize, Vec<crate::deadlist::DeadRecord>)> = Vec::new();
-        for (s_idx, acc) in vol.page_dead_list.iter().enumerate() {
-            let recs = acc.drain_up_to_lsn(cut);
-            if !recs.is_empty() {
-                records.extend_from_slice(&recs);
-                provenance.push((s_idx, recs));
-            }
-        }
-        if records.is_empty() {
-            return Ok(());
-        }
-        let old_tail = vol.page_dead_list_tail_pid.load(Ordering::Acquire);
-        let old_head = vol.page_dead_list_head_pid.load(Ordering::Acquire);
-        let sealed = (|| -> Result<PageId> {
-            let page_count = crate::deadlist::segment_pages_for(records.len());
-            let start = self.page_store.allocate_run(page_count)?;
-            let pages = crate::deadlist::build_segment_pages(start, &records, old_tail, cut);
-            let sealed_pages: Vec<(PageId, Arc<crate::page::Page>)> =
-                pages.into_iter().map(|(p, pg)| (p, Arc::new(pg))).collect();
-            self.page_store.write_sealed_page_runs(sealed_pages)?;
-            // Durable before the anchor bump so the about-to-be-committed
-            // anchor can never reference an unsynced segment.
-            self.page_store.sync()?;
-            Ok(start)
-        })();
-        match sealed {
-            Ok(start) => {
-                let new_head = if old_head == crate::types::NULL_PAGE {
-                    start
-                } else {
-                    old_head
-                };
-                vol.page_dead_list_head_pid
-                    .store(new_head, Ordering::Release);
-                vol.page_dead_list_tail_pid.store(start, Ordering::Release);
-                Ok(())
-            }
-            Err(e) => {
-                // Restore each shard's drained records to its OWN accumulator so
-                // the aborted drop can be retried without losing or mis-binding
-                // them (a flat restore into shard 0 would corrupt the per-shard
-                // seal bound on the next attempt).
-                for (s_idx, recs) in provenance {
-                    vol.page_dead_list[s_idx].restore_front(recs);
-                }
-                Err(e)
-            }
-        }
+        seal_page_dead_list_accumulator(&self.page_store, vol, cut)
     }
 
     /// Seal every listed volume's page-deadlist accumulator into its durable
@@ -1611,3 +1555,121 @@ impl<'a> SnapshotView<'a> {
         )
     }
 }
+
+/// Seal `vol`'s page-death accumulators (every shard, deaths `<= cut`) into one
+/// durable segment appended to its head chain and bump the in-memory anchors;
+/// the caller's next manifest commit records them. On IO failure every shard
+/// gets its records back. Shared by the live paths (drop_snapshot,
+/// drop_volume) and the open path's recovery commit.
+pub(in crate::db) fn seal_page_dead_list_accumulator(
+    page_store: &crate::page_store::PageStore,
+    vol: &Volume,
+    cut: Lsn,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    // H1: drain EVERY shard accumulator at the uniform `cut`. Sound (unlike
+    // the steady flush, which must use a per-shard bound) only when every
+    // shard is folded to `cut` and made durable by the caller's next commit:
+    // drop_snapshot / drop_volume force-compact under `drop_gate.write`; the
+    // open path's recovery commit flushes every shard after replay. Each
+    // shard's durable root then reflects all its deaths <= cut. The per-shard
+    // drains merge into ONE segment (single chain); `provenance` lets the
+    // IO-failure path restore each sub-vec to its own accumulator so the
+    // caller can retry.
+    let mut records: Vec<crate::deadlist::DeadRecord> = Vec::new();
+    let mut provenance: Vec<(usize, Vec<crate::deadlist::DeadRecord>)> = Vec::new();
+    for (s_idx, acc) in vol.page_dead_list.iter().enumerate() {
+        let recs = acc.drain_up_to_lsn(cut);
+        if !recs.is_empty() {
+            records.extend_from_slice(&recs);
+            provenance.push((s_idx, recs));
+        }
+    }
+    if records.is_empty() {
+        return Ok(());
+    }
+    let old_tail = vol.page_dead_list_tail_pid.load(Ordering::Acquire);
+    let old_head = vol.page_dead_list_head_pid.load(Ordering::Acquire);
+    let sealed = (|| -> Result<PageId> {
+        let page_count = crate::deadlist::segment_pages_for(records.len());
+        let start = page_store.allocate_run(page_count)?;
+        let pages = crate::deadlist::build_segment_pages(start, &records, old_tail, cut);
+        let sealed_pages: Vec<(PageId, Arc<crate::page::Page>)> =
+            pages.into_iter().map(|(p, pg)| (p, Arc::new(pg))).collect();
+        page_store.write_sealed_page_runs(sealed_pages)?;
+        // Durable before the anchor bump so the about-to-be-committed
+        // anchor can never reference an unsynced segment.
+        page_store.sync()?;
+        Ok(start)
+    })();
+    match sealed {
+        Ok(start) => {
+            let new_head = if old_head == crate::types::NULL_PAGE {
+                start
+            } else {
+                old_head
+            };
+            vol.page_dead_list_head_pid
+                .store(new_head, Ordering::Release);
+            vol.page_dead_list_tail_pid.store(start, Ordering::Release);
+            Ok(())
+        }
+        Err(e) => {
+            // Restore each shard's drained records to its OWN accumulator so
+            // the aborted drop can be retried without losing or mis-binding
+            // them (a flat restore into shard 0 would corrupt the per-shard
+            // seal bound on the next attempt).
+            for (s_idx, recs) in provenance {
+                vol.page_dead_list[s_idx].restore_front(recs);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Livelist counterpart of [`seal_page_dead_list_accumulator`]: persist `vol`'s
+/// buffered clone-livelist events (ALLOC/FREE of clone-private L2P pages,
+/// `event_lsn <= cut`) as one segment appended to its live chain and bump the
+/// in-memory anchors for the caller's next manifest commit. Same soundness
+/// condition: every shard is folded to `cut` and made durable by that commit
+/// (the open path's recovery commit).
+pub(in crate::db) fn seal_page_live_list(
+    page_store: &crate::page_store::PageStore,
+    vol: &Volume,
+    cut: Lsn,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let records = vol.page_live_list.drain_up_to_lsn(cut);
+    if records.is_empty() {
+        return Ok(());
+    }
+    let old_tail = vol.page_live_list_tail_pid.load(Ordering::Acquire);
+    let old_head = vol.page_live_list_head_pid.load(Ordering::Acquire);
+    let sealed = (|| -> Result<PageId> {
+        let page_count = crate::livelist::segment_pages_for(records.len());
+        let start = page_store.allocate_run(page_count)?;
+        let pages = crate::livelist::build_segment_pages(start, &records, old_tail, cut);
+        let sealed_pages: Vec<(PageId, Arc<crate::page::Page>)> =
+            pages.into_iter().map(|(p, pg)| (p, Arc::new(pg))).collect();
+        page_store.write_sealed_page_runs(sealed_pages)?;
+        page_store.sync()?;
+        Ok(start)
+    })();
+    match sealed {
+        Ok(start) => {
+            let new_head = if old_head == crate::types::NULL_PAGE {
+                start
+            } else {
+                old_head
+            };
+            vol.page_live_list_head_pid.store(new_head, Ordering::Release);
+            vol.page_live_list_tail_pid.store(start, Ordering::Release);
+            Ok(())
+        }
+        Err(e) => {
+            vol.page_live_list.restore_front(records);
+            Err(e)
+        }
+    }
+}
+
