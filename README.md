@@ -136,6 +136,10 @@ let runs = onyx_metadb::parallel_seal_runs();          // checkpoints whose seal
 db.set_rc_freed_sink(Arc::new(|freed: Vec<(Pba, L2pValue)>| { /* retire */ }));
 onyx_metadb::set_rc_async_enabled(true);
 let ra = db.rc_async_stats();                          // commits / outstanding / lag / waits
+
+// Condense: build the rewritten rc pages before the shard's fold lock (default off)
+onyx_metadb::set_condense_build_outside_fold_enabled(true); // or Config::rc_condense_build_outside_fold
+let runs = onyx_metadb::condense_builds_outside_fold();
 ```
 
 ## Layout

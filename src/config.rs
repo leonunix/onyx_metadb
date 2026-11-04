@@ -391,6 +391,13 @@ pub struct Config {
     /// [`Self::rc_delta_run_persist_enabled`] is on. Default 8.
     pub rc_condense_interval_cycles: u64,
 
+    /// Build a condense's pages before taking the shard's `fold_lock` (only the
+    /// publish + clears hold it), so commits' RC stages on that shard are not
+    /// parked behind a whole-table rewrite. Default false; the process-wide
+    /// `set_condense_build_outside_fold_enabled` switch turns it on for every
+    /// Db at runtime.
+    pub rc_condense_build_outside_fold: bool,
+
     /// Global cap on unique PBAs held across every shard's in-memory segment
     /// overlay. When a shard's slice of this budget is exceeded it force-
     /// condenses on the current cycle, bounding overlay RAM independently of the
@@ -778,6 +785,7 @@ impl Config {
             // overlay behind an emptiness fast-path). Onyx opts in per-run.
             rc_delta_run_persist_enabled: false,
             rc_condense_interval_cycles: 8,
+            rc_condense_build_outside_fold: false,
             rc_segment_overlay_max_entries: 4_000_000,
             // Parallel per-shard L2P drain default-ON: the bounded worker pool
             // + per-shard background CPU placement fixed the earlier affinity

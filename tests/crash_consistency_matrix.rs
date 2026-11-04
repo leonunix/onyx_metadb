@@ -62,7 +62,13 @@ impl Lcg {
 /// every `condense_k` cycles (1 = every checkpoint is a condense, the cycle
 /// that folds the base array).
 fn cfg(dir: &std::path::Path, threads: bool, condense_k: u64) -> Config {
+    cfg_with(dir, threads, condense_k, false)
+}
+
+/// `outside`: condenses build their pages before taking the shard's fold lock.
+fn cfg_with(dir: &std::path::Path, threads: bool, condense_k: u64, outside: bool) -> Config {
     let mut cfg = Config::new(dir);
+    cfg.rc_condense_build_outside_fold = outside;
     cfg.l2p_buffer_enabled = true;
     cfg.rc_authoritative_reclaim = true;
     cfg.bfg_threads_enabled = threads || condense_k > 0;
@@ -168,12 +174,22 @@ const FAULTS: &[FaultPoint] = &[
 ];
 
 fn matrix(threads: bool, condense_k: u64, seed: u64, rc_async: bool) -> Vec<FaultPoint> {
+    matrix_with(threads, condense_k, seed, rc_async, false)
+}
+
+fn matrix_with(
+    threads: bool,
+    condense_k: u64,
+    seed: u64,
+    rc_async: bool,
+    outside: bool,
+) -> Vec<FaultPoint> {
     let dir = TempDir::new().unwrap();
     let mut rng = Lcg(seed);
     let mut next_pba: Pba = 1000;
     let mut faults = FaultController::new();
     let mut db = arm(
-        Db::create_with_config_and_faults(cfg(dir.path(), threads, condense_k), faults.clone())
+        Db::create_with_config_and_faults(cfg_with(dir.path(), threads, condense_k, outside), faults.clone())
             .unwrap(),
         rc_async,
     );
@@ -212,12 +228,12 @@ fn matrix(threads: bool, condense_k: u64, seed: u64, rc_async: bool) -> Vec<Faul
             fired.push(point);
         }
         let ctx = format!(
-            "round {round} crash at {point:?} (threads={threads}, k={condense_k}, rc_async={rc_async})"
+            "round {round} crash at {point:?} (threads={threads}, k={condense_k}, rc_async={rc_async}, outside={outside})"
         );
         drop(db);
         faults = FaultController::new();
         db = arm(
-            Db::open_with_config_and_faults(cfg(dir.path(), threads, condense_k), faults.clone())
+            Db::open_with_config_and_faults(cfg_with(dir.path(), threads, condense_k, outside), faults.clone())
                 .unwrap(),
             rc_async,
         );
@@ -233,7 +249,7 @@ fn matrix(threads: bool, condense_k: u64, seed: u64, rc_async: bool) -> Vec<Faul
         assert!(stats.commits > 0 && stats.failures == 0, "{stats:?}");
     }
     drop(db);
-    let db = Db::open_with_config(cfg(dir.path(), threads, condense_k)).unwrap();
+    let db = Db::open_with_config(cfg_with(dir.path(), threads, condense_k, outside)).unwrap();
     check_reopened(&db, &[&durable], "final drop without flush");
     fired
 }
@@ -309,8 +325,24 @@ fn crash_matrix_delta_run_appends_rc_async() {
     );
 }
 
+#[test]
+fn crash_matrix_delta_run_condense_every_cycle_outside_fold() {
+    condense_every_cycle_with(0x4446, false, true);
+}
+
+#[test]
+fn crash_matrix_delta_run_condense_every_cycle_outside_fold_rc_async() {
+    condense_every_cycle_with(0x4447, true, true);
+}
+
 fn condense_every_cycle(seed: u64, rc_async: bool) {
-    let fired = matrix(true, 1, seed, rc_async);
+    condense_every_cycle_with(seed, rc_async, false);
+}
+
+fn condense_every_cycle_with(seed: u64, rc_async: bool, outside: bool) {
+    let before = onyx_metadb::condense_builds_outside_fold();
+    let fired = matrix_with(true, 1, seed, rc_async, outside);
+    assert_eq!(onyx_metadb::condense_builds_outside_fold() > before, outside);
     assert_fired(&fired, COMMON);
     assert_fired(
         &fired,
@@ -329,22 +361,27 @@ fn condense_every_cycle(seed: u64, rc_async: bool) {
 /// their deltas.
 #[test]
 fn reopen_after_each_fault_keeps_the_ledger_exact() {
-    reopen_after_each_fault(false);
+    reopen_after_each_fault(false, false);
 }
 
 #[test]
 fn reopen_after_each_fault_keeps_the_ledger_exact_rc_async() {
-    reopen_after_each_fault(true);
+    reopen_after_each_fault(true, false);
 }
 
-fn reopen_after_each_fault(rc_async: bool) {
+#[test]
+fn reopen_after_each_fault_keeps_the_ledger_exact_outside_fold() {
+    reopen_after_each_fault(false, true);
+}
+
+fn reopen_after_each_fault(rc_async: bool, outside: bool) {
     for (fi, &point) in FAULTS.iter().enumerate() {
         let dir = TempDir::new().unwrap();
         let mut rng = Lcg(0x5555 + fi as u64);
         let mut next_pba: Pba = 1000;
         let faults = FaultController::new();
         let db = arm(
-            Db::create_with_config_and_faults(cfg(dir.path(), true, 1_000), faults.clone()).unwrap(),
+            Db::create_with_config_and_faults(cfg_with(dir.path(), true, 1_000, outside), faults.clone()).unwrap(),
             rc_async,
         );
         let mut live = Model::default();
@@ -355,7 +392,7 @@ fn reopen_after_each_fault(rc_async: bool) {
         let _ = db.flush();
         drop(db);
         let db = arm(
-            Db::open_with_config(cfg(dir.path(), true, 1_000)).unwrap(),
+            Db::open_with_config(cfg_with(dir.path(), true, 1_000, outside)).unwrap(),
             rc_async,
         );
         let mut live = read_state(&db);
@@ -373,10 +410,20 @@ fn reopen_after_each_fault(rc_async: bool) {
 
 #[test]
 fn persist_condense_live_audit_without_crashes() {
+    persist_condense_live_audit(false);
+}
+
+#[test]
+fn persist_condense_live_audit_without_crashes_outside_fold() {
+    persist_condense_live_audit(true);
+}
+
+fn persist_condense_live_audit(outside: bool) {
     let dir = TempDir::new().unwrap();
     let mut rng = Lcg(0x4444);
     let mut next_pba: Pba = 1000;
-    let db = Db::create_with_config(cfg(dir.path(), true, 3)).unwrap();
+    let before = onyx_metadb::condense_builds_outside_fold();
+    let db = Db::create_with_config(cfg_with(dir.path(), true, 3, outside)).unwrap();
     let mut live = Model::default();
     for round in 0..30 {
         run_ops(&db, &mut live, &mut rng, &mut next_pba, 30);
@@ -387,4 +434,5 @@ fn persist_condense_live_audit_without_crashes() {
         assert!(audit.is_clean(), "round {round}: post-flush audit {audit:?}");
         assert_eq!(read_state(&db), live, "round {round}");
     }
+    assert_eq!(onyx_metadb::condense_builds_outside_fold() > before, outside);
 }

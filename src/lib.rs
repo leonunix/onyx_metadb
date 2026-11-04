@@ -77,6 +77,10 @@ pub use paged::leaf_compact::{
     LeafUnitStats, leaf_unit_reuse_enabled, leaf_unit_stats, set_leaf_unit_reuse_enabled,
 };
 pub use paged::{DiffEntry, L2pValue, PagedL2p};
+pub use refcount::shard::{
+    condense_build_outside_fold_enabled, condense_builds_outside_fold,
+    set_condense_build_outside_fold_enabled,
+};
 pub use tx::{ApplyOutcome, Transaction};
 pub use types::{
     FIRST_DATA_PAGE, INVALID_VOLUME, Lba, Lsn, MANIFEST_PAGE_A, MANIFEST_PAGE_B, NULL_PAGE, PageId,

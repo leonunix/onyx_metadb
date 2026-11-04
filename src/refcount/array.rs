@@ -712,6 +712,25 @@ impl PagedRefcountArray {
         force: bool,
         force_increfs: &[Pba],
     ) -> Result<StagedDeltas> {
+        let staged = self.build_staged_deltas(deltas, force, force_increfs)?;
+        self.publish_staged_deltas(&staged);
+        self.seed_staged_deltas(&staged);
+        Ok(staged)
+    }
+
+    /// The fold's expensive half — resolve every base page, apply the deltas,
+    /// seal — without changing any value a reader can observe: holes get zero
+    /// placeholders and COW slots swing to a fresh pid carrying the unchanged
+    /// base, both under `inner`. The new contents become visible only through
+    /// [`Self::publish_staged_deltas`]. Valid only while no other fold of this
+    /// array runs (the shard's `fold_build` mutex): the built pages are a
+    /// function of the bases read here. Undo with [`Self::abort_staged_deltas`].
+    pub(crate) fn build_staged_deltas(
+        &self,
+        deltas: &mut [(Pba, Pending)],
+        force: bool,
+        force_increfs: &[Pba],
+    ) -> Result<StagedDeltas> {
         if deltas.is_empty() && force_increfs.is_empty() {
             return Ok(StagedDeltas {
                 pages: Vec::new(),
@@ -804,6 +823,29 @@ impl PagedRefcountArray {
         }
         debug_assert_eq!(delta_cursor, deltas.len());
         Ok(StagedDeltas { pages, max_lsn })
+    }
+
+    /// Make built pages the array's content: concurrent `RcShard::stage` /
+    /// `lookup_entry` reads observe the post-stage entries from here on
+    /// (replay-skip correctness), and the overlay — unlike the LRU — cannot be
+    /// evicted before the page bytes are durable. `clear_staged` drops the
+    /// entries once `write_sealed_page_runs` + sync have landed. One `inner`
+    /// acquisition for the whole fold.
+    pub(crate) fn publish_staged_deltas(&self, staged: &StagedDeltas) {
+        let mut inner = self.inner.lock();
+        for page in &staged.pages {
+            inner.staged_overlay.insert(page.page_id, page.sealed.clone());
+        }
+    }
+
+    /// Seed the shared LRU with published pages so post-clear reads hit cache
+    /// instead of re-reading the just-written page from disk. Readers consult
+    /// the overlay first, so this may run after the fold lock is released.
+    pub(crate) fn seed_staged_deltas(&self, staged: &StagedDeltas) {
+        for page in &staged.pages {
+            self.page_cache
+                .replace_or_insert(page.page_id, page.sealed.clone());
+        }
     }
 
     /// Resolve every page touched by one refcount fold before applying deltas.
@@ -1070,21 +1112,9 @@ impl PagedRefcountArray {
         page.write_header(&header);
         page.seal();
 
+        // Published (overlay, then LRU) by the caller once the whole fold is
+        // built: `publish_staged_deltas` / `seed_staged_deltas`.
         let sealed = Arc::new(page);
-        // Publish the sealed content in the overlay FIRST (replacing
-        // the fresh placeholder, if any): concurrent `RcShard::stage` /
-        // `lookup_entry` reads must observe the post-stage entries
-        // (replay-skip correctness), and the overlay — unlike the LRU
-        // insert below — cannot be evicted before the page bytes are
-        // durable. `clear_staged` drops the entry once
-        // `write_sealed_page_runs` + sync have landed.
-        self.inner
-            .lock()
-            .staged_overlay
-            .insert(page_id, sealed.clone());
-        // Also seed the shared LRU so post-clear reads hit cache
-        // instead of re-reading the just-written page from disk.
-        self.page_cache.replace_or_insert(page_id, sealed.clone());
         Ok(StagedPage {
             page_id,
             page_idx,

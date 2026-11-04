@@ -225,6 +225,27 @@ fn all_slot_indices() -> Vec<usize> {
     (0..BFG_SLOTS).collect()
 }
 
+static CONDENSE_BUILD_OUTSIDE_FOLD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CONDENSE_BUILDS_OUTSIDE_FOLD: AtomicU64 = AtomicU64::new(0);
+
+pub fn condense_build_outside_fold_enabled() -> bool {
+    CONDENSE_BUILD_OUTSIDE_FOLD.load(Ordering::Relaxed)
+}
+
+/// Build a condense's pages before taking `fold_lock.write()` instead of under
+/// it (onyx IPC `metadb-condense-outside`). Default OFF until the box A/B.
+/// Read per condense, so it flips inside one process.
+pub fn set_condense_build_outside_fold_enabled(enabled: bool) {
+    CONDENSE_BUILD_OUTSIDE_FOLD.store(enabled, Ordering::Relaxed);
+}
+
+/// Condenses whose pages were built outside the fold lock — the switch's
+/// self-proof.
+pub fn condense_builds_outside_fold() -> u64 {
+    CONDENSE_BUILDS_OUTSIDE_FOLD.load(Ordering::Relaxed)
+}
+
 struct FoldEpochGuard<'a> {
     epoch: &'a AtomicU64,
 }
@@ -240,6 +261,14 @@ struct StageBatchTestHook {
     after_lookup: std::sync::Barrier,
     resume: std::sync::Barrier,
     lookup_count: std::sync::atomic::AtomicUsize,
+}
+
+/// Parks a condense after it built its pages outside `fold_lock`, before it
+/// takes the lock to publish them.
+#[cfg(test)]
+struct CondenseBuildTestHook {
+    built: std::sync::Barrier,
+    resume: std::sync::Barrier,
 }
 
 #[cfg(test)]
@@ -342,6 +371,15 @@ pub struct RcShard {
     /// `stage_batch` and single-item `stage` validation take it in read mode.
     /// The cheap single-item `get` path does not touch it.
     fold_lock: parking_lot::RwLock<()>,
+    /// Held by every fold that rewrites base pages, across its whole
+    /// build → install, so a condense that builds outside `fold_lock` cannot
+    /// interleave with another fold of this shard (the pages it builds are a
+    /// function of the bases it read). Lock order: `fold_build` → `fold_lock`;
+    /// commit staging and reads never take it.
+    fold_build: Mutex<()>,
+    /// This shard's own `rc_condense_build_outside_fold` (OR-ed with the
+    /// process-wide switch).
+    condense_outside: std::sync::atomic::AtomicBool,
     /// Sequence for representation moves between `delta_slots` and `array`.
     /// `stage_batch` reads base pages without slot locks, then validates this
     /// under `fold_lock.read()` before accepting the matching slot snapshot.
@@ -380,6 +418,8 @@ pub struct RcShard {
     stage_batch_test_hook: Mutex<Option<Arc<StageBatchTestHook>>>,
     #[cfg(test)]
     streaming_checkpoint_test_hook: Mutex<Option<Arc<StreamingCheckpointTestHook>>>,
+    #[cfg(test)]
+    condense_build_test_hook: Mutex<Option<Arc<CondenseBuildTestHook>>>,
 }
 
 /// Refcount checkpoint carried into the manifest phase. Cold checkpoints keep
@@ -634,6 +674,8 @@ impl RcShard {
             delta_slots: std::array::from_fn(|_| Mutex::new(DeltaMap::new())),
             array,
             fold_lock: parking_lot::RwLock::new(()),
+            fold_build: Mutex::new(()),
+            condense_outside: std::sync::atomic::AtomicBool::new(false),
             fold_epoch: AtomicU64::new(0),
             durable_segment_dir_head: AtomicU64::new(NULL_PAGE),
             segment_dir_chain: Mutex::new(Vec::new()),
@@ -644,6 +686,8 @@ impl RcShard {
             stage_batch_test_hook: Mutex::new(None),
             #[cfg(test)]
             streaming_checkpoint_test_hook: Mutex::new(None),
+            #[cfg(test)]
+            condense_build_test_hook: Mutex::new(None),
         }
     }
 
@@ -669,6 +713,10 @@ impl RcShard {
     /// v27: record the directory chain a commit published (or a cold condense
     /// installed, for the caller's commit to publish), keeping
     /// [`Self::durable_segment_dir_head`] (`== chain[0]`) in sync.
+    pub(crate) fn set_condense_build_outside_fold(&self, enabled: bool) {
+        self.condense_outside.store(enabled, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_segment_dir_chain(&self, chain: Vec<PageId>) {
         let head = chain.first().copied().unwrap_or(NULL_PAGE);
         *self.segment_dir_chain.lock() = chain;
@@ -1185,6 +1233,7 @@ impl RcShard {
         shard_id: u32,
         covered_lsn_max: Lsn,
     ) -> Result<RcCheckpoint> {
+        let _fold_build = self.fold_build.lock();
         let restore_slot = slot_index(bfg);
         // 1. Clone the frozen Syncing slot; sort by PBA (codec requirement).
         let mut drained: Vec<(Pba, Pending)> = {
@@ -1356,6 +1405,7 @@ impl RcShard {
     /// nothing.
     pub(crate) fn condense(&self, slots: &[usize]) -> Result<RcCheckpoint> {
         const FORCE: bool = false;
+        let _fold_build = self.fold_build.lock();
         let restore_slot = slots[0];
         // Read every segment page oldest→newest OUTSIDE fold_lock; decode + concat
         // in run order. The segments are immutable + durable, so no lock needed.
@@ -1390,6 +1440,27 @@ impl RcShard {
             return Ok(self.empty_condense_checkpoint(restore_slot));
         }
 
+        // A condense rewrites the whole table (~2 s per shard on the box), and
+        // every commit's RC stage on this shard waits for `fold_lock` behind
+        // it. Its inputs — the durable segments and the frozen Syncing slot —
+        // are immutable, and `fold_build` keeps every other fold of this shard
+        // out, so the pages can be built before the lock; only publishing them
+        // and the clears below need it. A build error moves nothing.
+        let prebuilt = if condense_build_outside_fold_enabled()
+            || self.condense_outside.load(Ordering::Relaxed)
+        {
+            Some(self.array.build_staged_deltas(&mut records, FORCE, &[])?)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if prebuilt.is_some()
+            && let Some(hook) = self.condense_build_test_hook.lock().clone()
+        {
+            hook.built.wait();
+            hook.resume.wait();
+        }
+
         // Fold under one fold_lock.write()+epoch: base publish → overlay clear →
         // slot clear → descriptor clear (atomic vs `get_consistent`).
         let fold_lock_wait_started = Instant::now();
@@ -1402,18 +1473,25 @@ impl RcShard {
         let epoch_guard = FoldEpochGuard {
             epoch: &self.fold_epoch,
         };
-        let staged = match self
-            .array
-            .stage_deltas_in_memory_preserving(&mut records, FORCE, &[])
-        {
-            Ok(staged) => staged,
-            Err(err) => {
-                // No in-memory move happened yet (overlay / slots / descriptors
-                // untouched); release the fold and propagate.
-                drop(epoch_guard);
-                drop(fold);
-                return Err(err);
+        let outside = prebuilt.is_some();
+        let staged = match prebuilt {
+            Some(staged) => {
+                self.array.publish_staged_deltas(&staged);
+                staged
             }
+            None => match self
+                .array
+                .stage_deltas_in_memory_preserving(&mut records, FORCE, &[])
+            {
+                Ok(staged) => staged,
+                Err(err) => {
+                    // No in-memory move happened yet (overlay / slots /
+                    // descriptors untouched); release the fold and propagate.
+                    drop(epoch_guard);
+                    drop(fold);
+                    return Err(err);
+                }
+            },
         };
         // Base is published into the array's staged_overlay. Now drop the segment
         // overlay + descriptors + slots — every segment delta is folded into base.
@@ -1429,6 +1507,10 @@ impl RcShard {
         drop(epoch_guard);
         drop(fold);
         let fold_service_us = fold_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        if outside {
+            self.array.seed_staged_deltas(&staged);
+            CONDENSE_BUILDS_OUTSIDE_FOLD.fetch_add(1, Ordering::Relaxed);
+        }
 
         Ok(RcCheckpoint {
             staged,
@@ -1557,6 +1639,7 @@ impl RcShard {
         covered_lsn_max: Lsn,
         delta_shadow_enabled: bool,
     ) -> Result<RcCheckpoint> {
+        let _fold_build = self.fold_build.lock();
         let restore_slot = slot_index(bfg);
         let mut drained: Vec<(Pba, Pending)> = {
             let slot = self.delta_slots[restore_slot].lock();
@@ -1884,6 +1967,7 @@ impl RcShard {
         force: bool,
         force_increfs: &[Pba],
     ) -> Result<RcCheckpoint> {
+        let _fold_build = self.fold_build.lock();
         // v27 (verdict e pt 1): force-increfs (the snapshot-root incref) must
         // never ride a persist-mode fold — in persist mode snapshot roots flow
         // through `stage_unskippable` into the BFG slot and then into segments,
@@ -2061,6 +2145,7 @@ impl RcShard {
     /// remain folded, while unreachable fresh pages can be freed and restored
     /// from compact metadata. Post-write errors must retain authority instead.
     pub fn abort_checkpoint(&self, ckpt: RcCheckpoint, free_lsn: Lsn) {
+        let _fold_build = self.fold_build.lock();
         // v27 condense abort (pre-manifest only). Un-stage the base fold, rebuild
         // the segment overlay from the still-durable segments (they were never
         // freed — the old directory head is still the committed one), restore the

@@ -165,6 +165,11 @@ impl Db {
             metrics.clone(),
         )?;
         let rc_shard_count = refcount_shards.len();
+        for shard in refcount_shards.iter() {
+            shard
+                .rc
+                .set_condense_build_outside_fold(cfg.rc_condense_build_outside_fold);
+        }
         let dedup_index = Arc::new(crate::dedup::DedupIndex::create(
             page_store.clone(),
             page_cache.clone(),
@@ -647,6 +652,11 @@ impl Db {
             metrics.clone(),
         )?;
         let rc_shard_count = refcount_shards.len();
+        for shard in refcount_shards.iter() {
+            shard
+                .rc
+                .set_condense_build_outside_fold(cfg.rc_condense_build_outside_fold);
+        }
         // v27 (delta-run persist): reconcile each shard's segment directory.
         // Persist-on: LOAD shards that have a directory (descriptors + chain
         // cache, returning the segment count); an empty directory is a NULL

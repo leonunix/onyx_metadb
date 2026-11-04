@@ -1131,3 +1131,87 @@ fn condense_abort_restores_overlay_descriptors_and_slot() {
     assert_eq!(s.get(11).unwrap(), 2);
     assert_eq!(s.get(12).unwrap(), 5);
 }
+
+#[test]
+fn condense_built_outside_fold_lock_lets_stages_through_and_stays_exact() {
+    let (_d, s) = make_shard();
+    s.set_condense_build_outside_fold(true);
+    s.stage(0, 10, 4, 100).unwrap();
+    s.stage(0, 11, 2, 101).unwrap();
+    s.begin_checkpoint_streaming_persist(0, 26, 0, 200).unwrap();
+    // The frozen Syncing slot this condense drains.
+    s.stage(1, 12, 5, 300).unwrap();
+    let hook = Arc::new(CondenseBuildTestHook {
+        built: std::sync::Barrier::new(2),
+        resume: std::sync::Barrier::new(2),
+    });
+    *s.condense_build_test_hook.lock() = Some(hook.clone());
+    let before = condense_builds_outside_fold();
+
+    let ckpt = std::thread::scope(|scope| {
+        let condense = scope.spawn(|| s.condense(&[1]));
+        hook.built.wait();
+        // The pages are built; `fold_lock` is free. A commit staging into the
+        // Open slot and a consistent read both go through, and see the
+        // pre-condense values (nothing is published yet).
+        assert!(s.fold_lock.try_write().is_some(), "fold_lock held during build");
+        s.stage(2, 10, 3, 400).unwrap();
+        assert_eq!(s.get_consistent(10).unwrap(), 7);
+        assert_eq!(s.get_consistent(12).unwrap(), 5);
+        assert_eq!(s.array.get(10).unwrap().rc, 0, "base unchanged before publish");
+        hook.resume.wait();
+        condense.join().unwrap().unwrap()
+    });
+    assert!(ckpt.is_condense());
+    assert!(condense_builds_outside_fold() > before);
+    assert!(s.overlay_is_empty());
+    assert_eq!(s.segment_count(), 0);
+    assert_eq!(s.get_consistent(10).unwrap(), 7);
+    assert_eq!(s.get_consistent(11).unwrap(), 2);
+    assert_eq!(s.get_consistent(12).unwrap(), 5);
+    s.array.write_staged_pages(&ckpt.staged).unwrap();
+    assert_eq!(s.array.get(10).unwrap().rc, 4, "the Open slot's +3 stays a delta");
+    assert_eq!(s.array.get(11).unwrap().rc, 2);
+    assert_eq!(s.array.get(12).unwrap().rc, 5);
+}
+
+#[test]
+fn condense_outside_fold_lock_matches_the_locked_fold() {
+    fn run(outside: bool) -> Vec<(u32, u32)> {
+        let (_d, s) = make_shard();
+        s.set_condense_build_outside_fold(outside);
+        let mut lsn = 1u64;
+        let mut model: std::collections::HashMap<Pba, i64> = Default::default();
+        for cycle in 0..4u64 {
+            for pba in (0..900u64).step_by(7) {
+                let cur = *model.get(&pba).unwrap_or(&0);
+                let delta: i64 = match (pba + cycle) % 5 {
+                    0 => 2,
+                    1 => 1,
+                    2 if cur > 0 => -1,
+                    3 if cur > 1 => -2,
+                    _ => 3,
+                };
+                s.stage(cycle, pba, delta, lsn).unwrap();
+                *model.entry(pba).or_default() += delta;
+                lsn += 1;
+            }
+            if cycle < 3 {
+                s.begin_checkpoint_streaming_persist(cycle, 26, 0, lsn).unwrap();
+            }
+        }
+        let ckpt = s.condense(&[3]).unwrap();
+        s.array.write_staged_pages(&ckpt.staged).unwrap();
+        (0..900u64)
+            .step_by(7)
+            .map(|pba| {
+                assert_eq!(
+                    i64::from(s.get_consistent(pba).unwrap()),
+                    *model.get(&pba).unwrap_or(&0)
+                );
+                (s.get_consistent(pba).unwrap(), s.array.get(pba).unwrap().rc)
+            })
+            .collect()
+    }
+    assert_eq!(run(true), run(false));
+}
