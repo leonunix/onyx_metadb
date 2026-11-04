@@ -129,6 +129,13 @@ let rb = onyx_metadb::read_batch_stats();              // batched / scalar shard
 // Checkpoint: seal the L2P shards' dirty pages on the checkpoint pool (default off; flips live)
 onyx_metadb::set_parallel_seal_enabled(true);          // one shard after another when off
 let runs = onyx_metadb::parallel_seal_runs();          // checkpoints whose seal ran on the pool
+
+// rc-async: commits without dedup ops return once L2P is applied; their RC
+// stages finish on the RC lanes in LSN order (default off; flips live). Needs a
+// sink for the PBAs those stages free — the outcomes then carry none.
+db.set_rc_freed_sink(Arc::new(|freed: Vec<(Pba, L2pValue)>| { /* retire */ }));
+onyx_metadb::set_rc_async_enabled(true);
+let ra = db.rc_async_stats();                          // commits / outstanding / lag / waits
 ```
 
 ## Layout

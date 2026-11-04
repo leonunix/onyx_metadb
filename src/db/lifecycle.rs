@@ -504,6 +504,19 @@ impl Db {
         *self.freed_pbas_sink.lock() = None;
     }
 
+    /// Subscribe to the PBAs rc-async commits free (see
+    /// [`crate::RcFreedSink`]). Installing one is what lets commits return
+    /// before their refcount stages when the rc-async switch is on.
+    pub fn set_rc_freed_sink(&self, sink: crate::RcFreedSink) {
+        *self.rc_freed_sink.lock() = Some(sink);
+    }
+
+    /// Drop the rc-freed sink; later commits stay synchronous. Stages already
+    /// dispatched keep the sink they captured.
+    pub fn clear_rc_freed_sink(&self) {
+        *self.rc_freed_sink.lock() = None;
+    }
+
     /// Stamp the buffer-backed journal watermark that the
     /// next checkpoint will copy into `manifest.last_processed_buffer_seq`.
     ///

@@ -2,9 +2,12 @@ use super::*;
 
 mod lanes;
 pub(crate) mod outcomes;
+mod rc_async;
 
 pub(crate) use outcomes::DeferredOutcomeAggregator;
 pub use outcomes::DeferredOutcomeHandle;
+pub(crate) use rc_async::RcAsyncTracker;
+pub use rc_async::{RcAsyncStats, rc_async_enabled, set_rc_async_enabled};
 
 #[derive(Clone, Copy, Debug)]
 struct RcApplyAction {
@@ -19,6 +22,10 @@ struct RcApplyAction {
     /// when set, vs. assigning `L2pRemap.freed_pba: Option<Pba>` when
     /// clear.
     range_op: bool,
+    /// The mapping a decref drops (the new one for an incref). An rc-async
+    /// commit hands it to the rc-freed sink with a freed pba, so the client
+    /// can size the freed extent without the outcome.
+    freed_value: L2pValue,
 }
 
 /// One unit of work in an L2P shard's bucket. The pre-existing path
@@ -63,6 +70,8 @@ struct RcBucketApplyResult {
     /// pba should be appended to the op's `L2pRemapRange.freed_pbas`
     /// Vec; `false` means it sets `L2pRemap.freed_pba: Option<Pba>`.
     remap_freed: Vec<(usize, Pba, bool)>,
+    /// `(pba, freed_value)` for each `remap_freed` entry, in the same order.
+    freed_values: Vec<(Pba, L2pValue)>,
 }
 
 /// Upper bound on the number of L2P entries this batch can add to the Open
@@ -221,6 +230,9 @@ struct CommitApplyContext<'a> {
     /// into every L2pBuffer write so the slot stamp matches the slot
     /// the [`crate::bfg::BfgGuard`] is keeping alive.
     bfg: crate::types::Bfg,
+    /// The guard itself, so an rc-async commit can hand a share of it to the
+    /// RC stages that outlive this call.
+    bfg_guard: &'a crate::bfg::BfgGuard<'a>,
 }
 
 pub(super) struct ActiveApplyGuard<'a> {
@@ -595,6 +607,7 @@ impl Db {
                 dispatch_lanes,
                 ops,
                 bfg: _bfg_guard.bfg(),
+                bfg_guard: &_bfg_guard,
             },
             "metadb: slow commit_with_outcomes (>=1s)",
         )
@@ -782,6 +795,7 @@ impl Db {
                 dispatch_lanes,
                 ops,
                 bfg: _bfg_guard.bfg(),
+                bfg_guard: &_bfg_guard,
             },
             slow_message,
         );
@@ -1051,7 +1065,11 @@ impl Db {
                 // short global dispatch reservation can be retired before the
                 // expensive apply work runs.
                 self.complete_retained_dispatch(lsn);
-                match self.apply_ops_laned(lsn, ctx.ops.len(), queued_plan) {
+                let holds = lanes::RcAsyncHolds {
+                    bfg: ctx.bfg_guard,
+                    gate: &apply_guard,
+                };
+                match self.apply_ops_laned(lsn, ctx.ops.len(), queued_plan, Some(holds)) {
                     Ok((outcomes, laned_timing)) => {
                         ctx.timing.apply = apply_started.elapsed();
                         ctx.timing.laned = laned_timing;
@@ -1076,7 +1094,13 @@ impl Db {
                 }
             }
         } else {
-            if let Err(err) = self.wait_for_global_apply_turn(lsn) {
+            // Every lower commit has returned; the serial apply stages
+            // refcount on this thread, so the RC stages of those that returned
+            // early must land first.
+            if let Err(err) = self
+                .wait_for_global_apply_turn(lsn)
+                .and_then(|()| self.rc_async.wait_through(lsn.saturating_sub(1)))
+            {
                 ctx.timing.apply = apply_started.elapsed();
                 self.metrics.record_commit_apply(ctx.timing.apply);
                 self.metrics
@@ -1253,6 +1277,7 @@ impl Db {
         })?;
         _bfg_guard.record_lsn(lsn);
         self.mark_wal_durable_and_wait_for_dispatch(lsn)?;
+        self.wait_lower_rc_async(lsn)?;
 
         let _apply_guard = self.acquire_commit_apply_gate(lsn);
         let _active = self.enter_active_apply(lsn);
@@ -1317,7 +1342,43 @@ impl Db {
             }
         }
         self.mark_wal_durable_and_wait_for_dispatch(lsn)?;
+        self.wait_lower_rc_async(lsn)?;
         Ok(lsn)
+    }
+
+    /// Out-of-lane refcount stagers (`commit_free_pbas`, promotion lifecycle
+    /// ops) dispatch once every lower LSN is enqueued, so they already overlap
+    /// lower commits' RC lane work — bounded by those commits' apply. An
+    /// rc-async commit stretches that work past its return, so while the
+    /// feature is active, wait for every lower commit to return and for its
+    /// async stages to land. Idle (switch off, nothing outstanding) this is
+    /// the old path unchanged.
+    fn wait_lower_rc_async(&self, lsn: Lsn) -> Result<()> {
+        if !self.rc_async.active() {
+            return Ok(());
+        }
+        self.wait_for_global_apply_turn(lsn)?;
+        self.rc_async.wait_through(lsn.saturating_sub(1))
+    }
+
+    /// Commit-pipeline counters for the rc-async switch (its self-proof).
+    pub fn rc_async_stats(&self) -> RcAsyncStats {
+        self.rc_async.stats()
+    }
+
+    /// Make this Db follow [`set_rc_async_enabled`] now instead of at its next
+    /// checkpoint. Briefly takes `apply_gate.write()`, which is what keeps a
+    /// commit in its apply phase from seeing the switch change.
+    pub fn latch_rc_async_switch(&self) {
+        let _gate = self.apply_gate.write();
+        self.rc_async.latch(rc_async_enabled());
+    }
+
+    /// Test/A-B override of the process-wide rc-async switch for this Db only:
+    /// `Some(on)` pins it, `None` follows [`set_rc_async_enabled`].
+    #[doc(hidden)]
+    pub fn set_rc_async_override(&self, mode: Option<bool>) {
+        self.rc_async.set_override(mode);
     }
 
     /// Apply a commit batch under `apply_gate.read()`. Large batches
@@ -1424,6 +1485,13 @@ impl Db {
                 .lock()
                 .as_ref()
                 .map(|msg| MetaDbError::Corruption(format!("commit pipeline failed: {msg}")))
+                .or_else(|| {
+                    self.rc_async.error().map(|msg| {
+                        MetaDbError::Corruption(format!(
+                            "commit pipeline failed in an async refcount stage: {msg}"
+                        ))
+                    })
+                })
                 .unwrap_or_else(|| {
                     MetaDbError::Corruption(
                         "commit pipeline failed in an apply lane; detail pending".into(),

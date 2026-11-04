@@ -61,6 +61,7 @@
 //! - `open_bfg - checkpoint_bfg <= BFG_SIZE - 1` (at most `BFG_CONCURRENT_STATES` active)
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Condvar, Mutex};
@@ -628,8 +629,14 @@ impl BfgGuard<'_> {
 
 impl Drop for BfgGuard<'_> {
     fn drop(&mut self) {
-        let mut g = self.sm.inner.lock();
-        let idx = (self.bfg & BFG_INDEX_MASK) as usize;
+        self.sm.leave(self.bfg);
+    }
+}
+
+impl BfgStateMachine {
+    fn leave(&self, bfg: Bfg) {
+        let mut g = self.inner.lock();
+        let idx = (bfg & BFG_INDEX_MASK) as usize;
         debug_assert!(g.slots[idx].inflight > 0);
         g.slots[idx].inflight -= 1;
         // Notify when the slot just emptied. `roll_to_quiescing` parks
@@ -637,8 +644,37 @@ impl Drop for BfgGuard<'_> {
         // flip happens AFTER the drain), so we cannot key off
         // `state == Quiescing` like a naive implementation might.
         if g.slots[idx].inflight == 0 {
-            self.sm.cv.notify_all();
+            self.cv.notify_all();
         }
+    }
+
+    /// One more inflight reference on `guard`'s BFG that outlives the guard.
+    /// The commit's refcount stages may finish on an apply lane after the
+    /// commit returned; they must still land in this BFG's slot, so the slot
+    /// cannot go Syncing until the share drops. Taken while `guard` is held,
+    /// so the slot is still pinned (inflight > 0) and cannot have rolled.
+    pub fn share_inflight(self: &Arc<Self>, guard: &BfgGuard<'_>) -> BfgInflightShare {
+        debug_assert!(std::ptr::eq(guard.sm, Arc::as_ptr(self)));
+        let mut g = self.inner.lock();
+        let idx = (guard.bfg & BFG_INDEX_MASK) as usize;
+        debug_assert!(g.slots[idx].inflight > 0);
+        g.slots[idx].inflight += 1;
+        BfgInflightShare {
+            sm: self.clone(),
+            bfg: guard.bfg,
+        }
+    }
+}
+
+/// Owned inflight reference from [`BfgStateMachine::share_inflight`].
+pub struct BfgInflightShare {
+    sm: Arc<BfgStateMachine>,
+    bfg: Bfg,
+}
+
+impl Drop for BfgInflightShare {
+    fn drop(&mut self) {
+        self.sm.leave(self.bfg);
     }
 }
 

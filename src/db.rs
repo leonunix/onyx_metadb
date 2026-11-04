@@ -310,6 +310,13 @@ pub struct Db {
     /// not call back into metadb's commit path. None when no consumer has
     /// subscribed.
     freed_pbas_sink: Mutex<Option<FreedPbasSink>>,
+    /// Receives the PBAs whose refcount an rc-async commit's stages drove to
+    /// zero (with the mapping that held them), in place of the outcome's
+    /// `freed_pba(s)`. Its presence is what allows rc-async: without a
+    /// consumer those PBAs would be lost, so commits stay synchronous.
+    rc_freed_sink: Mutex<Option<RcFreedSink>>,
+    /// Outstanding rc-async stages (see `commit::rc_async`).
+    rc_async: Arc<commit::RcAsyncTracker>,
     /// Staged-outcome map shared between `commit_ops_deferred` and the L2P
     /// compactor's per-pass drain. Always constructed even when
     /// `Config::commit_deferred_outcomes_enabled = false`, so the sync path can
@@ -481,6 +488,12 @@ pub(crate) enum SyncTaskOp {
 /// signals; see [`Db::set_freed_pbas_sink`]. The vector is owned and
 /// can be drained by the sink without copy.
 pub type FreedPbasSink = Arc<dyn Fn(VolumeOrdinal, Vec<Pba>) + Send + Sync>;
+
+/// Callback that receives `(pba, replaced mapping)` for every PBA an rc-async
+/// commit's refcount stages drove to zero — the same set the synchronous path
+/// reports through `ApplyOutcome::L2pRemap{,Range}::freed_pba(s)`. Runs on a
+/// refcount apply lane; it must not block or call back into metadb.
+pub type RcFreedSink = Arc<dyn Fn(Vec<(Pba, L2pValue)>) + Send + Sync>;
 
 struct ManifestState {
     store: ManifestStore,
@@ -1617,6 +1630,7 @@ pub use verify_audit::{RefcountAudit, RefcountRepair};
 mod volume;
 
 pub use commit::DeferredOutcomeHandle;
+pub use commit::{RcAsyncStats, rc_async_enabled, set_rc_async_enabled};
 pub use l2p::{ReadBatchStats, read_batch_enabled, read_batch_stats, set_read_batch_enabled};
 pub use snapshot::{DropReport, RestoreReport, SnapshotView};
 
@@ -1626,6 +1640,10 @@ pub use volume::DropVolumeReport;
 
 impl Drop for Db {
     fn drop(&mut self) {
+        // rc-async stages of commits that already returned still sit on the
+        // RC lanes, which are joined only when the fields drop below; let them
+        // land (and release their BFG slot shares) before the BFG threads stop.
+        self.rc_async.wait_all();
         // Stop the L2P streaming writeback worker FIRST. It holds
         // `Arc<PageStore>` + iterates `volumes`, both of which are
         // about to drop below; joining the thread here makes sure no

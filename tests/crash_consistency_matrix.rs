@@ -11,6 +11,7 @@
 //! the mapping, +1 for the entry), and orphan reclaim deletes entries.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use onyx_metadb::paged::format::LEAF_VALUE_SIZE;
 use onyx_metadb::testing::faults::{FaultAction, FaultController, FaultPoint};
@@ -72,6 +73,17 @@ fn cfg(dir: &std::path::Path, threads: bool, condense_k: u64) -> Config {
     }
     cfg.dedup_cuckoo_buckets = 512;
     cfg
+}
+
+/// rc-async: overwrites return before their refcount stages (dedup-hit
+/// commits stay synchronous). The freed PBAs the sink receives are not part of
+/// the metadb state under test.
+fn arm(db: Arc<Db>, rc_async: bool) -> Arc<Db> {
+    if rc_async {
+        db.set_rc_async_override(Some(true));
+        db.set_rc_freed_sink(Arc::new(|_| {}));
+    }
+    db
 }
 
 /// Apply `ops` random mutations to `db` and `model`.
@@ -155,14 +167,16 @@ const FAULTS: &[FaultPoint] = &[
     FaultPoint::RcCondensePostManifestBeforeFree,
 ];
 
-fn matrix(threads: bool, condense_k: u64, seed: u64) -> Vec<FaultPoint> {
+fn matrix(threads: bool, condense_k: u64, seed: u64, rc_async: bool) -> Vec<FaultPoint> {
     let dir = TempDir::new().unwrap();
     let mut rng = Lcg(seed);
     let mut next_pba: Pba = 1000;
     let mut faults = FaultController::new();
-    let mut db =
+    let mut db = arm(
         Db::create_with_config_and_faults(cfg(dir.path(), threads, condense_k), faults.clone())
-            .unwrap();
+            .unwrap(),
+        rc_async,
+    );
     let mut durable = Model::default();
     let mut live = Model::default();
     let mut fired: Vec<FaultPoint> = Vec::new();
@@ -197,11 +211,16 @@ fn matrix(threads: bool, condense_k: u64, seed: u64) -> Vec<FaultPoint> {
         if !fired.contains(&point) {
             fired.push(point);
         }
-        let ctx = format!("round {round} crash at {point:?} (threads={threads}, k={condense_k})");
+        let ctx = format!(
+            "round {round} crash at {point:?} (threads={threads}, k={condense_k}, rc_async={rc_async})"
+        );
         drop(db);
         faults = FaultController::new();
-        db = Db::open_with_config_and_faults(cfg(dir.path(), threads, condense_k), faults.clone())
-            .unwrap();
+        db = arm(
+            Db::open_with_config_and_faults(cfg(dir.path(), threads, condense_k), faults.clone())
+                .unwrap(),
+            rc_async,
+        );
         check_reopened(&db, &[&durable, &live], &ctx);
         let reopened = read_state(&db);
         durable = reopened.clone();
@@ -209,6 +228,10 @@ fn matrix(threads: bool, condense_k: u64, seed: u64) -> Vec<FaultPoint> {
     }
     // Plain crash (drop without a flush) on top.
     run_ops(&db, &mut live, &mut rng, &mut next_pba, 30);
+    if rc_async {
+        let stats = db.rc_async_stats();
+        assert!(stats.commits > 0 && stats.failures == 0, "{stats:?}");
+    }
     drop(db);
     let db = Db::open_with_config(cfg(dir.path(), threads, condense_k)).unwrap();
     check_reopened(&db, &[&durable], "final drop without flush");
@@ -232,17 +255,27 @@ const COMMON: &[FaultPoint] = &[
 
 #[test]
 fn crash_matrix_threads_off() {
-    assert_fired(&matrix(false, 0, 0x1111), COMMON);
+    assert_fired(&matrix(false, 0, 0x1111, false), COMMON);
 }
 
 #[test]
 fn crash_matrix_threads_on() {
-    assert_fired(&matrix(true, 0, 0x2222), COMMON);
+    assert_fired(&matrix(true, 0, 0x2222, false), COMMON);
+}
+
+#[test]
+fn crash_matrix_threads_off_rc_async() {
+    assert_fired(&matrix(false, 0, 0x1112, true), COMMON);
+}
+
+#[test]
+fn crash_matrix_threads_on_rc_async() {
+    assert_fired(&matrix(true, 0, 0x2223, true), COMMON);
 }
 
 #[test]
 fn crash_matrix_delta_run_appends() {
-    let fired = matrix(true, 1_000, 0x3333);
+    let fired = matrix(true, 1_000, 0x3333, false);
     assert_fired(&fired, COMMON);
     assert_fired(
         &fired,
@@ -255,7 +288,29 @@ fn crash_matrix_delta_run_appends() {
 
 #[test]
 fn crash_matrix_delta_run_condense_every_cycle() {
-    let fired = matrix(true, 1, 0x4444);
+    condense_every_cycle(0x4444, false);
+}
+
+#[test]
+fn crash_matrix_delta_run_condense_every_cycle_rc_async() {
+    condense_every_cycle(0x4445, true);
+}
+
+#[test]
+fn crash_matrix_delta_run_appends_rc_async() {
+    let fired = matrix(true, 1_000, 0x3334, true);
+    assert_fired(&fired, COMMON);
+    assert_fired(
+        &fired,
+        &[
+            FaultPoint::RcDeltaRunPostSegWriteBeforeManifest,
+            FaultPoint::RcDeltaRunPostManifestBeforeFree,
+        ],
+    );
+}
+
+fn condense_every_cycle(seed: u64, rc_async: bool) {
+    let fired = matrix(true, 1, seed, rc_async);
     assert_fired(&fired, COMMON);
     assert_fired(
         &fired,
@@ -274,13 +329,24 @@ fn crash_matrix_delta_run_condense_every_cycle() {
 /// their deltas.
 #[test]
 fn reopen_after_each_fault_keeps_the_ledger_exact() {
+    reopen_after_each_fault(false);
+}
+
+#[test]
+fn reopen_after_each_fault_keeps_the_ledger_exact_rc_async() {
+    reopen_after_each_fault(true);
+}
+
+fn reopen_after_each_fault(rc_async: bool) {
     for (fi, &point) in FAULTS.iter().enumerate() {
         let dir = TempDir::new().unwrap();
         let mut rng = Lcg(0x5555 + fi as u64);
         let mut next_pba: Pba = 1000;
         let faults = FaultController::new();
-        let db =
-            Db::create_with_config_and_faults(cfg(dir.path(), true, 1_000), faults.clone()).unwrap();
+        let db = arm(
+            Db::create_with_config_and_faults(cfg(dir.path(), true, 1_000), faults.clone()).unwrap(),
+            rc_async,
+        );
         let mut live = Model::default();
         run_ops(&db, &mut live, &mut rng, &mut next_pba, 40);
         db.flush().unwrap();
@@ -288,7 +354,10 @@ fn reopen_after_each_fault_keeps_the_ledger_exact() {
         faults.install(point, 1, FaultAction::Error);
         let _ = db.flush();
         drop(db);
-        let db = Db::open_with_config(cfg(dir.path(), true, 1_000)).unwrap();
+        let db = arm(
+            Db::open_with_config(cfg(dir.path(), true, 1_000)).unwrap(),
+            rc_async,
+        );
         let mut live = read_state(&db);
         for step in 0..4 {
             run_ops(&db, &mut live, &mut rng, &mut next_pba, 30);

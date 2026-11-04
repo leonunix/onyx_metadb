@@ -331,6 +331,10 @@ impl Db {
             lineage_gc_emit_freepbas: cfg.lineage_gc_emit_freepbas,
             lineage_gc_drop_dedup_shared: cfg.lineage_gc_drop_dedup_shared,
             freed_pbas_sink: Mutex::new(None),
+            rc_freed_sink: Mutex::new(None),
+            rc_async: Arc::new(crate::db::commit::RcAsyncTracker::new(
+                crate::db::rc_async_enabled(),
+            )),
             deferred_outcomes,
             commit_deferred_outcomes_enabled: cfg.commit_deferred_outcomes_enabled,
             wal_async_commits_enabled: cfg.wal_async_commits_enabled,
@@ -1322,6 +1326,10 @@ impl Db {
             lineage_gc_emit_freepbas: cfg.lineage_gc_emit_freepbas,
             lineage_gc_drop_dedup_shared: cfg.lineage_gc_drop_dedup_shared,
             freed_pbas_sink: Mutex::new(None),
+            rc_freed_sink: Mutex::new(None),
+            rc_async: Arc::new(crate::db::commit::RcAsyncTracker::new(
+                crate::db::rc_async_enabled(),
+            )),
             deferred_outcomes,
             commit_deferred_outcomes_enabled: cfg.commit_deferred_outcomes_enabled,
             wal_async_commits_enabled: cfg.wal_async_commits_enabled,

@@ -3,8 +3,35 @@ use super::*;
 impl Db {
     // -------- refcount + dedup ops --------------------------------------
 
+    /// Refcount reads see every commit that returned before the call: an
+    /// rc-async commit's stages may still be on the RC lanes after it
+    /// returned (onyx's discard path reads rc right after its delete commit).
+    fn wait_returned_rc_stages(&self) -> Result<()> {
+        self.rc_async.wait_registered()
+    }
+
+    /// `multi_get_refcount` without waiting for returned commits' rc-async
+    /// stages, for prefilters whose answer is re-proved later in LSN order
+    /// (the dedup-hit guard re-reads rc at its RC slot's head).
+    fn multi_get_refcount_unsynced(&self, pbas: &[Pba]) -> Result<Vec<u32>> {
+        let shard_count = self.refcount_shards.len();
+        let mut out: Vec<u32> = vec![0; pbas.len()];
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); shard_count];
+        for (idx, pba) in pbas.iter().enumerate() {
+            buckets[self.refcount_shard_for(*pba)].push(idx);
+        }
+        for (sid, idxs) in buckets.into_iter().enumerate() {
+            let shard = &self.refcount_shards[sid];
+            for idx in idxs {
+                out[idx] = shard.rc.get(pbas[idx])?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Return the current refcount for `pba`, or 0 if no entry exists.
     pub fn get_refcount(&self, pba: Pba) -> Result<u32> {
+        self.wait_returned_rc_stages()?;
         let sid = self.refcount_shard_for(pba);
         self.refcount_shards[sid].rc.get(pba)
     }
@@ -17,6 +44,7 @@ impl Db {
         if pbas.is_empty() {
             return Ok(Vec::new());
         }
+        self.wait_returned_rc_stages()?;
         let shard_count = self.refcount_shards.len();
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); shard_count];
         for (idx, pba) in pbas.iter().enumerate() {
@@ -50,6 +78,7 @@ impl Db {
         if pbas.is_empty() {
             return Ok(Vec::new());
         }
+        self.wait_returned_rc_stages()?;
         let shard_count = self.refcount_shards.len();
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); shard_count];
         for (idx, pba) in pbas.iter().enumerate() {
@@ -202,7 +231,10 @@ impl Db {
         let hashes: Vec<Hash8> = entries.iter().map(|(hash, _)| *hash).collect();
         let forward = self.multi_get_dedup(&hashes)?;
         let pbas: Vec<Pba> = entries.iter().map(|(_, value)| value.head_pba()).collect();
-        let refcounts = self.multi_get_refcount(&pbas)?;
+        // A stale rc only demotes or admits a candidate; the guarded remap
+        // decides at its RC slot's head. Waiting for rc-async stages here would
+        // tie every dedup hit back to the RC lanes' backlog.
+        let refcounts = self.multi_get_refcount_unsynced(&pbas)?;
 
         Ok(entries
             .iter()

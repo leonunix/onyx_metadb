@@ -192,11 +192,41 @@ impl<'a> WriteReservation<'a> {
 
 impl Drop for ReadGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.gate.state.lock();
+        self.gate.leave_read();
+    }
+}
+
+impl ApplyGate {
+    fn leave_read(&self) {
+        let mut state = self.state.lock();
         state.readers = state.readers.saturating_sub(1);
         if state.readers == 0 {
-            self.gate.cv.notify_all();
+            self.cv.notify_all();
         }
+    }
+
+    /// One more read hold that outlives `guard`. A commit whose refcount
+    /// stages finish on an apply lane after it returned keeps the apply phase
+    /// open this way, so every `write()` taker (checkpoint publish, snapshot,
+    /// drop) still observes either none or all of that commit's effects.
+    /// Taken while `guard` is held, so no writer can be active.
+    pub fn share_read(self: &std::sync::Arc<Self>, guard: &ReadGuard<'_>) -> SharedReadGuard {
+        debug_assert!(std::ptr::eq(guard.gate, std::sync::Arc::as_ptr(self)));
+        let mut state = self.state.lock();
+        debug_assert!(state.readers > 0 && !state.writer_active);
+        state.readers += 1;
+        SharedReadGuard { gate: self.clone() }
+    }
+}
+
+/// Owned read hold from [`ApplyGate::share_read`].
+pub struct SharedReadGuard {
+    gate: std::sync::Arc<ApplyGate>,
+}
+
+impl Drop for SharedReadGuard {
+    fn drop(&mut self) {
+        self.gate.leave_read();
     }
 }
 

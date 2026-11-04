@@ -149,6 +149,7 @@ impl Db {
         for lane in self.dedup_maintenance_lanes.iter() {
             lane.wait_for_drain();
         }
+        let _ = self.rc_async.wait_registered();
     }
 
     /// Sum of every shard's `last_flushed_lsn`'s minimum. WAL prune /
@@ -552,6 +553,18 @@ impl Db {
         kind: crate::metrics::FlushKind,
         trace: &mut SyncCycleTrace,
     ) -> Result<()> {
+        // A failed or skipped rc-async stage belongs to a commit that already
+        // returned success, so its L2P is applied without its refcount. LV2
+        // replay cannot restore that delta (the replayed remap sees prev ==
+        // new), so no checkpoint may publish past it: fail the cycle before
+        // anything moves and let the restart replay from the last good one.
+        // A Syncing BFG cannot hide one: a stage's failure is recorded before
+        // it releases its BFG share.
+        if let Some(msg) = self.rc_async.error() {
+            return Err(MetaDbError::Corruption(format!(
+                "checkpoint refused: an async refcount stage failed ({msg})"
+            )));
+        }
         // BFG gate-shrink (final): the SAMPLE phase
         // runs gateless. The serialisation it used to get from
         // `apply_gate.write()` is now provided by:
@@ -1746,6 +1759,7 @@ impl Db {
         let gate_started = std::time::Instant::now();
         let apply_guard = self.apply_gate.write();
         self.metrics.record_flush_gate_wait(gate_started.elapsed());
+        self.rc_async.latch(crate::db::rc_async_enabled());
         let gate_hold_started = std::time::Instant::now();
         macro_rules! release_apply_guard {
             () => {{

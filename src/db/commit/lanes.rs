@@ -20,6 +20,13 @@ pub(super) fn rc_shard_for_routing(
     routing.shard_for_pba(pba, num_shards)
 }
 
+/// What the commit thread holds across its RC stages. An rc-async commit hands
+/// shares of both to the stages instead of waiting for them.
+pub(super) struct RcAsyncHolds<'a> {
+    pub(super) bfg: &'a crate::bfg::BfgGuard<'a>,
+    pub(super) gate: &'a crate::apply_gate::ReadGuard<'a>,
+}
+
 #[cfg(test)]
 pub(super) fn rc_shard_of_pba(pba: Pba, num_shards: usize) -> usize {
     rc_shard_for_routing(
@@ -433,6 +440,7 @@ impl Db {
         lsn: Lsn,
         op_count: usize,
         mut plan: QueuedLanePlan,
+        holds: Option<RcAsyncHolds<'_>>,
     ) -> Result<(Vec<ApplyOutcome>, LanedApplyTiming)> {
         let mut timing = LanedApplyTiming::default();
         let mut outcomes: Vec<Option<ApplyOutcome>> = (0..op_count).map(|_| None).collect();
@@ -489,6 +497,11 @@ impl Db {
         if let Some(err) = first_error {
             self.poison_commit_waiters(&err);
             return Err(err);
+        }
+        if let Some(holds) = holds
+            && let Some(sink) = self.rc_async_sink_for(&plan, &outcomes)
+        {
+            return self.dispatch_rc_async(lsn, plan, outcomes, timing, holds, sink);
         }
 
         // BFG this commit is stamped to. The rc/dedup `rc.stage(bfg, …)`
@@ -752,6 +765,117 @@ impl Db {
             outcomes
                 .into_iter()
                 .map(|o| o.expect("every op index filled by exactly one lane"))
+                .collect(),
+            timing,
+        ))
+    }
+
+    /// The rc-freed sink when this commit may return before its RC stages:
+    /// the switch is on, there is a sink to report freed PBAs to, and nothing
+    /// inside the commit reads the stages' results — dedup ops (their
+    /// coordinator runs after this commit's RC work and stages RC outside the
+    /// lanes) and standalone refcount ops (their outcome is the stage result).
+    fn rc_async_sink_for(
+        &self,
+        plan: &QueuedLanePlan,
+        outcomes: &[Option<ApplyOutcome>],
+    ) -> Option<RcFreedSink> {
+        if !self.rc_async.enabled() {
+            return None;
+        }
+        let eligible = plan.dedup_buckets.iter().all(Vec::is_empty)
+            && !plan.dedup_rc_enqueued.iter().any(|touched| *touched)
+            && plan
+                .rc_buckets
+                .iter()
+                .flatten()
+                .all(|action| !action.standalone_refcount)
+            && outcomes.iter().all(Option::is_some);
+        let sink = if eligible {
+            self.rc_freed_sink.lock().clone()
+        } else {
+            None
+        };
+        if sink.is_none() {
+            self.rc_async.note_sync_fallback();
+        }
+        sink
+    }
+
+    /// Arm this commit's reserved RC slots and return without waiting for
+    /// them. The slots keep their LSN position on every RC lane, so lane order
+    /// and the guard waits of later commits are unchanged.
+    fn dispatch_rc_async(
+        &self,
+        lsn: Lsn,
+        mut plan: QueuedLanePlan,
+        outcomes: Vec<Option<ApplyOutcome>>,
+        mut timing: LanedApplyTiming,
+        holds: RcAsyncHolds<'_>,
+        sink: RcFreedSink,
+    ) -> Result<(Vec<ApplyOutcome>, LanedApplyTiming)> {
+        let bfg = plan.bfg;
+        let rc_enqueue_started = std::time::Instant::now();
+        let commit = rc_async::RcAsyncCommit::register(
+            self.rc_async.clone(),
+            lsn,
+            self.bfg.share_inflight(holds.bfg),
+            self.apply_gate.share_read(holds.gate),
+        );
+        for sid in 0..plan.rc_buckets.len() {
+            let actions = std::mem::take(&mut plan.rc_buckets[sid]);
+            let Some(mut reservation) = plan.rc_reservations[sid].take() else {
+                if actions.is_empty() {
+                    continue;
+                }
+                let err = MetaDbError::Corruption(format!(
+                    "RC shard {sid} produced actions without an LSN reservation"
+                ));
+                self.poison_commit_waiters(&err);
+                return Err(err);
+            };
+            if actions.is_empty() {
+                reservation.release();
+                continue;
+            }
+            let task = rc_async::RcAsyncTask::new(commit.clone(), self.commit_poisoned.clone());
+            let rc = self.refcount_shards[sid].rc.clone();
+            let metrics = self.metrics.clone();
+            let commit_poisoned = self.commit_poisoned.clone();
+            let sink = sink.clone();
+            reservation.set(Box::new(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if commit_poisoned.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(MetaDbError::Corruption(format!(
+                            "commit pipeline poisoned before RC lane {sid} applied LSN {lsn}"
+                        )));
+                    }
+                    Self::apply_refcount_bucket_to_tree(rc, metrics, actions, lsn, bfg)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(MetaDbError::Corruption(format!(
+                        "persistent refcount lane {sid} panicked while applying LSN {lsn}"
+                    )))
+                });
+                match result {
+                    Ok(result) => {
+                        if !result.freed_values.is_empty() {
+                            task.note_freed(result.freed_values.len());
+                            sink(result.freed_values);
+                        }
+                        task.complete();
+                    }
+                    Err(err) => task.fail(&err),
+                }
+            }));
+            reservation.release();
+        }
+        drop(commit);
+        timing.rc_enqueue = rc_enqueue_started.elapsed();
+        Ok((
+            outcomes
+                .into_iter()
+                .map(|o| o.expect("rc-async eligibility checked every outcome"))
                 .collect(),
             timing,
         ))

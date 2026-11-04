@@ -34,6 +34,7 @@ fn push_rc_install(
         standalone_refcount: false,
         remap_freed_candidate: false,
         range_op,
+        freed_value: new_value,
     });
     if let Some(old) = prev.filter(|p| p.0[27] & 0x02 == 0) {
         rc_actions.push(RcApplyAction {
@@ -43,6 +44,7 @@ fn push_rc_install(
             standalone_refcount: false,
             remap_freed_candidate: surface,
             range_op,
+            freed_value: old,
         });
     }
 }
@@ -63,6 +65,7 @@ fn push_rc_delete(rc_actions: &mut Vec<RcApplyAction>, op_idx: usize, prev: Opti
             standalone_refcount: false,
             remap_freed_candidate: false,
             range_op: false,
+            freed_value: old,
         });
     }
 }

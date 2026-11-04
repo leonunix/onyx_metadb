@@ -1937,3 +1937,5 @@ fn commit_ops_deferred_remap_range_round_trip() {
         other => panic!("expected L2pRemapRange outcome, got {other:?}"),
     }
 }
+
+mod rc_async;

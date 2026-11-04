@@ -65,6 +65,7 @@ impl Db {
                     result
                         .remap_freed
                         .push((action.op_idx, pba, action.range_op));
+                    result.freed_values.push((pba, action.freed_value));
                 }
             }
             return Ok(result);
@@ -141,6 +142,7 @@ impl Db {
                         result
                             .remap_freed
                             .push((action.op_idx, action.pba, action.range_op));
+                        result.freed_values.push((action.pba, action.freed_value));
                     }
                 }
                 continue;
@@ -171,6 +173,7 @@ impl Db {
                         result
                             .remap_freed
                             .push((action.op_idx, action.pba, action.range_op));
+                        result.freed_values.push((action.pba, action.freed_value));
                     }
                 } else if action.standalone_refcount {
                     result.refcount_outcomes.push((action.op_idx, new));
