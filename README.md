@@ -125,6 +125,10 @@ let leaf = onyx_metadb::leaf_unit_stats();             // in_place_reuses / comp
 // multi_get: probe the L2P buffer once per slot per shard batch (default on; flips live)
 onyx_metadb::set_read_batch_enabled(false);            // per-LBA probe, up to 3 slot locks each
 let rb = onyx_metadb::read_batch_stats();              // batched / scalar shard batches
+
+// Checkpoint: seal the L2P shards' dirty pages on the checkpoint pool (default off; flips live)
+onyx_metadb::set_parallel_seal_enabled(true);          // one shard after another when off
+let runs = onyx_metadb::parallel_seal_runs();          // checkpoints whose seal ran on the pool
 ```
 
 ## Layout

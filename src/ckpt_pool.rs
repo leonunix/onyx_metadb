@@ -36,7 +36,7 @@
 //! whole thread budget is a measured quantity. Every entry point here goes
 //! through our own `ThreadPool`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Runtime arm switch. `true` is the shipped behaviour.
 ///
@@ -58,6 +58,39 @@ pub fn checkpoint_pool_enabled() -> bool {
 /// started on.
 pub fn set_checkpoint_pool_enabled(enabled: bool) {
     POOL_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Seal the L2P shards' dirty pages on the pool instead of one shard after
+/// another on the sync thread. Default OFF: an explicit A/B until the box run
+/// lands.
+///
+/// The seal (a clone + CRC per dirty page) was the IO phase's only serial
+/// stage: onyx pure write 2026-10-19 measured 1.27 s of a 6.2 s checkpoint for
+/// ~196k dirty L2P pages, with the checkpoints running back to back — and a
+/// checkpoint is the only thing that releases LV2 ring space, so its length is
+/// the pure-write ceiling. Every shard's seal reads only its own immutable
+/// snapshot, so shards are independent; results are collected in input order
+/// on both paths. Read per checkpoint, so it flips inside one process.
+static PARALLEL_SEAL: AtomicBool = AtomicBool::new(false);
+/// Checkpoints whose seal ran on the pool — the switch's self-proof.
+static PARALLEL_SEAL_RUNS: AtomicU64 = AtomicU64::new(0);
+
+pub fn parallel_seal_enabled() -> bool {
+    PARALLEL_SEAL.load(Ordering::Relaxed)
+}
+
+/// Flip the parallel seal on a running engine (onyx IPC `metadb-parallel-seal`).
+/// Safe at any moment: it selects how the NEXT checkpoint's seal runs.
+pub fn set_parallel_seal_enabled(enabled: bool) {
+    PARALLEL_SEAL.store(enabled, Ordering::Relaxed);
+}
+
+pub fn parallel_seal_runs() -> u64 {
+    PARALLEL_SEAL_RUNS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_parallel_seal_run() {
+    PARALLEL_SEAL_RUNS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A metadb-owned rayon pool, sized for the widest checkpoint fan-out.

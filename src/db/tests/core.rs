@@ -51,6 +51,46 @@ fn flush_persists_tree_state_via_manifest() {
     }
 }
 
+/// `ckpt_pool::parallel_seal_enabled`: a checkpoint whose L2P shards are
+/// sealed on the pool must persist exactly what the serial seal does. Eight
+/// shards and 32 leaves of data so the parallel path engages (it needs two or
+/// more selected shards); three overwrite rounds so later checkpoints COW
+/// leaves an earlier one already wrote.
+#[test]
+fn parallel_seal_checkpoint_round_trips_across_reopen() {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::ckpt_pool::set_parallel_seal_enabled(self.0);
+        }
+    }
+    let _restore = Restore(crate::ckpt_pool::parallel_seal_enabled());
+    crate::ckpt_pool::set_parallel_seal_enabled(true);
+    let runs_before = crate::ckpt_pool::parallel_seal_runs();
+    // ≤ 4 distinct values per 128-LBA leaf (see the test above).
+    let value = |round: u8, lba: u64| v(((lba / 32) as u8).wrapping_add(round.wrapping_mul(17)));
+    let dir = TempDir::new().unwrap();
+    {
+        let mut cfg = Config::new(dir.path());
+        cfg.shards_per_partition = 8;
+        let db = Db::create_with_config(cfg).unwrap();
+        for round in 0u8..3 {
+            for lba in 0u64..4096 {
+                db.insert(0, lba, value(round, lba)).unwrap();
+            }
+            db.flush().unwrap();
+        }
+    }
+    assert!(
+        crate::ckpt_pool::parallel_seal_runs() > runs_before,
+        "the parallel seal never engaged"
+    );
+    let db = Db::open(dir.path()).unwrap();
+    for lba in 0u64..4096 {
+        assert_eq!(db.get(0, lba).unwrap(), Some(value(2, lba)), "lba {lba}");
+    }
+}
+
 #[test]
 fn buffer_applied_watermark_reports_only_committed_manifest_frontier() {
     let dir = TempDir::new().unwrap();

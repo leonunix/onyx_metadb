@@ -1308,6 +1308,11 @@ impl Db {
         // unselected shards (no IO for them this round).
         let mut flushed_l2p: Vec<Vec<Option<crate::paged::cache::FlushedSnapshot>>> =
             Vec::with_capacity(l2p_checkpoints.len());
+        // With `ckpt_pool::parallel_seal_enabled` every selected shard is
+        // sealed on the pool up front, in this loop's order; the loop then
+        // consumes those results exactly as it consumes the serial ones, so the
+        // page order, the accounting and the error path are the same on both.
+        let mut presealed = self.preseal_l2p_checkpoints(&l2p_checkpoints);
         for checkpoints in &l2p_checkpoints {
             let mut flushed: Vec<Option<crate::paged::cache::FlushedSnapshot>> =
                 Vec::with_capacity(checkpoints.len());
@@ -1315,15 +1320,27 @@ impl Db {
                 match checkpoint_opt {
                     Some(checkpoint) => {
                         let seal_started = std::time::Instant::now();
-                        match checkpoint.write_dirty_pages() {
+                        let sealed = match presealed.as_mut() {
+                            Some(results) => results
+                                .next()
+                                .expect("one presealed result per selected L2P shard"),
+                            None => checkpoint.write_dirty_pages(),
+                        };
+                        // The parallel seal records its whole phase once.
+                        let serial = presealed.is_none();
+                        match sealed {
                             Ok(pages) => {
-                                self.metrics.record_flush_io_seal(seal_started.elapsed());
+                                if serial {
+                                    self.metrics.record_flush_io_seal(seal_started.elapsed());
+                                }
                                 total_pages_written += pages.pages_count();
                                 pages.append_sealed_pages(&mut sealed_pages);
                                 flushed.push(Some(pages));
                             }
                             Err(err) => {
-                                self.metrics.record_flush_io_seal(seal_started.elapsed());
+                                if serial {
+                                    self.metrics.record_flush_io_seal(seal_started.elapsed());
+                                }
                                 let io_elapsed = io_started.elapsed();
                                 trace.io_us = micros(io_elapsed);
                                 trace.nonstream_write_pages = total_pages_written as u64;
@@ -2590,6 +2607,41 @@ impl Db {
             crate::metrics::CheckpointSyncPhase::Complete,
         );
         Ok(())
+    }
+
+    /// The parallel seal: every selected shard's `write_dirty_pages` on the
+    /// checkpoint pool, in `l2p_checkpoints` (volume, shard) order. `None`
+    /// means seal serially in the caller's loop: switch off, no pool, or fewer
+    /// than two shards to spread. A seal only reads its own shard's immutable
+    /// snapshot, so running all of them before looking at any result changes
+    /// nothing but the wall time — an error is still reported for the first
+    /// failing shard in order, after every shard was sealed.
+    fn preseal_l2p_checkpoints(
+        &self,
+        l2p_checkpoints: &[Vec<Option<crate::paged::tree::Checkpoint>>],
+    ) -> Option<std::vec::IntoIter<Result<crate::paged::cache::FlushedSnapshot>>> {
+        if !crate::ckpt_pool::parallel_seal_enabled() {
+            return None;
+        }
+        let pool = self
+            .ckpt_pool
+            .as_ref()
+            .filter(|_| crate::ckpt_pool::checkpoint_pool_enabled())?;
+        let jobs: Vec<&crate::paged::tree::Checkpoint> =
+            l2p_checkpoints.iter().flatten().flatten().collect();
+        if jobs.len() < 2 {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let results: Vec<Result<crate::paged::cache::FlushedSnapshot>> = pool.install(|| {
+            use rayon::prelude::*;
+            jobs.par_iter()
+                .map(|checkpoint| checkpoint.write_dirty_pages())
+                .collect()
+        });
+        self.metrics.record_flush_io_seal(started.elapsed());
+        crate::ckpt_pool::note_parallel_seal_run();
+        Some(results.into_iter())
     }
 
     /// Sparse-checkpoint variant of the L2P abort path: walks the
