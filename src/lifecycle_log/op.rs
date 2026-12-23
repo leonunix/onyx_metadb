@@ -34,32 +34,17 @@ const _: fn() = || {
 
 /// Tag byte that prefixes each lifecycle record body.
 pub const TAG_TAKE_SNAPSHOT: u8 = 0x01;
-pub const TAG_DROP_SNAPSHOT: u8 = 0x30;
 pub const TAG_CREATE_VOLUME: u8 = 0x40;
-pub const TAG_DROP_VOLUME: u8 = 0x41;
 pub const TAG_CLONE_VOLUME: u8 = 0x42;
 pub const TAG_PROMOTION_CHUNK: u8 = 0x44;
 pub const TAG_PROMOTION_COMPLETE: u8 = 0x45;
 pub const TAG_DISCARD: u8 = 0x50;
+pub const TAG_RELEASE_SNAPSHOT: u8 = 0x51;
 
 /// Schema version byte stamped at the head of every lifecycle segment
 /// (file offset 0 of the segment, separate from the per-record frame).
 /// Bumped on incompatible body changes the same way the WAL does it.
 pub const LIFECYCLE_BODY_SCHEMA_VERSION: u8 = 0xC0;
-
-/// Page-deadlist MERGE re-anchor target carried in a `DropSnapshot` op
-/// (crash-recovery completeness): the entity whose page-deadlist chain
-/// inherits the dropped snapshot's surviving deaths. Carried in the WAL op
-/// so the re-anchor is replayed ATOMICALLY with the snapshot's removal +
-/// the page frees — closing the window where a crash after the op was
-/// durable but before the next flush lost the (in-memory-only) merge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropMergeTarget {
-    /// The live HEAD of the source volume (dropped snapshot was youngest).
-    Head { vol_ord: VolumeOrdinal },
-    /// The next-younger surviving snapshot's chain.
-    Snapshot { id: SnapshotId },
-}
 
 /// All op variants the lifecycle journal carries. Each variant
 /// captures everything `apply` needs to redo the op idempotently —
@@ -74,31 +59,6 @@ pub enum LifecycleOp {
         vol_ord: VolumeOrdinal,
         l2p_shard_roots: Vec<PageId>,
     },
-    /// Decref every page in `pages` (already frozen at plan time) and
-    /// retire the snapshot entry. Replay-idempotent via the
-    /// `page.generation >= lsn` check in `apply_op`.
-    ///
-    /// BFG: `free_pages` is the explicit, page-rc-
-    /// INDEPENDENT free-set frozen pre-commit. `Some(set)` (non-clone
-    /// drops) ⇒ apply frees exactly `set` (the deadlist-derived set)
-    /// and the `pages` decref is page-rc bookkeeping only. `None`
-    /// (clone-involved drops, cross-volume clone sharing/clone-involved snapshot drop) ⇒ apply keeps the legacy page-rc
-    /// cascade (free at rc→0). See `apply_drop_snapshot_pages`.
-    DropSnapshot {
-        id: SnapshotId,
-        pages: Vec<PageId>,
-        pba_decrefs: Vec<Pba>,
-        free_pages: Option<Vec<PageId>>,
-        /// Page-deadlist MERGE re-anchor (crash-recovery completeness).
-        /// `Some((target, anchor))` re-anchors `target`'s page-deadlist
-        /// chain to the durable carried segment `anchor` (`NULL_PAGE` ⇒ the
-        /// carried set was empty) — applied on both the live and replay
-        /// paths so it is atomic with the snapshot removal. `None` for
-        /// clone-involved drops (no deadlist MERGE). The source volume's
-        /// HEAD-accumulator seal is committed separately (atomic with the
-        /// pre-cascade roots-refresh commit), so it is NOT carried here.
-        merge: Option<(DropMergeTarget, PageId)>,
-    },
     /// Register a fresh volume with `shard_count` empty L2P shard
     /// roots. Apply allocates per-shard paged-tree roots; the
     /// manifest-level VolumeEntry insertion is the caller's job.
@@ -106,25 +66,8 @@ pub enum LifecycleOp {
         ord: VolumeOrdinal,
         shard_count: u32,
     },
-    /// Drop volume `ord`, decref every page in `pages`. Same
-    /// idempotency protocol as `DropSnapshot`.
-    ///
-    /// BFG: `free_pages` mirrors `DropSnapshot` —
-    /// `Some(set)` (CLONE_LINEAGE drops) ⇒ free the reachability
-    /// `exclusive` set; `None` (unflagged drops) ⇒ legacy page-rc
-    /// cascade. NB the `DropVolume` recovery replay arm is a no-op
-    /// (`volumes.contains_key` is false post-commit), so `free_pages`
-    /// only drives the live path; the crash backstop stays
-    /// `reclaim_orphan_pages`.
-    DropVolume {
-        ord: VolumeOrdinal,
-        pages: Vec<PageId>,
-        free_pages: Option<Vec<PageId>>,
-    },
     /// VDO-style writable clone: create `new_ord` whose initial shard
-    /// roots are the inlined `src_shard_roots`. Inlining keeps replay
-    /// oblivious to later `DropSnapshot` records that race against
-    /// this clone.
+    /// roots are the inlined `src_shard_roots`.
     CloneVolume {
         src_ord: VolumeOrdinal,
         new_ord: VolumeOrdinal,
@@ -155,6 +98,15 @@ pub enum LifecycleOp {
         start_lba: Lba,
         count: u32,
     },
+    /// Snapshot `id`, on its way out, gives up the blocks only it still maps in
+    /// `[start, end)`. Which ones is worked out again on replay: the head's
+    /// mappings may be older then than they were, and what it still holds is
+    /// for its own overwrite to give up.
+    ReleaseSnapshot {
+        id: SnapshotId,
+        start: Lba,
+        end: Lba,
+    },
 }
 
 impl LifecycleOp {
@@ -162,13 +114,12 @@ impl LifecycleOp {
     pub fn tag(&self) -> u8 {
         match self {
             LifecycleOp::TakeSnapshot { .. } => TAG_TAKE_SNAPSHOT,
-            LifecycleOp::DropSnapshot { .. } => TAG_DROP_SNAPSHOT,
             LifecycleOp::CreateVolume { .. } => TAG_CREATE_VOLUME,
-            LifecycleOp::DropVolume { .. } => TAG_DROP_VOLUME,
             LifecycleOp::CloneVolume { .. } => TAG_CLONE_VOLUME,
             LifecycleOp::PromotionChunk { .. } => TAG_PROMOTION_CHUNK,
             LifecycleOp::PromotionComplete { .. } => TAG_PROMOTION_COMPLETE,
             LifecycleOp::Discard { .. } => TAG_DISCARD,
+            LifecycleOp::ReleaseSnapshot { .. } => TAG_RELEASE_SNAPSHOT,
         }
     }
 }
@@ -190,57 +141,9 @@ pub fn encode(op: &LifecycleOp) -> Vec<u8> {
                 out.extend_from_slice(&pid.to_le_bytes());
             }
         }
-        LifecycleOp::DropSnapshot {
-            id,
-            pages,
-            pba_decrefs,
-            free_pages,
-            merge,
-        } => {
-            out.extend_from_slice(&id.to_le_bytes());
-            put_u32(&mut out, pages.len() as u32);
-            for pid in pages {
-                out.extend_from_slice(&pid.to_le_bytes());
-            }
-            put_u32(&mut out, pba_decrefs.len() as u32);
-            for pba in pba_decrefs {
-                out.extend_from_slice(&pba.to_le_bytes());
-            }
-            put_opt_u64_vec(&mut out, free_pages.as_deref());
-            // merge: presence byte, then target tag + key + anchor.
-            match merge {
-                Some((target, anchor)) => {
-                    out.push(1);
-                    match target {
-                        DropMergeTarget::Head { vol_ord } => {
-                            out.push(0);
-                            out.extend_from_slice(&vol_ord.to_le_bytes());
-                        }
-                        DropMergeTarget::Snapshot { id } => {
-                            out.push(1);
-                            out.extend_from_slice(&id.to_le_bytes());
-                        }
-                    }
-                    out.extend_from_slice(&anchor.to_le_bytes());
-                }
-                None => out.push(0),
-            }
-        }
         LifecycleOp::CreateVolume { ord, shard_count } => {
             out.extend_from_slice(&ord.to_le_bytes());
             out.extend_from_slice(&shard_count.to_le_bytes());
-        }
-        LifecycleOp::DropVolume {
-            ord,
-            pages,
-            free_pages,
-        } => {
-            out.extend_from_slice(&ord.to_le_bytes());
-            put_u32(&mut out, pages.len() as u32);
-            for pid in pages {
-                out.extend_from_slice(&pid.to_le_bytes());
-            }
-            put_opt_u64_vec(&mut out, free_pages.as_deref());
         }
         LifecycleOp::CloneVolume {
             src_ord,
@@ -286,6 +189,11 @@ pub fn encode(op: &LifecycleOp) -> Vec<u8> {
             out.extend_from_slice(&start_lba.to_le_bytes());
             out.extend_from_slice(&count.to_le_bytes());
         }
+        LifecycleOp::ReleaseSnapshot { id, start, end } => {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&start.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+        }
     }
     out
 }
@@ -295,16 +203,6 @@ pub fn encode(op: &LifecycleOp) -> Vec<u8> {
 /// bodies. Recovery surfaces these as fatal if they appear before the
 /// final segment's last record, or as a torn-tail truncation if at the
 /// final position (mirrors the WAL convention).
-///
-/// ⚠ Body-format change (BFG + the deadlist crash-recovery fix):
-/// `DropSnapshot`/`DropVolume` gained a trailing `free_pages` Option, and
-/// `DropSnapshot` additionally gained a trailing `merge` Option. The decode is
-/// sequential + `is_at_end`-strict, so an OLDER drop record (missing a trailing
-/// presence byte) fails CLOSED here (`opt_u64_vec`/`u8` short-reads →
-/// `Corruption`) — never a silent misparse. An existing metadb must therefore
-/// be rebuilt fresh across the upgrade (the soak blkdiscards). The unused
-/// `LIFECYCLE_BODY_SCHEMA_VERSION` would gate this gracefully if it were ever
-/// wired; the campaign uses fresh-rebuild instead.
 pub fn decode(body: &[u8]) -> Result<LifecycleOp> {
     let mut c = Cursor::new(body);
     let tag = c.u8()?;
@@ -314,40 +212,9 @@ pub fn decode(body: &[u8]) -> Result<LifecycleOp> {
             vol_ord: c.u16()?,
             l2p_shard_roots: c.u64_vec()?,
         },
-        TAG_DROP_SNAPSHOT => LifecycleOp::DropSnapshot {
-            id: c.u64()?,
-            pages: c.u64_vec()?,
-            pba_decrefs: c.u64_vec()?,
-            free_pages: c.opt_u64_vec()?,
-            merge: match c.u8()? {
-                0 => None,
-                1 => {
-                    let target = match c.u8()? {
-                        0 => DropMergeTarget::Head { vol_ord: c.u16()? },
-                        1 => DropMergeTarget::Snapshot { id: c.u64()? },
-                        other => {
-                            return Err(MetaDbError::Corruption(format!(
-                                "DropSnapshot: bad merge target tag {other}"
-                            )));
-                        }
-                    };
-                    Some((target, c.u64()?))
-                }
-                other => {
-                    return Err(MetaDbError::Corruption(format!(
-                        "DropSnapshot: bad merge presence byte {other}"
-                    )));
-                }
-            },
-        },
         TAG_CREATE_VOLUME => LifecycleOp::CreateVolume {
             ord: c.u16()?,
             shard_count: c.u32()?,
-        },
-        TAG_DROP_VOLUME => LifecycleOp::DropVolume {
-            ord: c.u16()?,
-            pages: c.u64_vec()?,
-            free_pages: c.opt_u64_vec()?,
         },
         TAG_CLONE_VOLUME => LifecycleOp::CloneVolume {
             src_ord: c.u16()?,
@@ -379,6 +246,11 @@ pub fn decode(body: &[u8]) -> Result<LifecycleOp> {
             start_lba: c.u64()?,
             count: c.u32()?,
         },
+        TAG_RELEASE_SNAPSHOT => LifecycleOp::ReleaseSnapshot {
+            id: c.u64()?,
+            start: c.u64()?,
+            end: c.u64()?,
+        },
         other => {
             return Err(MetaDbError::Corruption(format!(
                 "lifecycle op: unknown tag 0x{other:02x}"
@@ -396,22 +268,6 @@ pub fn decode(body: &[u8]) -> Result<LifecycleOp> {
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
-}
-
-/// Encode an `Option<&[u64]>` as a presence byte (0/1) followed by a
-/// length-prefixed u64 vec when present (mirrors the `next_cursor`
-/// Option pattern). `None` is a single `0` byte.
-fn put_opt_u64_vec(out: &mut Vec<u8>, v: Option<&[u64]>) {
-    match v {
-        Some(items) => {
-            out.push(1);
-            put_u32(out, items.len() as u32);
-            for x in items {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        None => out.push(0),
-    }
 }
 
 struct Cursor<'a> {
@@ -463,14 +319,5 @@ impl<'a> Cursor<'a> {
             out.push(self.u64()?);
         }
         Ok(out)
-    }
-    fn opt_u64_vec(&mut self) -> Result<Option<Vec<u64>>> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.u64_vec()?)),
-            other => Err(MetaDbError::Corruption(format!(
-                "lifecycle op: bad Option<vec> presence byte {other}"
-            ))),
-        }
     }
 }

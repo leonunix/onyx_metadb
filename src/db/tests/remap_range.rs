@@ -945,10 +945,9 @@ fn drop_snapshot_keeps_pba_rc_for_dedup_multi_lba_share() {
 }
 
 #[test]
-fn drop_snapshot_pages_commit_atomically_via_wal_without_pba_decref() {
-    // DropSnapshot still releases metadata pages through the
-    // lifecycle WAL, but ignores PBA decrefs because global PBA rc is not
-    // a per-live-LBA counter.
+fn drop_snapshot_is_durable_without_pba_decref() {
+    // DropSnapshot releases metadata pages, but ignores PBA decrefs because
+    // global PBA rc is not a per-live-LBA counter.
     let dir = TempDir::new().unwrap();
     {
         let db = Db::create(dir.path()).unwrap();
@@ -959,10 +958,8 @@ fn drop_snapshot_pages_commit_atomically_via_wal_without_pba_decref() {
         assert_eq!(db.get_refcount(100).unwrap(), 1);
         db.drop_snapshot(snap).unwrap();
         assert_eq!(db.get_refcount(100).unwrap(), 1);
-        // Close without a flush — the drop is only in the WAL.
     }
     let db = Db::open(dir.path()).unwrap();
-    // Replay must not run a per-LBA pba_decref.
     assert_eq!(db.get_refcount(100).unwrap(), 1);
     // rc(200) stays at whatever the legacy apply_l2p_remap
     // assigned during replay (may be 0 or 1 depending on prev state);

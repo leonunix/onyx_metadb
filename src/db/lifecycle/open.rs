@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use super::snapshot_release::{mappings_only_in_snapshot, stage_snapshot_release};
 use super::*;
 use crate::lifecycle_log::{JournalDevice, LifecycleWriter, RingJournal};
 use crate::page_store::PageDevice;
@@ -18,6 +21,9 @@ enum MetaBacking {
         journal_device: Arc<dyn JournalDevice>,
     },
 }
+
+/// Threads of the index-page warmup at open, at most one per L2P shard.
+const WARMUP_THREADS: usize = 16;
 
 impl MetaBacking {
     fn is_device(&self) -> bool {
@@ -219,6 +225,7 @@ impl Db {
             dead_list_tail_pid: crate::types::NULL_PAGE,
             parent_vol_ord: None,
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: None,
             page_dead_list_head_pid: crate::types::NULL_PAGE,
             page_dead_list_tail_pid: crate::types::NULL_PAGE,
@@ -321,6 +328,9 @@ impl Db {
             dispatch_state: Mutex::new(DispatchState::default()),
             dispatch_cvar: Condvar::new(),
             snapshot_views: RwLock::new(()),
+            lifecycle_op_lock: Mutex::new(()),
+            inline_sync: Mutex::new(()),
+            pending_drop: Mutex::new(None),
             drop_gate: RwLock::new(()),
             snap_info_cache: Mutex::new(BTreeMap::new()),
             max_volumes: cfg.max_volumes,
@@ -386,6 +396,7 @@ impl Db {
             l2p_prefold: Mutex::new(None),
             buffer_applied_watermark: AtomicU64::new(0),
             lifecycle_applied_watermark: AtomicU64::new(0),
+            lifecycle_replay: Mutex::default(),
             lifecycle_journal,
             pending_sync_tasks: Mutex::new(Vec::new()),
         };
@@ -591,7 +602,14 @@ impl Db {
             )));
         }
 
-        let next_gen = manifest.checkpoint_lsn.max(1) + 1;
+        // Above every page the trees hold, not just above `checkpoint_lsn`, the
+        // minimum over all shards, which one idle shard keeps far below the
+        // others: a snapshot taken before a shard folds again gets this as its
+        // `capture_watermark`, and pages born above that are not kept for it.
+        // Not higher either: it would claim pages of the next op, which is LSN 1
+        // on a database without a commit.
+        let durable_lsn = manifest.checkpoint_lsn.max(manifest.max_durable_seq());
+        let next_gen = durable_lsn + 1;
 
         // commit 8: open every volume recorded in the manifest.
         // Earlier versions of the manifest (v3/v4/v5) are not readable —
@@ -628,6 +646,7 @@ impl Db {
                     entry.dead_list_tail_pid,
                     entry.parent_vol_ord,
                     entry.branched_at_lsn,
+                    entry.source_snapshot,
                     entry.promotion_cursor,
                     entry.page_dead_list_head_pid,
                     entry.page_dead_list_tail_pid,
@@ -866,7 +885,6 @@ impl Db {
         // + 1` — the Open BFG the new BfgStateMachine will be
         // constructed with below.
         let replay_open_bfg = manifest.checkpoint_bfg + 1;
-        let mut replayed_drop = false;
         let mut mutated_volumes = false;
 
         // Buffer-as-sole-journal lifecycle replay: replay any uncovered
@@ -884,10 +902,9 @@ impl Db {
         // generation (else the stage-time replay-skip drops them). Numbering
         // from `checkpoint_lsn + 1` — the min durable_seq, 0 in buffer mode
         // while active shards sit far above it — did all three. Replay
-        // idempotency no longer leans on low LSNs: a dropped snapshot's pages
-        // are recognised by their Free type (`harvest_and_free`), a discard
-        // rescans the live L2P.
-        let mut last_applied = manifest.checkpoint_lsn.max(manifest.max_durable_seq());
+        // idempotency no longer leans on low LSNs: a discard rescans the live
+        // L2P.
+        let mut last_applied = durable_lsn;
         // Highest LSN any durable page generation can carry: every shard's
         // durable_seq, not just their min (`checkpoint_lsn`, the replay floor).
         // Captured before the post-replay refresh below rewrites them.
@@ -925,13 +942,9 @@ impl Db {
             )?;
             lifecycle_max_seq = outcome.max_seq;
             last_applied = last_applied.saturating_add(outcome.lsns_consumed);
-            lifecycle_replayed_anything =
-                outcome.lsns_consumed > 0 || outcome.replayed_drop_snapshot;
+            lifecycle_replayed_anything = outcome.lsns_consumed > 0;
             if outcome.mutated_volumes {
                 mutated_volumes = true;
-            }
-            if outcome.replayed_drop_snapshot {
-                replayed_drop = true;
             }
         }
 
@@ -992,11 +1005,7 @@ impl Db {
         // v27 (S3): a persist reopen with un-condensed segments MUST force entry
         // into this block even if nothing else replayed, else the emptied
         // directory heads never commit.
-        if replayed_drop
-            || mutated_volumes
-            || lifecycle_replayed_anything
-            || condense_on_open_needed
-        {
+        if mutated_volumes || lifecycle_replayed_anything || condense_on_open_needed {
             let sorted: Vec<Arc<Volume>> = {
                 let mut v: Vec<Arc<Volume>> = volumes.values().cloned().collect();
                 v.sort_by_key(|vol| vol.ord);
@@ -1127,7 +1136,7 @@ impl Db {
                 }
             }
 
-            // Open-path counterpart of `Db::reclaim_freed_pages`: no
+            // Open-path counterpart of `Db::reclaim_freed_pages_budget`: no
             // readers can be pinned yet, so every deferred entry queued
             // by the checkpoint above is reclaimable in one pass. Done
             // before `verify::reclaim_orphan_pages` so the orphan walk
@@ -1136,13 +1145,16 @@ impl Db {
         }
 
         if cfg.reclaim_orphans_on_open {
-            // Reclaim orphan pages AFTER replay + post-replay commit:
-            // WAL-replayed DropSnapshot ops have already mutated
-            // `manifest.snapshots` and freed snapshot-exclusive tree
-            // pages, so the walk now sees the post-replay manifest
-            // instead of a stale snapshot list that would try to
-            // traverse already-freed pages.
+            // Reclaim orphan pages AFTER replay + post-replay commit, so the
+            // walk sees the post-replay manifest.
             let reclaim_generation = last_applied.max(manifest.checkpoint_lsn).max(1) + 1;
+            // Replay may have left the trees with pages they reserved and did not
+            // use, which no manifest names either.
+            for shard in volumes.values().flat_map(|volume| &volume.shards) {
+                let mut tree = shard.tree.write();
+                tree.release_unused_allocations(reclaim_generation)?;
+            }
+            page_store.try_reclaim()?;
             verify::reclaim_orphan_pages(&page_store, &manifest, reclaim_generation)?;
 
             // Drain everything verify + post-replay commits queued. No
@@ -1161,19 +1173,26 @@ impl Db {
             );
         }
 
-        // Warm the pinned index-page set across every volume. Walks
-        // each shard's tree once; stops at the first pin refusal so a
-        // small `cfg.index_pin_bytes` does not end up scattered across
-        // disjoint subtrees. Runs after WAL replay so the index shape
-        // is final for this open — no subsequent COW needs to update
-        // the pinned set during bootstrap.
+        // Warm the pinned index-page set across every volume, shards in
+        // parallel. Runs after WAL replay so the index shape is final for this
+        // open: no later COW has to update the pinned set during bootstrap.
         if cfg.index_pin_bytes > 0 {
-            for volume in volumes.values() {
-                for shard in &volume.shards {
-                    let mut tree = shard.tree.write();
-                    tree.warmup_index_pages()?;
-                }
-            }
+            let started = std::time::Instant::now();
+            let shards: Vec<_> = volumes.values().flat_map(|v| v.shards.iter()).collect();
+            let pinned = AtomicU64::new(0);
+            let over_budget = AtomicBool::new(false);
+            crate::par::for_each_index(WARMUP_THREADS, shards.len(), |i| {
+                let stats = shards[i].tree.write().warmup_index_pages()?;
+                pinned.fetch_add(stats.pages_pinned, Ordering::Relaxed);
+                over_budget.fetch_or(stats.skipped_budget, Ordering::Relaxed);
+                Ok(())
+            })?;
+            tracing::info!(
+                pages = pinned.into_inner(),
+                over_budget = over_budget.into_inner(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "metadb L2P index warmup complete"
+            );
         }
 
         // A large, explicitly provisioned metadata cache should not start
@@ -1321,6 +1340,9 @@ impl Db {
             dispatch_state: Mutex::new(DispatchState::default()),
             dispatch_cvar: Condvar::new(),
             snapshot_views: RwLock::new(()),
+            lifecycle_op_lock: Mutex::new(()),
+            inline_sync: Mutex::new(()),
+            pending_drop: Mutex::new(None),
             drop_gate: RwLock::new(()),
             snap_info_cache: Mutex::new(BTreeMap::new()),
             max_volumes: cfg.max_volumes,
@@ -1388,6 +1410,7 @@ impl Db {
             // checkpoint stamps a monotonic `lifecycle_replay_seq`
             // rather than regressing it to 0.
             lifecycle_applied_watermark: AtomicU64::new(lifecycle_max_seq),
+            lifecycle_replay: Mutex::default(),
             lifecycle_journal,
             pending_sync_tasks: Mutex::new(Vec::new()),
         };
@@ -1541,22 +1564,18 @@ struct LifecycleReplayOutcome {
     /// Callers advance `last_applied` by this much before creating the
     /// new WAL so its `next_lsn` does not collide with these LSNs.
     lsns_consumed: u64,
-    /// True if at least one CreateVolume / DropVolume / CloneVolume
+    /// True if at least one CreateVolume / CloneVolume
     /// record was applied — caller folds this into the
     /// `mutated_volumes` flag that gates the post-replay flush.
     mutated_volumes: bool,
-    /// True if at least one DropSnapshot record was applied — caller
-    /// folds this into the `replayed_drop` flag (same gate as the WAL
-    /// replay arm).
-    replayed_drop_snapshot: bool,
 }
 
 /// lifecycle replay: replay every lifecycle-log record above
 /// `manifest.lifecycle_replay_seq` against the post-WAL-replay
 /// in-memory state. Mirrors the per-op dispatch in the WAL-replay
 /// closure for the variants that have migrated to the lifecycle
-/// journal in lifecycle journal split (CreateVolume / DropVolume / CloneVolume /
-/// DropSnapshot / PromotionChunk / PromotionComplete).
+/// journal in lifecycle journal split (CreateVolume / CloneVolume / Discard /
+/// PromotionChunk / PromotionComplete).
 ///
 /// LSN assignment: each record gets `starting_lsn + i + 1` (`i` = its
 /// position in the seq-ordered iteration). The original apply
@@ -1590,11 +1609,32 @@ fn replay_lifecycle_journal_into(
         max_seq: from_seq,
         lsns_consumed: 0,
         mutated_volumes: false,
-        replayed_drop_snapshot: false,
     };
     // The per-record apply is backend-agnostic; only the driver (segment-file
-    // walk vs block-ring scan) differs. `&mut apply` (an `&mut FnMut`) is itself
-    // `FnMut`, so the same closure feeds either driver.
+    // walk vs block-ring scan) differs.
+    let drive = |visit: &mut dyn FnMut(LifecycleRecord) -> Result<()>| match backing {
+        MetaBacking::File => {
+            LifecycleJournal::replay(&lifecycle_log_dir(root_path), from_seq, visit).map(|_| ())
+        }
+        MetaBacking::Device { journal_device, .. } => {
+            RingJournal::replay(journal_device, ring_head, from_seq, visit).map(|_| ())
+        }
+    };
+    if manifest.snapshots.iter().any(|s| s.released_below > 0) {
+        // A manifest takes `released_below` as it is when it is committed, which
+        // can be ahead of the refcounts it covers. Back to where the records
+        // below start from, or a discard among them would take the snapshot's
+        // reference away before the release does it again.
+        drive(&mut |rec| {
+            if let lifecycle_op::LifecycleOp::ReleaseSnapshot { id, start, .. } =
+                lifecycle_op::decode(&rec.body)?
+                && let Some(snapshot) = manifest.snapshots.iter_mut().find(|s| s.id == id)
+            {
+                snapshot.released_below = snapshot.released_below.min(start);
+            }
+            Ok(())
+        })?;
+    }
     let mut apply = |rec: LifecycleRecord| -> Result<()> {
         if rec.seq <= from_seq {
             // The driver already filters at this threshold; the defensive check
@@ -1628,14 +1668,7 @@ fn replay_lifecycle_journal_into(
         outcome.max_seq = outcome.max_seq.max(rec.seq);
         Ok(())
     };
-    match backing {
-        MetaBacking::File => {
-            LifecycleJournal::replay(&lifecycle_log_dir(root_path), from_seq, &mut apply)?;
-        }
-        MetaBacking::Device { journal_device, .. } => {
-            RingJournal::replay(journal_device, ring_head, from_seq, &mut apply)?;
-        }
-    }
+    drive(&mut apply)?;
     Ok(outcome)
 }
 
@@ -1688,6 +1721,7 @@ fn apply_lifecycle_record_replay(
                     dead_list_tail_pid: crate::types::NULL_PAGE,
                     parent_vol_ord: None,
                     branched_at_lsn: 0,
+                    source_snapshot: None,
                     promotion_cursor: None,
                     page_dead_list_head_pid: crate::types::NULL_PAGE,
                     page_dead_list_tail_pid: crate::types::NULL_PAGE,
@@ -1701,23 +1735,6 @@ fn apply_lifecycle_record_replay(
             manifest.next_volume_ord = manifest
                 .next_volume_ord
                 .max(ord.checked_add(1).unwrap_or(u16::MAX));
-        }
-        LifecycleOp::DropVolume {
-            ord,
-            pages,
-            free_pages,
-        } => {
-            // NB: this arm is normally a no-op on replay — `drop_volume`
-            // commits the volume-removed manifest BEFORE the WAL submit, so
-            // `volumes.contains_key(ord)` is false here and the crash backstop
-            // is `reclaim_orphan_pages`. The free-set `free_pages` only ever drives
-            // the live path; it is threaded through for completeness.
-            if volumes.contains_key(ord) {
-                apply_drop_volume(page_store, lsn, pages, free_pages.as_deref())?;
-                volumes.remove(ord);
-                manifest.volumes.retain(|v| v.ord != *ord);
-                outcome.mutated_volumes = true;
-            }
         }
         LifecycleOp::CloneVolume {
             src_ord,
@@ -1763,6 +1780,7 @@ fn apply_lifecycle_record_replay(
                         crate::types::NULL_PAGE,
                         Some(*src_ord),
                         branched_at_lsn,
+                        Some(*src_snap_id),
                         None,
                         crate::types::NULL_PAGE,
                         crate::types::NULL_PAGE,
@@ -1787,6 +1805,7 @@ fn apply_lifecycle_record_replay(
                     dead_list_tail_pid: crate::types::NULL_PAGE,
                     parent_vol_ord: Some(*src_ord),
                     branched_at_lsn,
+                    source_snapshot: Some(*src_snap_id),
                     promotion_cursor: None,
                     page_dead_list_head_pid: crate::types::NULL_PAGE,
                     page_dead_list_tail_pid: crate::types::NULL_PAGE,
@@ -1795,63 +1814,17 @@ fn apply_lifecycle_record_replay(
                     promoted_log_head_pid: crate::types::NULL_PAGE,
                     promoted_log_tail_pid: crate::types::NULL_PAGE,
                 });
+                if let Some(source) = volumes.get(src_ord) {
+                    source.mark_clone_source();
+                }
+                for source in manifest.volumes.iter_mut().filter(|v| v.ord == *src_ord) {
+                    source.flags |= crate::manifest::VOLUME_FLAG_CLONE_SOURCE;
+                }
                 outcome.mutated_volumes = true;
             }
             manifest.next_volume_ord = manifest
                 .next_volume_ord
                 .max(new_ord.checked_add(1).unwrap_or(u16::MAX));
-        }
-        LifecycleOp::DropSnapshot {
-            id,
-            pages,
-            pba_decrefs,
-            free_pages,
-            merge,
-        } => {
-            // Drive the same page-free + per-pba decref the live
-            // `Db::drop_snapshot` path uses. Page generations + the page-rc
-            // `stage` replay-skip gate idempotency across re-applies. free-set:
-            // `free_pages` carries the frozen authoritative free-set (Some
-            // for non-clone drops, None for clone-involved); the apply core
-            // honours it exactly as on the live path.
-            apply_drop_snapshot_pages_and_decrefs(
-                page_store,
-                refcount_shards,
-                lsn,
-                pages,
-                pba_decrefs,
-                free_pages.as_deref(),
-            )?;
-            // Crash-recovery completeness (merge-reanchor): re-apply the page-deadlist
-            // MERGE re-anchor from the op ATOMICALLY with the snapshot removal
-            // below — mirrors the live `drop_snapshot`. The carried segment is
-            // durable (synced before the op). Head → bump the source volume's
-            // HEAD anchors (+ its manifest entry; the post-replay
-            // `refresh_manifest_entries` also folds the atomics); Snapshot →
-            // set the inheritor snapshot's tail. (accumulator-seal's accumulator seal rode
-            // the pre-WAL commit, so it is already durable.)
-            if let Some((target, anchor)) = merge {
-                use std::sync::atomic::Ordering;
-                match target {
-                    crate::lifecycle_log::DropMergeTarget::Head { vol_ord } => {
-                        if let Some(v) = volumes.get(vol_ord) {
-                            v.page_dead_list_head_pid.store(*anchor, Ordering::Release);
-                            v.page_dead_list_tail_pid.store(*anchor, Ordering::Release);
-                        }
-                        if let Some(e) = manifest.volumes.iter_mut().find(|e| e.ord == *vol_ord) {
-                            e.page_dead_list_head_pid = *anchor;
-                            e.page_dead_list_tail_pid = *anchor;
-                        }
-                    }
-                    crate::lifecycle_log::DropMergeTarget::Snapshot { id: sid } => {
-                        if let Some(sn) = manifest.snapshots.iter_mut().find(|s| s.id == *sid) {
-                            sn.page_dead_list_tail_pid = *anchor;
-                        }
-                    }
-                }
-            }
-            manifest.snapshots.retain(|s| s.id != *id);
-            outcome.replayed_drop_snapshot = true;
         }
         LifecycleOp::PromotionChunk {
             vol_ord,
@@ -1906,18 +1879,8 @@ fn apply_lifecycle_record_replay(
             })?;
             let captured = scan_l2p_range(volume, *start_lba, end)?;
             if !captured.is_empty() {
-                let snap_lookup = |vol: VolumeOrdinal| -> Vec<SnapInfo> {
-                    manifest
-                        .snapshots
-                        .iter()
-                        .filter(|s| s.vol_ord == vol)
-                        .map(|s| SnapInfo {
-                            created_lsn: s.created_lsn,
-                            capture_watermark: s.capture_watermark,
-                            l2p_shard_roots: s.l2p_shard_roots.clone(),
-                        })
-                        .collect()
-                };
+                let source = rc_authoritative.then(|| volume.source_snapshot()).flatten();
+                let pins = SnapInfo::of_volume(&manifest.snapshots, *vol_ord, source);
                 apply_l2p_range_delete(
                     volumes,
                     refcount_shards,
@@ -1925,10 +1888,42 @@ fn apply_lifecycle_record_replay(
                     replay_open_bfg,
                     *vol_ord,
                     &captured,
-                    &snap_lookup(*vol_ord),
+                    &pins,
                     rc_authoritative,
                 )?;
             }
+        }
+        LifecycleOp::ReleaseSnapshot { id, start, end } => {
+            let vol_ord = manifest
+                .find_snapshot(*id)
+                .ok_or_else(|| {
+                    MetaDbError::Corruption(format!("lifecycle replay: release of snapshot {id}"))
+                })?
+                .vol_ord;
+            let volume = volumes.get(&vol_ord).ok_or_else(|| {
+                MetaDbError::Corruption(format!(
+                    "lifecycle replay: snapshot {id} of unknown volume ord {vol_ord}"
+                ))
+            })?;
+            // Nothing is buffered in front of the trees yet. The freed blocks
+            // go to nobody: the client rebuilds its free space from what is
+            // still referenced.
+            let released = mappings_only_in_snapshot(
+                volume,
+                &manifest.snapshots,
+                *id,
+                page_cache,
+                &(*start..*end),
+                |_| HashMap::new(),
+            )?;
+            stage_snapshot_release(
+                refcount_shards,
+                replay_open_bfg,
+                lsn,
+                released,
+                &mut FreedMappings::new(),
+            )?;
+            manifest.release_snapshot_below(*id, *end)?;
         }
         // `take_snapshot` is manifest-only: the snapshot-root incref folds
         // inside the take's own BFG sync cycle, atomic with the manifest commit,

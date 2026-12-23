@@ -11,21 +11,18 @@ impl PageStore {
         high_water: u64,
         free_list: Vec<PageId>,
     ) -> Self {
-        let free_list_pages = free_list.len();
-        let free_bitmap = build_free_bitmap(high_water, &free_list);
+        let free = FreePages::new(high_water, free_list);
+        let free_list_pages = free.len();
         Self {
             path,
             device,
-            inner: Mutex::new(Inner {
-                high_water,
-                free_list,
-                free_bitmap,
-            }),
+            inner: Mutex::new(Inner { high_water, free }),
             high_water_pages: AtomicU64::new(high_water),
             free_list_pages: AtomicUsize::new(free_list_pages),
             deferred_free_pages: AtomicUsize::new(0),
             epoch: Arc::new(EpochManager::new()),
             deferred_free: Mutex::new(BTreeMap::new()),
+            parked: Mutex::default(),
             publish_io_barrier: RwLock::new(()),
             metrics: OnceLock::new(),
         }
@@ -170,19 +167,11 @@ impl PageStore {
     /// double-allocate a page the live dedup index still points at (the file
     /// path is immune because EOF covers those pages).
     pub fn rebuild_free_list_bounded(&self, frontier: u64) -> Result<()> {
-        use std::sync::atomic::Ordering;
         let capacity = self.device.len_pages()?;
         let scan_to = frontier.min(capacity);
         let (high_water, free_list) =
             scan_free_list(self.device.as_ref(), FIRST_DATA_PAGE, scan_to)?;
-        let free_list_len = free_list.len();
-        let free_bitmap = build_free_bitmap(high_water, &free_list);
-        let mut inner = self.inner.lock();
-        inner.high_water = high_water;
-        inner.free_list = free_list;
-        inner.free_bitmap = free_bitmap;
-        self.high_water_pages.store(high_water, Ordering::Relaxed);
-        self.free_list_pages.store(free_list_len, Ordering::Relaxed);
+        self.install_free_list(high_water, free_list);
         Ok(())
     }
 

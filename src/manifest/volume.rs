@@ -13,6 +13,11 @@ pub const VOLUME_FLAG_DROP_PENDING: u8 = 0x01;
 /// `clone_birth_lsn` capture threshold.
 pub const VOLUME_FLAG_CLONE_LINEAGE: u8 = 0x02;
 
+/// Sticky "a snapshot of this volume was cloned" flag, set by `clone_volume`
+/// on the source and never cleared. Only volumes with this flag or
+/// [`VOLUME_FLAG_CLONE_LINEAGE`] can share L2P pages with another volume.
+pub const VOLUME_FLAG_CLONE_SOURCE: u8 = 0x04;
+
 /// Sentinel for `VolumeEntry::promotion_cursor` meaning "no promotion
 /// walker active for this volume" — used both for top-level volumes that
 /// have no parent to promote from and for clones whose background
@@ -61,6 +66,9 @@ pub struct VolumeEntry {
     /// of the parent's history that the clone shares; `0` when there is
     /// no parent.
     pub branched_at_lsn: Lsn,
+    /// The snapshot this volume was cloned from. `branched_at_lsn` does not
+    /// name it: snapshots with no commit in between share their `created_lsn`.
+    pub source_snapshot: Option<SnapshotId>,
     /// Background promotion walker progress. `Some(lba)` while the
     /// walker is mid-flight (records the next LBA in the clone's L2P
     /// it intends to visit); `None` when no walker is active for this
@@ -112,6 +120,8 @@ pub struct VolumeEntry {
 /// `page_live_list_head_pid` (8) + `page_live_list_tail_pid` (8).
 /// v20 grew it by another 16 B for the promoted-PBA log anchors:
 /// `promoted_log_head_pid` (8) + `promoted_log_tail_pid` (8).
+/// `source_snapshot` (8) came with leaf format v6, which no older database
+/// opens under, hence without a body version of its own.
 pub const VOLUME_ENTRY_FIXED_SIZE: usize = 2 /* ord */
     + 4 /* shard_count */
     + 8 /* created_lsn */
@@ -128,7 +138,8 @@ pub const VOLUME_ENTRY_FIXED_SIZE: usize = 2 /* ord */
     + 8 /* page_live_list_head_pid (v19) */
     + 8 /* page_live_list_tail_pid (v19) */
     + 8 /* promoted_log_head_pid (v20) */
-    + 8 /* promoted_log_tail_pid (v20) */;
+    + 8 /* promoted_log_tail_pid (v20) */
+    + 8 /* source_snapshot (0 = None) */;
 
 /// Inline-encoded byte length of a volume entry with the given shard count.
 ///
@@ -198,6 +209,8 @@ pub fn encode_volume_entry_inline(
     // v20: promoted-PBA log anchors.
     buf[*off + 84..*off + 92].copy_from_slice(&entry.promoted_log_head_pid.to_le_bytes());
     buf[*off + 92..*off + 100].copy_from_slice(&entry.promoted_log_tail_pid.to_le_bytes());
+    buf[*off + 100..*off + 108]
+        .copy_from_slice(&entry.source_snapshot.unwrap_or(0).to_le_bytes());
     *off += VOLUME_ENTRY_FIXED_SIZE;
     for root in entry.l2p_shard_roots.iter().copied() {
         buf[*off..*off + 8].copy_from_slice(&root.to_le_bytes());
@@ -286,6 +299,9 @@ pub fn decode_volume_entry_inline(
     } else {
         (crate::types::NULL_PAGE, crate::types::NULL_PAGE)
     };
+    // Snapshot ids start at 1.
+    let source_snapshot = u64::from_le_bytes(buf[*off + 100..*off + 108].try_into().unwrap());
+    let source_snapshot = (source_snapshot != 0).then_some(source_snapshot);
     *off += VOLUME_ENTRY_FIXED_SIZE;
     let needed_roots = shard_count as usize * size_of::<PageId>();
     if buf.len() < *off + needed_roots {
@@ -331,6 +347,7 @@ pub fn decode_volume_entry_inline(
         dead_list_tail_pid,
         parent_vol_ord,
         branched_at_lsn,
+        source_snapshot,
         promotion_cursor,
         page_dead_list_head_pid,
         page_dead_list_tail_pid,

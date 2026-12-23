@@ -22,8 +22,9 @@
 //!
 //! All IO — chain read, new-segment build, sync — happens OUTSIDE any gate.
 //! The re-anchor takes `apply_gate.write()`, which `flush_with_gate` also
-//! holds for its livelist-tail store + manifest commit and which
-//! `drop_volume` holds across its whole cascade, so condense excludes both.
+//! holds for its livelist-tail store + manifest commit, so condense excludes
+//! both that and the publication of a `drop_volume`, which happens in there
+//! and only if the chains are still the ones the drop was planned with.
 //! Under the gate it re-reads the tail atomic and BAILS if a flush appended
 //! since the read (the condensed segment would be missing those records). A
 //! missing manifest entry => `drop_volume` raced and removed the clone =>

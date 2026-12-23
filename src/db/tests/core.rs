@@ -483,8 +483,6 @@ fn drop_snapshot_reclaims_uniquely_owned_pages() {
 
     let report = db.drop_snapshot(s).unwrap().unwrap();
     assert!(report.pages_freed > 0);
-    assert_eq!(report.freed_leaf_values.len(), 1000);
-    assert!(report.freed_leaf_values.iter().all(|val| *val == v(1)));
     for i in 0u64..1000 {
         assert_eq!(db.get(0, i).unwrap(), Some(v(2)));
     }
@@ -1134,8 +1132,6 @@ fn b2_buffer_drop_snapshot_with_buffer_overwrites() {
     drop(view);
     let report = db.drop_snapshot(s).unwrap().unwrap();
     assert!(report.pages_freed > 0);
-    assert_eq!(report.freed_leaf_values.len(), 1000);
-    assert!(report.freed_leaf_values.iter().all(|val| *val == v(1)));
     for i in 0u64..1000 {
         assert_eq!(db.get(0, i).unwrap(), Some(v(2)));
     }

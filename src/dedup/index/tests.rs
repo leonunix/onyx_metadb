@@ -663,3 +663,96 @@ fn growing_checkpoint_deletes_from_both_tables() {
 fn slot_index_wraps_the_bfg_ring() {
     assert_eq!(slot_of(BFG_SIZE as u64 + 2), 2);
 }
+
+/// The threaded walk returns exactly the logical index `iter` returns: more
+/// data pages than one walk batch, mid-resize (a NEW value must hide the OLD
+/// table's copy of the same hash), and with staged puts and deletes on top.
+#[test]
+fn for_each_parallel_visits_exactly_what_iter_returns() {
+    let dir = TempDir::new().unwrap();
+    let ps = Arc::new(PageStore::create(dir.path().join("pages")).unwrap());
+    let pc = Arc::new(PageCache::new(ps.clone(), 16 << 20));
+    let idx = DedupIndex::create(ps, pc, 20_000, 16, 1, 2, 4).unwrap();
+    let hash = |n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+    let check = |what: &str| {
+        let want: HashMap<Hash8, DedupValue> = idx.iter().unwrap().into_iter().collect();
+        for threads in [1, 6] {
+            let got = parking_lot::Mutex::new(HashMap::new());
+            idx.for_each_parallel(threads, |hash, value| {
+                assert_eq!(got.lock().insert(hash, value), None, "{what}: visited twice");
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got.into_inner(), want, "{what}, {threads} threads");
+        }
+        want.len()
+    };
+    assert_eq!(check("empty"), 0);
+    for n in 0..5_000 {
+        idx.put(hash(n), dv(1), 1).unwrap();
+    }
+    assert_eq!(check("one table"), 5_000);
+    begin_grow(&idx, 40_000, 3, 4).unwrap();
+    for n in 4_900..5_100 {
+        idx.put(hash(n), dv(2), 2).unwrap();
+    }
+    assert_eq!(check("growing"), 5_100);
+    idx.stage_put(1, hash(0), dv(3), 10).unwrap();
+    idx.stage_delete(1, &hash(1), 11).unwrap();
+    idx.stage_put(1, hash(9_999), dv(4), 12).unwrap();
+    assert_eq!(check("staged"), 5_100);
+}
+
+/// A lap over the steps shows every checkpointed entry once; what was staged
+/// since shows up after the next checkpoint.
+#[test]
+fn lap_steps_visit_the_checkpointed_table_once() {
+    let dir = TempDir::new().unwrap();
+    let ps = Arc::new(PageStore::create(dir.path().join("pages")).unwrap());
+    let pc = Arc::new(PageCache::new(ps.clone(), 16 << 20));
+    let idx = DedupIndex::create(ps, pc, 20_000, 16, 1, 2, 4).unwrap();
+    let hash = |n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+    let lap = || {
+        let mut seen = HashMap::new();
+        for step in 0..idx.lap_steps() {
+            idx.visit_lap_step(step, |hash, value| {
+                assert_eq!(seen.insert(hash, value), None, "visited twice");
+            })
+            .unwrap();
+        }
+        seen
+    };
+    assert!(idx.lap_steps() > 1, "more pages than one step");
+    for n in 0..5_000 {
+        idx.stage_put(1, hash(n), dv(1), n).unwrap();
+    }
+    assert!(lap().is_empty());
+    checkpoint(&idx, 1);
+    let published: HashMap<_, _> = idx.iter().unwrap().into_iter().collect();
+    assert_eq!(published.len(), 5_000);
+    assert_eq!(lap(), published);
+    idx.stage_put(2, hash(0), dv(2), 6_000).unwrap();
+    idx.stage_delete(2, &hash(1), 6_001).unwrap();
+    assert_eq!(lap(), published);
+    checkpoint(&idx, 2);
+    assert_eq!(lap(), idx.iter().unwrap().into_iter().collect());
+}
+
+#[test]
+fn has_room_stops_before_the_table_starts_dropping_puts() {
+    let (_dir, idx) = make_index();
+    let slots = idx.bucket_count() * ENTRIES_PER_BUCKET as u64;
+    let mut stored = 0u64;
+    while idx.has_room() {
+        idx.stage_put(1, stored.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes(), dv(1), stored)
+            .unwrap();
+        stored += 1;
+    }
+    assert!((slots * 4 / 5..slots).contains(&stored), "{stored} of {slots}");
+    checkpoint(&idx, 1);
+    assert_eq!(idx.recount().unwrap(), stored, "none dropped");
+    assert!(!idx.has_room());
+    idx.stage_delete(2, &0u64.to_be_bytes(), stored).unwrap();
+    checkpoint(&idx, 2);
+    assert!(idx.has_room());
+}

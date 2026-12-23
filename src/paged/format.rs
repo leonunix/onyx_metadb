@@ -400,6 +400,7 @@ pub fn leaf_set(page: &mut Page, i: usize, v: &L2pValue) -> Result<Option<L2pVal
     };
 
     let (unit, entry) = leaf_compact::decompose_value(&v.0);
+    leaf_compact::check_encodable(&unit)?;
 
     // Two ways to fail and need to compact:
     //   (a) unit dict is full → `find_or_append_unit` returns None
@@ -778,6 +779,94 @@ mod tests {
         let decoded = |slot| L2pValue(crate::paged::leaf_compact::payload_decode_at(&payload, slot));
         assert_eq!(decoded(4), new);
         assert_eq!(decoded(3), old.with_seq(new.seq() - SPAN));
+    }
+
+    /// 48 TiB of 4 KiB blocks: the PBA range of a data device well above the
+    /// 2^32 blocks a v5 leaf could span.
+    const PBAS_48_TIB: u64 = 48 << 28;
+
+    /// Random overwrites scatter one leaf's LBAs over the whole data device.
+    /// With 128 single-block units spread over 48 TiB, inserted in an order
+    /// that moves the leaf's base both ways, every value must read back
+    /// exactly — a v5 leaf failed on the first pair 2^32 blocks apart.
+    #[test]
+    fn leaf_holds_units_scattered_over_a_48_tib_device() {
+        let mut p = mk_leaf();
+        let mut want = [None; LEAF_ENTRY_COUNT];
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..4u64 {
+            for i in 0..LEAF_ENTRY_COUNT {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let slot = (i * 37 + round as usize) % LEAF_ENTRY_COUNT;
+                let lsn = 1 + round * 128 + i as u64;
+                let val = unit_val((x >> 16) % PBAS_48_TIB, 1, 0, lsn, lsn);
+                assert_eq!(leaf_set(&mut p, slot, &val).unwrap(), want[slot]);
+                want[slot] = Some(val);
+            }
+        }
+        for (slot, want) in want.iter().enumerate() {
+            assert_eq!(leaf_value_at(&p, slot).unwrap(), *want, "slot {slot}");
+        }
+        let pbas = want.iter().map(|v| v.unwrap().0[..8].try_into().unwrap());
+        let pbas: Vec<u64> = pbas.map(u64::from_be_bytes).collect();
+        let span = pbas.iter().max().unwrap() - pbas.iter().min().unwrap();
+        assert!(span > 2 * u32::MAX as u64, "the test must exceed the v5 span: {span}");
+    }
+
+    /// The whole-leaf encoder agrees with `leaf_set` on such a leaf.
+    #[test]
+    fn leaf_encode_holds_wide_pba_and_birth_spans() {
+        let mut bitmap = [0u8; LEAF_BITMAP_BYTES];
+        let mut values = [[0u8; LEAF_VALUE_SIZE]; LEAF_ENTRY_COUNT];
+        let a = unit_val(3, 1, 0, 9, 1);
+        let b = unit_val(PBAS_48_TIB - 1, 1, 0, 10, 1 << 36);
+        for (slot, value) in [(3usize, a), (4usize, b)] {
+            bitmap[slot / 8] |= 1 << (slot % 8);
+            values[slot] = value.0;
+        }
+        let payload = crate::paged::leaf_compact::encode(&bitmap, &values);
+        let decoded = |slot| L2pValue(crate::paged::leaf_compact::payload_decode_at(&payload, slot));
+        assert_eq!((decoded(3), decoded(4)), (a, b));
+    }
+
+    /// A leaf keeps the birth of its oldest never-rewritten unit for ever, so
+    /// the delta must outlive 2^32 LSNs; it decides snapshot pinning, so it
+    /// must stay exact (no saturation as for the seq).
+    #[test]
+    fn leaf_birth_span_past_u32_is_exact() {
+        let mut p = mk_leaf();
+        let old = unit_val(100, 1, 0, 1, 5);
+        let new = unit_val(200, 1, 0, 2, 5 + (1 << 33));
+        leaf_set(&mut p, 0, &old).unwrap();
+        leaf_set(&mut p, 1, &new).unwrap();
+        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(old));
+        assert_eq!(leaf_value_at(&p, 1).unwrap(), Some(new));
+    }
+
+    /// Past the 40-bit span the leaf still refuses (never wraps), and what it
+    /// already holds is untouched.
+    #[test]
+    fn leaf_pba_span_past_u40_is_refused_not_wrapped() {
+        let mut p = mk_leaf();
+        let near = unit_val(1, 1, 0, 1, 1);
+        leaf_set(&mut p, 0, &near).unwrap();
+        let far = unit_val(1 + (1 << 40), 1, 0, 2, 2);
+        assert!(leaf_set(&mut p, 1, &far).is_err());
+        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(near));
+    }
+
+    #[test]
+    fn leaf_refuses_an_original_size_that_is_not_whole_blocks() {
+        let mut p = mk_leaf();
+        let keep = unit_val(1, 1, 0, 1, 1);
+        leaf_set(&mut p, 0, &keep).unwrap();
+        // FLAG_ZERO exempts the value from the writer's debug assertion.
+        let mut bad = unit_val(2, 1, 0, 2, 2);
+        bad.0[13..17].copy_from_slice(&4097u32.to_be_bytes());
+        bad.0[27] = 0x02;
+        assert!(leaf_set(&mut p, 1, &bad).is_err());
+        assert_eq!(leaf_value_at(&p, 1).unwrap(), None);
+        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(keep));
     }
 
     #[test]

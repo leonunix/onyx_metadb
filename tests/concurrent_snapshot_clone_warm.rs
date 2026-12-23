@@ -16,7 +16,7 @@
 //!     L2P pages with its clone after the linking snapshot is dropped (promotion
 //!     is lite). The replacement pin is `clone_cow_pinners`. A regression there
 //!     premature-frees a page the clone still reads; `drop_volume` on the clone
-//!     runs `check_clone_livelist_shadow` INLINE and returns `Err(Corruption)`.
+//!     runs `check_clone_livelist` INLINE and returns `Err(Corruption)`.
 //!
 //! ## Concurrency contract (why the writer holds a read lock)
 //!
@@ -258,7 +258,7 @@ fn concurrent_clone_source_overwrite_stays_sound() {
                     db.promote_volume(c1).unwrap();
                 }
                 db.flush().unwrap();
-                // drop_volume on a clone runs check_clone_livelist_shadow INLINE:
+                // drop_volume on a clone runs check_clone_livelist INLINE:
                 // a premature free of a still-shared page returns Err(Corruption),
                 // which unwrap() turns into a hard test failure right here.
                 db.drop_volume(c1).unwrap().expect("clone volume must drop");

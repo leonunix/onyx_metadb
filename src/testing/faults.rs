@@ -44,6 +44,9 @@ pub enum FaultPoint {
     WalFsyncBefore,
     /// Immediately after the WAL fsync system call returns.
     WalFsyncAfter,
+    /// A lifecycle journal append passed its size/space checks and fails at
+    /// the device, so the record may or may not be durable.
+    LifecycleAppend,
     /// After the WAL submit/fsync completed for a commit but before any
     /// in-memory apply starts.
     CommitPostWalBeforeApply,
@@ -71,11 +74,14 @@ pub enum FaultPoint {
     /// manifest commit has captured it — recovery must reconstruct the
     /// volume from the replayed op.
     CreateVolumePostWalBeforeManifest,
-    /// Inside `Db::drop_volume`, after the WAL submit records the drop
-    /// but before `apply_drop_volume` has touched any page refcount.
-    /// Exercises the replay path that has to re-run the rc-dependent
-    /// page cascade from the WAL record's inlined page list.
-    DropVolumePostWalBeforeApply,
+    /// A snapshot or volume drop is planned and the merged dead list written;
+    /// nothing is published yet.
+    DropBeforePublish,
+    /// The manifest without the snapshot or volume is durable, none of its
+    /// pages is freed yet.
+    DropPublishedBeforeFree,
+    /// After each batch of pages a published drop frees.
+    DropMidFree,
     /// Mid-way through `apply_clone_volume_incref`: one shard root has
     /// been incref'd and sealed to disk, the rest have not. Exercises
     /// the generation-stamp idempotency guard on CloneVolume replay.
@@ -211,6 +217,7 @@ impl FaultPoint {
         match self {
             Self::WalFsyncBefore => "wal.fsync.before",
             Self::WalFsyncAfter => "wal.fsync.after",
+            Self::LifecycleAppend => "lifecycle.append",
             Self::CommitPostWalBeforeApply => "commit.post_wal.before_apply",
             Self::CommitPostApplyBeforeLsnBump => "commit.post_apply.before_lsn_bump",
             Self::PageWriteBefore => "page.write.before",
@@ -220,7 +227,9 @@ impl FaultPoint {
             Self::FlushPostLevelRewriteBeforeManifest => "flush.level_rewrite.before_manifest",
             Self::CowCascadeMidParentLink => "cow.cascade.mid_parent_link",
             Self::CreateVolumePostWalBeforeManifest => "create_volume.post_wal.before_manifest",
-            Self::DropVolumePostWalBeforeApply => "drop_volume.post_wal.before_apply",
+            Self::DropBeforePublish => "drop.before_publish",
+            Self::DropPublishedBeforeFree => "drop.published.before_free",
+            Self::DropMidFree => "drop.mid_free",
             Self::CloneVolumeMidIncref => "clone_volume.mid_incref",
             Self::DeadListPostSegWriteBeforeManifest => "deadlist.post_seg_write.before_manifest",
             Self::DeadListPostManifestBeforeNextFlush => "deadlist.post_manifest.before_next_flush",

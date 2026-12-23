@@ -14,9 +14,11 @@
 
 use super::{mk_db, mk_db_with_shards, v};
 use crate::Db;
+use crate::db::drop::Tree;
 use crate::db::promotion::PromotionStep;
 use crate::error::MetaDbError;
 use crate::livelist::{LiveKind, LiveRecord};
+use crate::page_set::PageSet;
 
 /// Build synthetic ALLOC `LiveRecord`s from a `(pid, birth)` set so the
 /// livelist-cross-check teeth can feed a crafted live-ALLOC set into the
@@ -185,12 +187,11 @@ fn clone_reopen_then_drop_shadow_stays_green() {
 }
 
 /// TEETH (premature): prove the premature detector actually fires. Feed
-/// `check_clone_livelist_shadow` a free-set that wrongly claims a
-/// survivor-reachable page (the source volume's live root) is freed — the
-/// independent exclusivity walk sees it reachable from the surviving root, so
-/// it is NOT C-exclusive, and the shadow must return HARD `Corruption`. A
-/// self-consistent call on the same clone (real clone-private free-set + its
-/// real live-ALLOC set) must pass.
+/// `check_exclusive_pages` a free-set that wrongly claims a survivor-reachable
+/// page (the source volume's live root) is freed — the full walk sees it
+/// reachable from the surviving root, so it must return HARD `Corruption`. The
+/// clone's real clone-private free-set (its live-ALLOC set) must pass both that
+/// and the livelist check.
 #[test]
 fn clone_drop_shadow_fires_on_premature_divergence() {
     let (_d, db) = mk_db_with_shards(1);
@@ -214,21 +215,11 @@ fn clone_drop_shadow_fires_on_premature_divergence() {
         .unwrap()
         .l2p_shard_roots[0];
     let clone_entry = m.volumes.iter().find(|e| e.ord == clone).unwrap();
-    let clone_root = clone_entry.l2p_shard_roots[0];
     let b = clone_entry.branched_at_lsn;
 
-    // Premature: src_root is reachable from the surviving src root, so a
-    // free-set claiming it (rc==1) must abort HARD (checked before the
-    // livelist cross-check, so an empty live-ALLOC set is fine).
+    // Premature: src_root is reachable from the surviving src root.
     let err = db
-        .test_check_clone_livelist_shadow(
-            clone,
-            b,
-            &[(src_root, 0, 1)],
-            &[clone_root],
-            &[src_root],
-            &[],
-        )
+        .check_exclusive_pages(Tree::Head(clone), &PageSet::from_iter([src_root]))
         .unwrap_err();
     assert!(
         matches!(err, MetaDbError::Corruption(_)),
@@ -244,10 +235,9 @@ fn clone_drop_shadow_fires_on_premature_divergence() {
         .unwrap()
         .into_iter()
         .collect();
-    let freed: Vec<(crate::types::PageId, crate::types::Lsn, u32)> =
-        la.iter().map(|&(pid, birth)| (pid, birth, 1)).collect();
-    db.test_check_clone_livelist_shadow(clone, b, &freed, &[clone_root], &[src_root], &allocs(&la))
-        .unwrap();
+    let freed: PageSet = la.iter().map(|&(pid, _)| pid).collect();
+    db.check_exclusive_pages(Tree::Head(clone), &freed).unwrap();
+    db.check_clone_livelist(clone, b, &la, allocs(&la)).unwrap();
 }
 
 /// TEETH (missing → HARD): a free-set that frees NOTHING while the clone has
@@ -269,20 +259,10 @@ fn clone_drop_shadow_fires_on_missing_completeness_hole() {
     }
     db.flush().unwrap();
 
-    let m = db.manifest();
-    let src_root = m
-        .volumes
-        .iter()
-        .find(|e| e.ord == src)
-        .unwrap()
-        .l2p_shard_roots[0];
-    let clone_entry = m.volumes.iter().find(|e| e.ord == clone).unwrap();
-    let clone_root = clone_entry.l2p_shard_roots[0];
-    let b = clone_entry.branched_at_lsn;
 
     // Empty free-set + a diverged clone with exclusive private pages → missing.
     let err = db
-        .test_check_clone_livelist_shadow(clone, b, &[], &[clone_root], &[src_root], &[])
+        .check_exclusive_pages(Tree::Head(clone), &PageSet::default())
         .unwrap_err();
     assert!(
         matches!(err, MetaDbError::Corruption(ref m) if m.contains("COMPLETENESS HOLE")),
@@ -310,14 +290,7 @@ fn clone_drop_shadow_fires_on_livelist_disagreement() {
     db.flush().unwrap();
 
     let m = db.manifest();
-    let src_root = m
-        .volumes
-        .iter()
-        .find(|e| e.ord == src)
-        .unwrap()
-        .l2p_shard_roots[0];
     let clone_entry = m.volumes.iter().find(|e| e.ord == clone).unwrap();
-    let clone_root = clone_entry.l2p_shard_roots[0];
     let b = clone_entry.branched_at_lsn;
 
     // Real, self-consistent baseline: free-set == live-ALLOC == clone-private.
@@ -330,20 +303,10 @@ fn clone_drop_shadow_fires_on_livelist_disagreement() {
         !la.is_empty(),
         "diverged clone must have clone-private pages"
     );
-    let freed: Vec<(crate::types::PageId, crate::types::Lsn, u32)> =
-        la.iter().map(|&(pid, birth)| (pid, birth, 1)).collect();
-
     // Under-log: live-ALLOC omits a page page-rc frees → HARD.
     let short: Vec<_> = la[1..].to_vec();
     let err = db
-        .test_check_clone_livelist_shadow(
-            clone,
-            b,
-            &freed,
-            &[clone_root],
-            &[src_root],
-            &allocs(&short),
-        )
+        .check_clone_livelist(clone, b, &la, allocs(&short))
         .unwrap_err();
     assert!(
         matches!(err, MetaDbError::Corruption(ref m) if m.contains("under-logged")),
@@ -356,14 +319,7 @@ fn clone_drop_shadow_fires_on_livelist_disagreement() {
     let mut over = la.clone();
     over.push((u64::MAX / 2, b + 1000));
     let err = db
-        .test_check_clone_livelist_shadow(
-            clone,
-            b,
-            &freed,
-            &[clone_root],
-            &[src_root],
-            &allocs(&over),
-        )
+        .check_clone_livelist(clone, b, &la, allocs(&over))
         .unwrap_err();
     assert!(
         matches!(err, MetaDbError::Corruption(ref m) if m.contains("over-logged")),
@@ -444,7 +400,7 @@ fn clone_churn_shadow_stress() {
     // the earlier snapshot-deadlist regressions trip on snapshot DROPS. So this test
     // NEVER drops a snapshot: a small fixed set of base volumes + base
     // snapshots lives forever; the churn only creates/writes/promotes/DROPS
-    // CLONES, whose drops run `check_clone_livelist_shadow`. The failure signal
+    // CLONES, whose drops run `check_clone_livelist`. The failure signal
     // is a false-premature abort (drop_volume → Err(Corruption) → unwrap panic)
     // or a write-then-read mismatch. The long nvme soak (with a public
     // promotion-churn op AND the snapshot-deadlist bugs fixed) is the real gate.
@@ -549,7 +505,7 @@ fn clone_churn_shadow_stress() {
                     parent.insert(c, None);
                 }
             }
-            // drop a droppable clone — runs check_clone_livelist_shadow.
+            // drop a droppable clone — runs check_clone_livelist.
             // Droppable = no live snapshot of its own + no pending-promotion
             // child clone. A false-premature shadow abort surfaces as Err.
             9 | 10 | 11 => {
@@ -801,20 +757,9 @@ fn drop_promoted_exclones_former_parent() {
     }
 }
 
-/// BFG: a CLONE drop frees the reachability `exclusive` set
-/// via `DropVolume.free_pages = Some(...)` (the flip), NOT the implicit page-rc
-/// rc→0 cascade. End-to-end durable read-back: the clone's C-exclusive pages
+/// A CLONE drop frees exactly the pages no other tree holds. End-to-end durable read-back: the clone's C-exclusive pages
 /// are freed, the surviving source keeps every shared page, and reopen + strict
-/// verify (incl. the page-rc array audit + clone-livelist) is clean — proving
-/// the flip frees exactly the right set with no leak or premature free.
-///
-/// NB the clone's exclusive pages are freed on the LIVE path; the DropVolume
-/// *replay* arm is a no-op (the volume-removed manifest commits before the WAL
-/// submit, so `volumes.contains_key` is false on reopen) and the crash backstop
-/// is `reclaim_orphan_pages`. We flush after the drop so the page-rc decref of
-/// the kept boundary pages folds durably (a no-flush volume drop leaves that
-/// decref unfolded — a pre-existing, data-safe over-count unrelated to this
-/// free-set path).
+/// verify is clean: no leak and no premature free.
 #[test]
 fn s2_drop_clone_frees_exclusive_reachability_set() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -946,8 +891,6 @@ fn teeth_still_fire_through_widened_gate() {
         .unwrap()
         .l2p_shard_roots[0];
     let clone_entry = m.volumes.iter().find(|e| e.ord == clone).unwrap();
-    let clone_root = clone_entry.l2p_shard_roots[0];
-    let b = clone_entry.branched_at_lsn;
     assert!(
         clone_entry.parent_vol_ord.is_none(),
         "must exercise a promoted ex-clone"
@@ -955,14 +898,7 @@ fn teeth_still_fire_through_widened_gate() {
 
     // Premature still fires: claim a survivor-reachable page (src root) freed.
     let err = db
-        .test_check_clone_livelist_shadow(
-            clone,
-            b,
-            &[(src_root, 0, 1)],
-            &[clone_root],
-            &[src_root],
-            &[],
-        )
+        .check_exclusive_pages(Tree::Head(clone), &PageSet::from_iter([src_root]))
         .unwrap_err();
     assert!(
         matches!(err, MetaDbError::Corruption(_)),
@@ -1324,7 +1260,7 @@ fn s2c_merge_runs_on_clone_routed_drop_keeps_chain_consistent_after_flip() {
     // recorded in a MIDDLE snapshot's chain. Drop the MIDDLE snapshot
     // clone-routed (merge must forward those deaths to S_c); then flip routing
     // and drop the OLDER snapshot non-clone — its deadlist must still account
-    // the forwarded deaths or `check_page_deadlist_shadow` fires a HARD
+    // the forwarded deaths or `check_same_pages` fires a HARD
     // `Corruption` (this shape surfaces it as PREMATURE; the dropped-forward
     // direction can also surface as a COMPLETENESS HOLE). Layout:
     //   value-i pages born < s_a (s_a pins them)
@@ -1458,41 +1394,20 @@ fn s2c_unrelated_clone_over_routes_harmless() {
     );
 }
 
-/// T9 (shim teeth): the reachability shadow fires PREMATURE when the structural
-/// free-set names a page that is actually reachable from a surviving root.
-/// Craft `after_refs` claiming the snapshot root has 0 survivor refs while the
-/// live head (no divergence) still reaches it.
+/// The full walk refuses a snapshot free-set that names a page the live head
+/// still reaches (no divergence: the head's roots are the snapshot's).
 #[test]
-fn s2c_reachability_shadow_fires_premature_on_crafted_survivor_reachable() {
-    use std::collections::BTreeMap;
+fn snapshot_drop_check_fires_premature_on_a_shared_root() {
     let (_d, db) = mk_db();
     let vv = db.create_volume().unwrap();
     for i in 0u64..8 {
         db.insert(vv, i, v(i as u8)).unwrap();
     }
-    let s = db.take_snapshot(vv).unwrap(); // no divergence: head == snapshot roots
-    let entry = s2c_snap_entry(&db, s);
-    let root0 = entry.l2p_shard_roots[0];
-
-    // Survivor roots = the (un-diverged) live head, which == the snapshot roots,
-    // so root0 IS survivor-reachable. Lie that after_refs[root0]==0 → it lands in
-    // structural_to_free but NOT in `exclusive` → PREMATURE.
-    let pages = vec![root0];
-    let mut after_refs: BTreeMap<crate::types::PageId, u32> = BTreeMap::new();
-    after_refs.insert(root0, 0);
-    let all_current_roots: Vec<crate::types::PageId> = entry.l2p_shard_roots.to_vec();
-    let other: Vec<crate::manifest::SnapshotEntry> = Vec::new();
-
+    let s = db.take_snapshot(vv).unwrap();
+    let root0 = s2c_snap_entry(&db, s).l2p_shard_roots[0];
     let err = db
-        .test_check_clone_drop_reachability_shadow(
-            s,
-            &entry,
-            &pages,
-            &after_refs,
-            &all_current_roots,
-            &other,
-        )
-        .expect_err("crafted survivor-reachable free must fire PREMATURE");
+        .check_exclusive_pages(Tree::Snapshot(s), &PageSet::from_iter([root0]))
+        .expect_err("a survivor-reachable page must fire PREMATURE");
     assert!(
         matches!(err, MetaDbError::Corruption(ref m) if m.contains("PREMATURE FREE")),
         "expected PREMATURE Corruption, got: {err:?}"

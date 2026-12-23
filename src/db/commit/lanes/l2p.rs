@@ -50,11 +50,7 @@ fn push_rc_install(
 }
 
 /// rc-authoritative delete (lane path): decref(old head_pba) only — a delete
-/// installs no new reference. `remap_freed_candidate` is false: the
-/// `L2pDelete` outcome (`L2pPrev`) has no `freed_pba` slot, so a delete that
-/// drives rc to 0 is retired by onyx's discard / GC-compactor path rather
-/// than surfaced here (rc stays correct either way; GcRunner's `rc==0` Gate-1
-/// gates the actual free).
+/// installs no new reference.
 #[inline]
 fn push_rc_delete(rc_actions: &mut Vec<RcApplyAction>, op_idx: usize, prev: Option<L2pValue>) {
     if let Some(old) = prev.filter(|p| p.0[27] & 0x02 == 0) {
@@ -63,7 +59,7 @@ fn push_rc_delete(rc_actions: &mut Vec<RcApplyAction>, op_idx: usize, prev: Opti
             pba: old.head_pba(),
             delta: -1,
             standalone_refcount: false,
-            remap_freed_candidate: false,
+            remap_freed_candidate: true,
             range_op: false,
             freed_value: old,
         });
@@ -381,7 +377,10 @@ impl Db {
                             push_rc_delete(&mut rc_actions, idx, prev);
                         }
                         l2p_delete_count += 1;
-                        ApplyOutcome::L2pPrev(prev)
+                        ApplyOutcome::L2pDelete {
+                            prev,
+                            freed_pba: None,
+                        }
                     }
                     WalOp::L2pRemap {
                         lba,
@@ -770,7 +769,13 @@ impl Db {
                     }
                     FlatKind::Delete => {
                         l2p_delete_count += 1;
-                        outcomes.push((op.op_idx, ApplyOutcome::L2pPrev(cur)));
+                        outcomes.push((
+                            op.op_idx,
+                            ApplyOutcome::L2pDelete {
+                                prev: cur,
+                                freed_pba: None,
+                            },
+                        ));
                         latest.insert(op.lba, None);
                         if rc_authoritative {
                             push_rc_delete(&mut rc_actions, op.op_idx, cur);

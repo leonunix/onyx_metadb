@@ -76,7 +76,11 @@ pub(in crate::db) fn record_dead(volume: &Volume, prev: Option<L2pValue>, death_
 /// (`youngest_snap_below`), so the full list (not just the max) is needed.
 #[inline]
 pub(in crate::db) fn snapshot_wms_of(snap_infos: &[SnapInfo]) -> Vec<Lsn> {
-    snap_infos.iter().map(|s| s.capture_watermark).collect()
+    snap_infos
+        .iter()
+        .filter(|s| s.own)
+        .map(|s| s.capture_watermark)
+        .collect()
 }
 
 /// BFG: drain the tree's page-deadlist witness (L2P pages
@@ -162,6 +166,11 @@ pub(in crate::db) fn drain_live_events_into(
     }
 }
 
+/// Whether a mapping refers to a block at all: `FLAG_ZERO` ones do not.
+pub(in crate::db) fn rc_counts(value: &L2pValue) -> bool {
+    value.0[27] & 0x02 == 0
+}
+
 /// Does any live snapshot in `snap_infos` pin `target` at `lba`? A snapshot
 /// pins it iff its point-in-time L2P maps `lba` to the *exact same* 28-byte
 /// value (audit semantics count distinct `(V, lba, value)` tuples, so two
@@ -191,7 +200,7 @@ fn any_snap_pins(
     target_birth: Lsn,
 ) -> Result<bool> {
     for s in snap_infos {
-        if target_birth != 0 && target_birth > s.created_lsn {
+        if target_birth != 0 && target_birth > s.created_lsn || lba < s.released_below {
             continue;
         }
         let snap_root = s.l2p_shard_roots[snap_sid];
@@ -477,6 +486,19 @@ pub(in crate::db) fn stage_delete_rc(
     if snap_pins {
         return Ok(None);
     }
+    stage_delete_decref(refcount_shards, bfg, old, lsn)
+}
+
+/// The decref of [`stage_delete_rc`] for a reference no snapshot pins.
+fn stage_delete_decref(
+    refcount_shards: &[Shard],
+    bfg: crate::types::Bfg,
+    old: L2pValue,
+    lsn: Lsn,
+) -> Result<Option<Pba>> {
+    if old.0[27] & 0x02 != 0 {
+        return Ok(None);
+    }
     let rsid = shard_for_key(refcount_shards, old.head_pba());
     let (pre, new) = refcount_shards[rsid]
         .rc
@@ -684,14 +706,9 @@ pub(in crate::db) fn apply_l2p_remap_range(
 }
 
 /// Scan one volume's L2P over `[start, end)` and return every live
-/// `(lba, value)` pair, sorted by lba. Used by `Db::range_delete`
-/// (live path) and by the lifecycle replay lifecycle replay for
-/// [`crate::lifecycle_log::LifecycleOp::Discard`] — both need the
-/// same captured list before calling
-/// [`apply_l2p_range_delete`]. Takes a `write` lock on each shard's
-/// tree so the caller (which holds `apply_gate.write`) gets a
-/// consistent view; the lock is released as soon as the iterator
-/// is drained.
+/// `(lba, value)` pair, sorted by lba. Tree only: for replay of
+/// [`crate::lifecycle_log::LifecycleOp::Discard`], which runs before anything
+/// is buffered. The live path captures through `Db::collect_range_current`.
 pub(in crate::db) fn scan_l2p_range(
     volume: &Volume,
     start: Lba,
@@ -710,8 +727,85 @@ pub(in crate::db) fn scan_l2p_range(
     Ok(acc)
 }
 
-/// Apply one [`LifecycleOp::Discard`]. Walks the `captured` list and
-/// deletes each lba from its volume's L2P shard.
+/// For each of `captured`, does a snapshot of its volume map the LBA to the same
+/// value ([`any_snap_pins`] for many)? Reads the snapshots' trees, which are
+/// durable, without the live tree and its lock: a fold can hold that for as
+/// long as it has leaves to read, and the caller has stopped all commits.
+pub(in crate::db) fn snapshot_pins(
+    volume: &Volume,
+    page_cache: &Arc<PageCache>,
+    snap_infos: &[SnapInfo],
+    captured: &[(Lba, L2pValue)],
+) -> Result<Vec<bool>> {
+    let mut pinned = vec![false; captured.len()];
+    for snap in snap_infos {
+        let mut shard_buckets: Vec<Vec<usize>> = vec![Vec::new(); volume.shards.len()];
+        for (idx, (lba, value)) in captured.iter().enumerate() {
+            let may_pin = value.birth_lsn() <= snap.created_lsn && *lba >= snap.released_below;
+            if may_pin && !pinned[idx] {
+                shard_buckets[shard_for_key_l2p(&volume.shards, *lba)].push(idx);
+            }
+        }
+        for (sid, bucket) in shard_buckets.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let root = snap.l2p_shard_roots[sid];
+            let level = crate::paged::ReadView::read_root_level(page_cache, root)?;
+            let overlay = crate::paged::ReadOverlay::default();
+            let view = crate::paged::ReadView::new(root, level, overlay, page_cache.clone());
+            let lbas: Vec<Lba> = bucket.iter().map(|&idx| captured[idx].0).collect();
+            for (&idx, found) in bucket.iter().zip(view.multi_get(&lbas)?) {
+                pinned[idx] = found == Some(captured[idx].1);
+            }
+        }
+    }
+    Ok(pinned)
+}
+
+/// Stage one live `Discard` of `captured` into BFG `bfg`: a tombstone per LBA
+/// in the L2P buffer and, when rc is authoritative, a decref for each value
+/// that is not `pinned` by a snapshot, as [`apply_l2p_range_delete`] does.
+///
+/// The trees are not touched. A cycle that is still folding or has not yet
+/// sampled an older BFG captures whatever is in the trees, so a delete made
+/// there directly could reach that BFG's manifest without its decrefs, which
+/// belong to `bfg`; a crash after it would leak every freed block. Tombstone
+/// and decref in the same slot are published by the same manifest.
+pub(in crate::db) fn stage_l2p_range_delete(
+    volume: &Volume,
+    refcount_shards: &[Shard],
+    lsn: Lsn,
+    bfg: crate::types::Bfg,
+    captured: &[(Lba, L2pValue)],
+    pinned: &[bool],
+    rc_authoritative: bool,
+) -> Result<FreedMappings> {
+    let mut freed = FreedMappings::new();
+    let mut shard_buckets: Vec<Vec<(Lba, Option<L2pValue>)>> =
+        vec![Vec::new(); volume.shards.len()];
+    for &(lba, _) in captured {
+        shard_buckets[shard_for_key_l2p(&volume.shards, lba)].push((lba, None));
+    }
+    for (shard, tombstones) in volume.shards.iter().zip(&shard_buckets) {
+        if !tombstones.is_empty() {
+            shard.l2p_buffer.apply_batch_at_bfg(bfg, tombstones, lsn);
+        }
+    }
+    if rc_authoritative {
+        for (&(_, value), &pinned) in captured.iter().zip(pinned) {
+            if !pinned {
+                let pba = stage_delete_decref(refcount_shards, bfg, value, lsn)?;
+                freed.extend(pba.map(|pba| (pba, value)));
+            }
+        }
+    }
+    Ok(freed)
+}
+
+/// Apply one [`LifecycleOp::Discard`] straight to the trees (replay, or a Db
+/// without the L2P buffer). Walks the `captured` list and deletes each lba from
+/// its volume's L2P shard.
 ///
 /// * **Off ()** — rc-neutral; a discard does not touch PBA rc.
 ///   Physical reuse is driven by the onyx-side retired-extent path /
@@ -719,14 +813,14 @@ pub(in crate::db) fn scan_l2p_range(
 /// * **On (rc-authoritative)** — each deleted live reference does an inline
 ///   **decref(old)** (no incref — a delete installs nothing), suppressed when
 ///   a live snapshot still pins it (`any_snap_pins`). A net `rc==0` surfaces
-///   in `freed_pbas`. `record_dead` is NOT called (lineage stays dormant).
+///   in the result. `record_dead` is NOT called (lineage stays dormant).
 ///   Two captured LBAs sharing a packed base pba are two genuine references →
 ///   two decrefs (same sign, no net-collapse needed).
 ///
 /// Replay safety: the captured list is authoritative — both live
 /// apply and replay consume the same (lba, value) pairs; already-deleted
 /// LBAs simply remain absent. `Db::range_delete` uses apply_gate.write
-/// (same pattern as `drop_snapshot`) to exclude concurrent commits while
+/// to exclude concurrent commits while
 /// plan + submit + apply run, so captured is consistent with the tree state
 /// at apply time, and the snapshot list is stable during the probe.
 #[allow(clippy::too_many_arguments)]
@@ -739,7 +833,7 @@ pub(in crate::db) fn apply_l2p_range_delete(
     captured: &[(Lba, L2pValue)],
     snap_infos: &[SnapInfo],
     rc_authoritative: bool,
-) -> Result<ApplyOutcome> {
+) -> Result<FreedMappings> {
     let volume = volumes.get(&vol_ord).ok_or_else(|| {
         MetaDbError::Corruption(format!("L2pRangeDelete for unknown volume ord {vol_ord}"))
     })?;
@@ -752,7 +846,7 @@ pub(in crate::db) fn apply_l2p_range_delete(
         shard_buckets[shard_for_key_l2p(&volume.shards, *lba)].push(idx);
     }
 
-    let mut freed_pbas: Vec<Pba> = Vec::new();
+    let mut freed = FreedMappings::new();
     for (sid, indices) in shard_buckets.iter().enumerate() {
         if indices.is_empty() {
             continue;
@@ -772,16 +866,15 @@ pub(in crate::db) fn apply_l2p_range_delete(
             volumes, vol_ord, snap_wms,
         ));
         for &idx in indices {
-            let (lba, _) = captured[idx];
+            let (lba, value) = captured[idx];
             // The snap-pin probe inside `stage_delete_rc` reads the snapshot
             // root (untouched by the live delete above); `tree` is still `&`.
             let prev = tree.delete_at_lsn(lba, lsn)?;
             if rc_authoritative {
-                if let Some(f) =
+                freed.extend(
                     stage_delete_rc(refcount_shards, bfg, &tree, sid, lba, prev, snap_infos, lsn)?
-                {
-                    freed_pbas.push(f);
-                }
+                        .map(|pba| (pba, value)),
+                );
             }
         }
         publish_l2p_read_view(&volume.shards[sid], &tree);
@@ -791,5 +884,5 @@ pub(in crate::db) fn apply_l2p_range_delete(
         drain_live_events(volume, &mut tree);
     }
 
-    Ok(ApplyOutcome::RangeDelete { freed_pbas })
+    Ok(freed)
 }

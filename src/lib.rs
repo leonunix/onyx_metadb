@@ -35,8 +35,10 @@ pub mod op;
 pub mod page;
 pub mod page_store;
 pub(crate) mod page_map;
+pub(crate) mod page_set;
 pub mod paged;
 pub mod paged_meta;
+pub(crate) mod par;
 pub mod refcount;
 pub mod testing;
 pub mod tx;
@@ -62,7 +64,8 @@ pub use error::{MetaDbError, Result};
 pub use lifecycle_log::{JournalDevice, RING_BLOCK_SIZE};
 pub use manifest::{
     LoadedManifest, MANIFEST_BODY_VERSION, Manifest, ManifestStore, SnapshotEntry,
-    VOLUME_ENTRY_FIXED_SIZE, VOLUME_FLAG_CLONE_LINEAGE, VOLUME_FLAG_DROP_PENDING, VolumeEntry,
+    VOLUME_ENTRY_FIXED_SIZE, VOLUME_FLAG_CLONE_LINEAGE, VOLUME_FLAG_CLONE_SOURCE,
+    VOLUME_FLAG_DROP_PENDING, VolumeEntry,
     decode_volume_entry_inline, encode_volume_entry_inline, max_snapshots_for_shards,
     volume_entry_inline_size,
 };
@@ -81,7 +84,7 @@ pub use refcount::shard::{
     condense_build_outside_fold_enabled, condense_builds_outside_fold,
     set_condense_build_outside_fold_enabled,
 };
-pub use tx::{ApplyOutcome, Transaction};
+pub use tx::{ApplyOutcome, FreedMappings, OnFreed, Transaction};
 pub use types::{
     FIRST_DATA_PAGE, INVALID_VOLUME, Lba, Lsn, MANIFEST_PAGE_A, MANIFEST_PAGE_B, NULL_PAGE, PageId,
     PartitionId, Pba, SnapshotId, VolumeOrdinal,

@@ -1,3 +1,4 @@
+use super::chunked::{ChunksDone, StepDone, StepTimes};
 use super::*;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -9,6 +10,10 @@ const RANGE_SHARD_ENUM_LEAF_CAP: u64 = 4096;
 /// Widest range whose LBAs [`Db::l2p_buffer_overlay`] enumerates and probes;
 /// a wider one iterates the buffer slots instead.
 const OVERLAY_PROBE_MAX_LBAS: u64 = 1 << 16;
+
+/// L2P buffer entries of the volume above which `range_delete` checkpoints
+/// before its next step (tens of bytes each).
+const RANGE_DELETE_MAX_BUFFERED: usize = 4 << 20;
 
 /// Runtime arm switch for `multi_get`'s L2P buffer probe. `true` is the
 /// shipped behaviour: one [`L2pBuffer::lookup_indices_into`] per shard batch
@@ -66,7 +71,7 @@ pub fn read_batch_stats() -> ReadBatchStats {
     }
 }
 
-struct ActiveShardRead<'a> {
+pub(super) struct ActiveShardRead<'a> {
     shard: &'a L2pShard,
 }
 
@@ -76,7 +81,7 @@ impl Drop for ActiveShardRead<'_> {
     }
 }
 
-fn acquire_l2p_read_view(shard: &L2pShard) -> (Arc<crate::paged::ReadView>, ActiveShardRead<'_>) {
+pub(super) fn acquire_l2p_read_view(shard: &L2pShard) -> (Arc<crate::paged::ReadView>, ActiveShardRead<'_>) {
     let guard = shard.read_view.read();
     shard.active_readers.fetch_add(1, Ordering::AcqRel);
     let view = guard.clone();
@@ -134,6 +139,25 @@ fn l2p_shards_for_range(shards: &[L2pShard], range: &OwnedRange) -> Vec<usize> {
     out
 }
 
+/// Page ids a walk has been to, one bit each.
+struct SeenPages(Vec<AtomicU64>);
+
+impl SeenPages {
+    fn new(high_water: PageId) -> Self {
+        let words = (high_water / 64 + 1) as usize;
+        Self((0..words).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    /// `true` the first time. A page allocated after the walk began has no bit
+    /// and always counts as new.
+    fn insert(&self, pid: PageId) -> bool {
+        let bit = 1 << (pid % 64);
+        self.0
+            .get((pid / 64) as usize)
+            .is_none_or(|word| word.fetch_or(bit, Ordering::Relaxed) & bit == 0)
+    }
+}
+
 impl Db {
     // -------- tree operations --------------------------------------------
 
@@ -145,7 +169,7 @@ impl Db {
     /// ⚠ Taken BEFORE the shard's read view, for the reason in
     /// `multi_get_ordered`: bfg-sync publishes the folded view and only then
     /// clears the slot.
-    fn l2p_buffer_overlay(
+    pub(super) fn l2p_buffer_overlay(
         &self,
         volume: &Volume,
         sid: usize,
@@ -406,8 +430,8 @@ impl Db {
         tx.delete(vol_ord, lba);
         let (_, outcomes) = tx.commit_with_outcomes()?;
         match outcomes.into_iter().next().unwrap() {
-            ApplyOutcome::L2pPrev(prev) => Ok(prev),
-            _ => unreachable!("delete produces L2pPrev"),
+            ApplyOutcome::L2pDelete { prev, .. } => Ok(prev),
+            _ => unreachable!("delete produces L2pDelete"),
         }
     }
 
@@ -446,14 +470,29 @@ impl Db {
         vol_ord: VolumeOrdinal,
         range: R,
     ) -> Result<DbRangeIter> {
-        let range = OwnedRange::new(range);
-        let _pin = self.page_store.epoch().pin();
         let volume = self.volume(vol_ord)?;
+        let items = self.collect_range_current(&volume, &OwnedRange::new(range), false)?;
+        Ok(DbRangeIter::new(items))
+    }
+
+    /// The sorted pairs behind [`range_current`](Self::range_current). `warm`
+    /// loads the pages of each shard in batches first, for a range that is
+    /// probably not cached.
+    fn collect_range_current(
+        &self,
+        volume: &Volume,
+        range: &OwnedRange,
+        warm: bool,
+    ) -> Result<Vec<(Lba, L2pValue)>> {
+        let _pin = self.page_store.epoch().pin();
         let mut items = Vec::new();
-        for sid in l2p_shards_for_range(&volume.shards, &range) {
+        for sid in l2p_shards_for_range(&volume.shards, range) {
             let shard = &volume.shards[sid];
-            let overlay = self.l2p_buffer_overlay(&volume, sid, &range);
+            let overlay = self.l2p_buffer_overlay(volume, sid, range);
             let (view, _active_read) = acquire_l2p_read_view(shard);
+            if warm {
+                view.warm_range(range)?;
+            }
             view.for_each_range(range.clone(), |lba, value| {
                 if !overlay.contains_key(&lba) {
                     items.push((lba, value));
@@ -467,7 +506,7 @@ impl Db {
             );
         }
         items.sort_unstable_by_key(|(k, _)| *k);
-        Ok(DbRangeIter::new(items))
+        Ok(items)
     }
 
     /// Streaming variant of [`range`](Self::range). Currently an alias —
@@ -650,299 +689,251 @@ impl Db {
         Ok(())
     }
 
-    // -------- range delete (SPEC §3.2) ----------------------------------
-
-    /// Bulk L2P delete over `[start, end)` for one volume. The
-    /// plan-apply path mirrors [`drop_snapshot`](Self::drop_snapshot):
-    /// take `drop_gate.write()` + `apply_gate.write()`, scan the range
-    /// to build the `(lba, head_pba(value))` `captured` list, submit a
-    /// `LifecycleOp::Discard` (auto-split when the scan exceeds
-    /// [`MAX_RANGE_DELETE_CAPTURED`]), and apply inline under the held
-    /// apply gate. Each apply emits one decref per captured entry
-    /// under SPEC §4.4 leaf-rc-suppress.
+    /// Every L2P value the database still holds, whether a volume reaches it or
+    /// only a snapshot does, for the walk that decides a restart: onyx rebuilds
+    /// its allocator from it, so a value left out is a block handed out twice.
     ///
-    /// Returns the LSN of the last submitted record. An empty range
-    /// (`start >= end`) or a range with no live mappings returns
-    /// [`last_applied_lsn`](Self::last_applied_lsn) without touching
-    /// the WAL — replay has nothing to do, and callers get the current
-    /// high-water LSN the same way [`commit`](Self::begin) does.
+    /// `f` is called from up to `threads` threads, in no order, and may see
+    /// values that are stale by the time it runs (a buffered overwrite and the
+    /// folded mapping it replaces are both reported): a superset, never less.
+    /// Each shard is read under `tree.read()`, held across the tree walk and
+    /// the buffer walk, so a mapping cannot slip between the two.
     ///
-    /// Freed pba lists (for onyx's `SpaceAllocator` callback) are not
-    /// exposed on this return; callers that need them can route a
-    /// single-chunk range through a `Transaction::commit_with_outcomes`-
-    /// style helper in a later session. page-rc removal keeps the entry-point
-    /// signature minimal; freed_pba observability is S6 / page-rc removal follow-up.
-    pub fn range_delete(&self, vol_ord: VolumeOrdinal, start: Lba, end: Lba) -> Result<Lsn> {
-        let total_started = std::time::Instant::now();
-        self.metrics.record_range_delete_call();
-        if start >= end {
-            self.metrics.record_range_delete_noop();
-            self.metrics
-                .record_range_delete_success(total_started.elapsed());
-            return Ok(self.last_applied_lsn());
-        }
-
-        let drop_gate_started = std::time::Instant::now();
-        let _drop_guard = self.drop_gate.write();
-        self.metrics
-            .record_range_delete_drop_gate_wait(drop_gate_started.elapsed());
-
-        // No forced BFG sync at entry. This path used to run
-        // `flush_with_gate(Forced)` here to drain in-flight flush IO so
-        // `apply_l2p_range_delete`'s rc mutation could not be clobbered by a
-        // concurrent flush IO phase. PBA refcount apply stages decrefs into
-        // the OPEN group while flush writes the FROZEN syncing group, so there
-        // is nothing left to clobber. Per-L2P-page refcounting is gone.
-        //
-        // The removed force-sync was the root of the "range_delete stalls
-        // the whole commit pipeline" stall: it held `drop_gate.write`
-        // across a FULL forced BFG sync, parking every `commit_ops` writer
-        // at `drop_gate.read` for that entire duration (multi-second at
-        // high pipeline depth / large dirty set — the "22-94s stall /
-        // buffer head stuck" class). The `force_compact_l2p_buffers()`
-        // below now does the only drain range_delete actually needs (so the
-        // scan sees buffer-only entries); decref durability rides the
-        // Discard lifecycle journal record (gen-stamped idempotent on
-        // replay) and is captured by the next natural background sync.
-        //
-        // gate-shrink: `_bfg_guard.record_lsn(lsn)` (per chunk
-        // below) records this op's WAL LSNs into `slot_max_lsn(open_bfg)`
-        // so `run_sync_cycle_body`'s `wal_checkpoint` watermark reflects
-        // them and the WAL segment is eventually pruned. `closing_open`
-        // makes `enter()` wait out (not race) a concurrent background roll,
-        // so entering the current Open BFG without rolling it ourselves is
-        // safe. Range delete submits one WAL record per chunk; the guard is
-        // entered once and `record_lsn` is called per chunk inside the
-        // submit loop.
-        let _bfg_guard = self.bfg.enter();
-
-        let apply_gate_started = std::time::Instant::now();
-        let _apply_guard = self.apply_gate.write();
-        self.metrics
-            .record_range_delete_apply_gate_wait(apply_gate_started.elapsed());
-
-        // Drain THIS volume's L2P buffer into its tree so the per-shard
-        // `tree.range` scan below sees buffer-only entries. With the entry
-        // force-sync removed (buffer-backed journal above), this drain is LOAD-BEARING
-        // (it was a defensive no-op while the forced sync drained first).
-        // Scoped to `vol_ord` — range_delete reads/mutates only this
-        // volume, so folding every volume's buffer here (the old full
-        // `force_compact_l2p_buffers`) would inflate the `drop_gate.write`
-        // hold by the OTHER volumes' buffers and stall their writers for
-        // no reason. `drop_gate.write` keeps the slots from refilling;
-        // no-op when the buffer is disabled.
-        if let Err(err) = self.force_compact_l2p_buffers_for_volume(vol_ord) {
-            self.metrics
-                .record_range_delete_error(total_started.elapsed());
-            return Err(err);
-        }
-
-        let volume = match self.volume(vol_ord) {
-            Ok(volume) => volume,
-            Err(err) => {
-                self.metrics
-                    .record_range_delete_error(total_started.elapsed());
-                return Err(err);
-            }
+    /// A page shared by several roots (clones, snapshots) is read once, so a
+    /// snapshot costs only what the volumes have overwritten since. One
+    /// leaf-parent page (up to 256 leaves, 32 Ki LBAs) is one work item and one
+    /// batched read: the serial scan took 75 s for 77 M mappings on nvme-box,
+    /// which is hours for a 40 TiB volume.
+    pub fn scan_l2p_reachable_parallel<F>(&self, threads: usize, f: F) -> Result<()>
+    where
+        F: Fn(L2pValue) -> Result<()> + Sync,
+    {
+        // Snapshots first: their pages are immutable from here on, so a page
+        // marked as seen keeps the contents it was seen with. The guard keeps
+        // them from being dropped, the pin keeps freed page ids from returning.
+        let _views = self.snapshot_views.read();
+        let _pin = self.page_store.epoch().pin();
+        let snapshots = self.snapshots();
+        let seen = SeenPages::new(self.page_store.high_water());
+        let walk = |view: &crate::paged::ReadView, from: Lba| {
+            let parents = view.leaf_parents(from)?;
+            crate::par::for_each_index(threads, parents.len(), |i| {
+                view.visit_leaf_parent(parents[i], |pid| seen.insert(pid), &f)
+            })
         };
-        // Clone volume map up front — apply_op_bare needs it, and we
-        // want to avoid holding `volumes.read()` across the WAL
-        // submit + cvar wait pair (mirrors `commit_ops`).
-        let volumes_map = self.volumes.read().clone();
-
-        // scan each shard under its own mutex, collect
-        // (lba, full_value) for every live mapping in the range. Full
-        // value is needed so the apply-time snap-pin check can match
-        // audit semantics (distinct (V, lba, value_28B) tuples). Locks
-        // are released before WAL submit so the submit path can rotate
-        // segments / fsync without the shard mutex held.
-        let scan_started = std::time::Instant::now();
-        let captured_result = scan_l2p_range(&volume, start, end);
-        let captured_len = captured_result.as_ref().map_or(0, Vec::len);
-        self.metrics
-            .record_range_delete_scan(scan_started.elapsed(), captured_len);
-        let captured = match captured_result {
-            Ok(captured) => captured,
-            Err(err) => {
-                self.metrics
-                    .record_range_delete_error(total_started.elapsed());
-                return Err(err);
+        for volume in self.volumes.read().values().cloned().collect::<Vec<_>>() {
+            for shard in volume.shards.iter() {
+                let _tree_guard = shard.tree.read();
+                let (view, _active_read) = acquire_l2p_read_view(shard);
+                walk(&view, 0)?;
+                if shard.use_buffer {
+                    let mut result = Ok(());
+                    shard.l2p_buffer.for_each_live(|_, value| {
+                        if result.is_ok() {
+                            result = f(value);
+                        }
+                    });
+                    result?;
+                }
             }
-        };
-
-        if captured.is_empty() {
-            self.metrics.record_range_delete_noop();
-            self.metrics
-                .record_range_delete_success(total_started.elapsed());
-            return Ok(self.last_applied_lsn());
         }
-
-        let result = self.range_delete_via_lifecycle(
-            &volumes_map,
-            vol_ord,
-            start,
-            end,
-            &captured,
-            &_bfg_guard,
-            total_started,
-        );
-        if result.is_ok() {
-            self.metrics
-                .record_range_delete_success(total_started.elapsed());
+        for snapshot in &snapshots {
+            for &root in snapshot.l2p_shard_roots.iter() {
+                let view = crate::paged::ReadView::of_durable_root(root, &self.page_cache)?;
+                walk(&view, snapshot.released_below)?;
+            }
         }
-        result
+        Ok(())
     }
 
-    /// Buffer-mode `range_delete` body: emit
-    /// [`crate::lifecycle_log::LifecycleOp::Discard`] records covering
-    /// `[start, end)`. Each record pairs `reserve_unlogged` (one LSN
-    /// for the apply slot) with `journal.append` (per-record fsync),
-    /// then drives the captured subrange through
-    /// [`apply_l2p_range_delete`]. One LSN per record keeps the
-    /// `next_lsn` / `last_applied_lsn` contract intact (every reserved
-    /// LSN is matched by exactly one `finish_global_apply`) —
-    /// mirroring the WAL path's per-chunk pattern but with the
-    /// lifecycle journal as the durability target.
+    // -------- range delete (SPEC §3.2) ----------------------------------
+
+    /// Delete every mapping in `[start, end)` of one volume and return the LSN
+    /// of the last record, or [`last_applied_lsn`](Self::last_applied_lsn) when
+    /// nothing was mapped.
     ///
-    /// Range chunking: Discard's `count: u32` caps a single record at
-    /// `u32::MAX` LBAs (≈ 17 TiB at 4 KiB), so a range above that
-    /// emits multiple records. Typical TRIM never trips the limit;
-    /// the loop iterates once in steady state.
+    /// Runs in chunks of at most [`CHUNK_LBAS`](chunked::CHUNK_LBAS) LBAs. Each chunk
+    /// is one `Discard` record and one atomic step under the write gates; the
+    /// gates are released in between so commits proceed. A range that fits one
+    /// chunk is therefore atomic; a longer one is not: a crash or an error in
+    /// the middle leaves the chunks before it deleted, and calling again with
+    /// the same range finishes the job. A mapping committed to the range while
+    /// the call runs may or may not survive it.
     ///
-    /// Crash semantics: every `journal.append` is a per-record fsync,
-    /// so the Discard intent is durable before apply runs. A crash
-    /// between records, or mid-apply within a record, is recovered
-    /// by `Db::open` rescanning the L2P over `[start_lba, start_lba +
-    /// count)` per Discard record (whatever the live apply has
-    /// already deleted is gone from the rescan) and re-applying via
-    /// [`apply_l2p_range_delete`]; page-generation guards keep
-    /// already-stamped pages skip-safe.
-    #[allow(clippy::too_many_arguments)]
-    fn range_delete_via_lifecycle(
+    /// Unmapped space costs index-page reads only, so `end` may be far past the
+    /// last mapping.
+    pub fn range_delete(&self, vol_ord: VolumeOrdinal, start: Lba, end: Lba) -> Result<Lsn> {
+        self.range_delete_with(vol_ord, start, end, &mut |_| Ok(()))
+    }
+
+    /// [`range_delete`](Self::range_delete), handing `on_freed` the blocks
+    /// nothing refers to any more. Without authoritative refcounts nobody can
+    /// tell, and it gets none.
+    pub fn range_delete_with(
         &self,
-        volumes_map: &HashMap<VolumeOrdinal, Arc<Volume>>,
         vol_ord: VolumeOrdinal,
         start: Lba,
         end: Lba,
-        captured: &[(Lba, L2pValue)],
-        bfg_guard: &crate::bfg::BfgGuard<'_>,
-        total_started: std::time::Instant,
+        on_freed: OnFreed,
     ) -> Result<Lsn> {
-        let journal = self.lifecycle_journal.as_ref().ok_or_else(|| {
-            MetaDbError::Corruption("range_delete: buffer mode without lifecycle journal".into())
-        })?;
-
-        // How many u32::MAX-sized LBA chunks does the range need?
-        // Almost always 1; bigger values are recorded so dashboards
-        // see the real shape if a caller TRIMs > 17 TiB.
-        let total_range = end - start;
-        let chunk_count = ((total_range + u32::MAX as u64 - 1) / u32::MAX as u64).max(1) as usize;
-        self.metrics.record_range_delete_chunks(chunk_count);
-
-        let mut last_lsn = self.last_applied_lsn();
-        let mut cursor = start;
-        let mut captured_cursor = 0usize;
-        while cursor < end {
-            let chunk_end = if end - cursor > u32::MAX as u64 {
-                cursor + u32::MAX as u64
-            } else {
-                end
-            };
-            let count = (chunk_end - cursor) as u32;
-
-            // Pick the slice of `captured` that falls inside this
-            // chunk's LBA range. captured is sorted by lba, so we
-            // can walk forward.
-            let chunk_start_idx = captured_cursor;
-            while captured_cursor < captured.len() && captured[captured_cursor].0 < chunk_end {
-                captured_cursor += 1;
-            }
-            let chunk_captured = &captured[chunk_start_idx..captured_cursor];
-
-            // Reserve one LSN that doubles as the apply slot and the
-            // discard intent's "logical" position. `journal.append`
-            // is the actual durability fsync; `reserve_unlogged`
-            // only bumps the WAL counter so commit_cvar / dispatch
-            // ordering stays in lockstep with the live apply
-            // sequence.
-            let wal_started = std::time::Instant::now();
-            let lifecycle_op = crate::lifecycle_log::LifecycleOp::Discard {
-                vol_ord,
-                start_lba: cursor,
-                count,
-            };
-            let body = crate::lifecycle_log::op::encode(&lifecycle_op);
-            let submit_result = self.lsn_alloc.reserve(|_| {}).and_then(|reserved_lsn| {
-                journal.lock().append(&body).map(|seq| {
-                    self.set_lifecycle_applied_watermark(seq);
-                    reserved_lsn
-                })
-            });
-            let lsn = match submit_result {
-                Ok(lsn) => {
-                    self.metrics.record_range_delete_wal(wal_started.elapsed());
-                    lsn
+        let total_started = std::time::Instant::now();
+        self.metrics.record_range_delete_call();
+        let result = self.range_delete_chunks(vol_ord, start, end, on_freed);
+        match &result {
+            Ok(chunks) => {
+                if chunks.count == 0 {
+                    self.metrics.record_range_delete_noop();
+                } else {
+                    self.metrics.record_range_delete_chunks(chunks.count);
                 }
-                Err(err) => {
-                    self.metrics.record_range_delete_wal(wal_started.elapsed());
-                    self.metrics
-                        .record_range_delete_error(total_started.elapsed());
-                    self.poison_commit_waiters(&err);
-                    return Err(err);
-                }
-            };
-            bfg_guard.record_lsn(lsn);
-            if let Err(err) = self.faults.inject(FaultPoint::CommitPostWalBeforeApply) {
                 self.metrics
-                    .record_range_delete_error(total_started.elapsed());
-                self.poison_commit_waiters(&err);
-                return Err(err);
+                    .record_range_delete_success(total_started.elapsed());
             }
-
-            // Under apply_gate.write no one else can apply, so the
-            // cvar wait is defensive and usually passes immediately.
-            let wait_started = std::time::Instant::now();
-            self.wait_for_global_apply_turn(lsn)?;
-            self.metrics
-                .record_range_delete_apply_wait(wait_started.elapsed());
-
-            let snap_lookup = |vol: VolumeOrdinal| -> Vec<SnapInfo> { self.snap_info_for_vol(vol) };
-            let apply_started = std::time::Instant::now();
-            let apply_result = apply_l2p_range_delete(
-                volumes_map,
-                &self.refcount_shards,
-                lsn,
-                bfg_guard.bfg(),
-                vol_ord,
-                chunk_captured,
-                &snap_lookup(vol_ord),
-                self.rc_authoritative_reclaim,
-            );
-            match apply_result {
-                Ok(_outcome) => self
-                    .metrics
-                    .record_range_delete_apply(apply_started.elapsed()),
-                Err(err) => {
-                    self.metrics
-                        .record_range_delete_apply(apply_started.elapsed());
-                    self.metrics
-                        .record_range_delete_error(total_started.elapsed());
-                    self.poison_commit_waiters(&err);
-                    return Err(err);
-                }
-            }
-            if let Err(err) = self.faults.inject(FaultPoint::CommitPostApplyBeforeLsnBump) {
-                self.metrics
-                    .record_range_delete_error(total_started.elapsed());
-                self.poison_commit_waiters(&err);
-                return Err(err);
-            }
-
-            self.finish_global_apply(lsn)?;
-            self.advance_dispatch_lsn(lsn);
-            last_lsn = lsn;
-            cursor = chunk_end;
+            Err(_) => self
+                .metrics
+                .record_range_delete_error(total_started.elapsed()),
         }
-        Ok(last_lsn)
+        result.map(|chunks| chunks.last_lsn.unwrap_or_else(|| self.last_applied_lsn()))
+    }
+
+    /// The start of the first leaf at or after `from` that maps anything in
+    /// `vol_ord`, or `from` itself if that lies in the middle of one.
+    pub fn next_mapped_lba(&self, vol_ord: VolumeOrdinal, from: Lba) -> Result<Option<Lba>> {
+        let volume = self.volume(vol_ord)?;
+        let mut next: Option<Lba> = None;
+        for (sid, shard) in volume.shards.iter().enumerate() {
+            // Before the view, so an entry that folds meanwhile is in one of them.
+            let buffered = self.l2p_buffer_overlay(&volume, sid, &OwnedRange::new(from..));
+            let _pin = self.page_store.epoch().pin();
+            let (view, _active_read) = acquire_l2p_read_view(shard);
+            let leaf = view.next_leaf_base(from)?.map(|leaf| leaf.max(from));
+            next = next.into_iter().chain(leaf).chain(buffered.into_keys()).min();
+        }
+        Ok(next)
+    }
+
+    fn range_delete_chunks(
+        &self,
+        vol_ord: VolumeOrdinal,
+        start: Lba,
+        end: Lba,
+        on_freed: OnFreed,
+    ) -> Result<ChunksDone> {
+        if start >= end {
+            return Ok(ChunksDone::default());
+        }
+        let volume = self.volume(vol_ord)?;
+        // First writes that are still only in the L2P buffer have no leaf to be
+        // found through. Taken before any read view, so an entry that folds
+        // meanwhile is found through its leaf instead.
+        let mut buffered: Vec<Lba> = Vec::new();
+        for sid in 0..volume.shards.len() {
+            let all = OwnedRange::new(start..end);
+            buffered.extend(self.l2p_buffer_overlay(&volume, sid, &all).into_keys());
+        }
+        buffered.sort_unstable();
+        let next_mapped = |from: Lba| {
+            let mut next = buffered.get(buffered.partition_point(|&lba| lba < from)).copied();
+            let _pin = self.page_store.epoch().pin();
+            for shard in &volume.shards {
+                let (view, _active_read) = acquire_l2p_read_view(shard);
+                if let Some(leaf) = view.next_leaf_base(from)? {
+                    next = Some(next.map_or(leaf, |lba| lba.min(leaf)));
+                }
+            }
+            Ok(next)
+        };
+        self.for_each_chunk(start, end, next_mapped, |start, end| {
+            // Ungated pass: reads the pages the gated one needs, and finds the
+            // chunks that hold no mapping without stopping anyone.
+            let range = OwnedRange::new(start..end);
+            if self.collect_range_current(&volume, &range, true)?.is_empty() {
+                return Ok(None);
+            }
+            let mut freed = FreedMappings::new();
+            let done = self.range_delete_chunk(vol_ord, start, end, &mut freed)?;
+            on_freed(freed)?;
+            // Tombstones live in the L2P buffer until their BFG folds.
+            let backlog: usize = volume
+                .shards
+                .iter()
+                .map(|shard| shard.l2p_buffer.slot_total_len())
+                .sum();
+            if backlog > RANGE_DELETE_MAX_BUFFERED {
+                self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
+            }
+            Ok(done)
+        })
+    }
+
+    /// One atomic step of [`range_delete`](Self::range_delete).
+    fn range_delete_chunk(
+        &self,
+        vol_ord: VolumeOrdinal,
+        start: Lba,
+        end: Lba,
+        freed: &mut FreedMappings,
+    ) -> Result<Option<StepDone>> {
+        let mut times = StepTimes::default();
+        let mut captured_len = 0;
+        let done = self.lifecycle_step(
+            &mut times,
+            || {
+                let volume = self.volume(vol_ord)?;
+                let range = OwnedRange::new(start..end);
+                let captured = self.collect_range_current(&volume, &range, false)?;
+                captured_len = captured.len();
+                if captured.is_empty() {
+                    return Ok(None);
+                }
+                let op = crate::lifecycle_log::LifecycleOp::Discard {
+                    vol_ord,
+                    start_lba: start,
+                    count: u32::try_from(end - start).expect("chunk is far below u32::MAX LBAs"),
+                };
+                let snap_infos = self.snap_info_for_vol(vol_ord);
+                let pinned = if self.l2p_buffer_enabled && self.rc_authoritative_reclaim {
+                    snapshot_pins(&volume, &self.page_cache, &snap_infos, &captured)?
+                } else {
+                    Vec::new()
+                };
+                Ok(Some((op, (volume, captured, snap_infos, pinned))))
+            },
+            |lsn, bfg, (volume, captured, snap_infos, pinned)| {
+                *freed = if self.l2p_buffer_enabled {
+                    stage_l2p_range_delete(
+                        &volume,
+                        &self.refcount_shards,
+                        lsn,
+                        bfg,
+                        &captured,
+                        &pinned,
+                        self.rc_authoritative_reclaim,
+                    )?
+                } else {
+                    apply_l2p_range_delete(
+                        &self.volumes.read(),
+                        &self.refcount_shards,
+                        lsn,
+                        bfg,
+                        vol_ord,
+                        &captured,
+                        &snap_infos,
+                        self.rc_authoritative_reclaim,
+                    )?
+                };
+                Ok(())
+            },
+        );
+        let metrics = &self.metrics;
+        metrics.record_range_delete_drop_gate_wait(times.drop_gate_wait);
+        metrics.record_range_delete_apply_gate_wait(times.apply_gate_wait);
+        metrics.record_range_delete_scan(times.plan, captured_len);
+        if captured_len > 0 {
+            metrics.record_range_delete_wal(times.journal);
+            metrics.record_range_delete_apply_wait(times.turn_wait);
+            metrics.record_range_delete_apply(times.apply);
+        }
+        done
     }
 }

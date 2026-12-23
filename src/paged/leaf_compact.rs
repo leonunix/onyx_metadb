@@ -1,6 +1,14 @@
-//! Onyx-aware compact leaf encoding (v5 — adds per-unit `base_pba`
-//! delta against a leaf-local `base_pba`, restoring the v3 worst-case
-//! `MAX_UNITS_PER_LEAF = 128` after v4 tightened it to 110).
+//! Onyx-aware compact leaf encoding (v6 — the per-unit `pba_delta` and
+//! `birth_delta` are 40-bit, paid for by storing the unit's original size
+//! as a 2-byte block count; unit size and `MAX_UNITS_PER_LEAF = 128` are
+//! unchanged from v5).
+//!
+//! Why v6: a u32 `pba_delta` made a leaf unencodable as soon as two of its
+//! units sat 2^32 blocks (16 TiB) apart, which random overwrites on a data
+//! device above 16 TiB produce at once, and a u32 `birth_delta` did the
+//! same once a leaf kept a unit born 2^32 LSNs ago. Unlike the seq delta
+//! neither may saturate: the PBA is the data's address and the birth LSN
+//! decides which snapshot pins it. 40 bits span 4 PiB and ~1.1e12 LSNs.
 //!
 //! The legacy dense leaf format stored 128 × 28 B `BlockmapValue` records
 //! back-to-back. Onyx's packer puts consecutive LBAs into the same
@@ -14,10 +22,11 @@
 //!   pba, compression, unit_compressed_size, unit_original_size,
 //!   slot_offset, crc32, flags
 //!
-//! `unit_lba_count` is **not stored on disk** in v3+; it is reconstructed
-//! on read as `unit_original_size / BLOCK_SIZE_4K`. Onyx's writer always
-//! sets `unit_original_size = lba_count * 4096`, so the round trip is
-//! exact.
+//! `unit_lba_count` and `unit_original_size` are one field on disk
+//! (`original_blocks`, u16; v6): onyx's writer always sets
+//! `unit_original_size = lba_count * 4096`, so both round trip exactly.
+//! A size that is not a whole number of blocks, or above 65535 blocks, is
+//! refused by [`check_encodable`] before the leaf is touched.
 //!
 //! Per-entry varying fields:
 //!   offset_in_unit  (u16; which 4 KB LBA within the compressed unit)
@@ -28,16 +37,15 @@
 //!                    `seq_guard` CAS semantics introduced in 0xB2 WAL.)
 //!
 //! Per-unit varying fields:
-//!   pba_delta       (u32 BE; v5 NEW. The full per-unit `base_pba` is
-//!                    `header.base_pba + pba_delta`. Sentinel `u32::MAX`
-//!                    encodes the "not yet placed against a base"
-//!                    transient state used by `write_to`; live on-disk
-//!                    units always carry a real delta. Saves 4 B / unit
-//!                    vs the v4 inline u64, which is what buys back the
-//!                    v3 128-unit cap after birth_delta was added.)
-//!   birth_delta     (u32 BE; v4. The full per-PBA `birth_lsn` is
-//!                    `header.base_birth_lsn + birth_delta`. Sentinel
-//!                    `u32::MAX` encodes the "no birth recorded" case
+//!   pba_delta       (u40 BE; v5, widened in v6. The full per-unit
+//!                    `base_pba` is `header.base_pba + pba_delta`.
+//!                    Sentinel `2^40 - 1` encodes the "not yet placed
+//!                    against a base" transient state used by `write_to`;
+//!                    live on-disk units always carry a real delta.)
+//!   birth_delta     (u40 BE; v4, widened in v6. The full per-PBA
+//!                    `birth_lsn` is `header.base_birth_lsn +
+//!                    birth_delta`. Sentinel `2^40 - 1` encodes the
+//!                    "no birth recorded" case
 //!                    (full_birth_lsn = 0). Powers 's per-volume
 //!                    dead-list emission — see
 //!                    memory.)
@@ -64,14 +72,14 @@
 //!     Unset slots are zero (caller checks bitmap before reading).
 //!   [938..938+24*N]  unit dict (N = unit_count entries × 24 B)
 //!     per unit:
-//!       [ 0.. 4]  pba_delta          u32 BE (v5 NEW; was 8 B inline base_pba)
-//!       [ 4.. 8]  unit_compressed_sz u32 BE
-//!       [ 8..12]  unit_original_sz   u32 BE
-//!       [12..14]  slot_offset        u16 BE
-//!       [14..18]  crc32              u32 BE
-//!       [18..19]  compression        u8
-//!       [19..20]  flags              u8
-//!       [20..24]  birth_delta        u32 BE (v4; see above)
+//!       [ 0.. 5]  pba_delta          u40 BE (v6; u32 in v5)
+//!       [ 5.. 9]  unit_compressed_sz u32 BE
+//!       [ 9..11]  original_blocks    u16 BE (v6; u32 byte count in v5)
+//!       [11..13]  slot_offset        u16 BE
+//!       [13..17]  crc32              u32 BE
+//!       [17..18]  compression        u8
+//!       [18..19]  flags              u8
+//!       [19..24]  birth_delta        u40 BE (v6; u32 in v4/v5)
 //! ```
 //!
 //! # Why slot-indexed (vs popcount-indexed) entries
@@ -85,7 +93,7 @@
 //! writes; packer fills units), so the overhead only appears for
 //! transient sparse states after random deletes.
 //!
-//! # Worst-case sizes for a 128-entry leaf (v5, 24 B/unit, 42 B header)
+//! # Worst-case sizes for a 128-entry leaf (24 B/unit, 42 B header)
 //!
 //! - empty leaf:    42 +    0 +  896 =  938 B
 //! - 1 unit:        42 +   24 +  896 =  962 B
@@ -97,11 +105,9 @@
 //!
 //! `MAX_UNITS_PER_LEAF = 128 = LEAF_ENTRY_COUNT`. The pathological
 //! "every slot a unique unit" case fits exactly (same headroom v3 had
-//! pre-). Workloads that legitimately span > 4 G PBA blocks
-//! within a single 128-LBA leaf range will trip the v5 rebase fallback
-//! in `compact_in_place_full` (mirrors birth_delta's > 4 G LSN edge);
-//! the continuation-page overflow mechanism remains the long-term
-//! mitigation for that case.
+//! pre-). A leaf whose units span >= 2^40 - 1 PBA blocks (4 PiB) or LSNs
+//! still cannot be encoded; `compact_in_place_full` reports it as
+//! `Corruption`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -117,7 +123,11 @@ use crate::paged::format::{LEAF_BITMAP_BYTES, LEAF_ENTRY_COUNT, LEAF_VALUE_SIZE}
 /// v3: per-leaf base_seq + u32 delta, drop on-disk lba_count, 128 unit cap.
 /// v4: per-leaf base_birth_lsn + per-unit u32 birth_delta (28 B unit), 110 unit cap.
 /// v5: per-leaf base_pba + per-unit u32 pba_delta (24 B unit), 128 unit cap.
-pub const COMPACT_VERSION: u8 = 5;
+/// v6: u40 pba_delta / birth_delta, original size as a u16 block count (24 B unit).
+///
+/// The manifest records this value ([`crate::manifest`], `OFF_LEAF_FORMAT`),
+/// so a database written with another leaf format is refused at open.
+pub const COMPACT_VERSION: u8 = 6;
 
 /// Sentinel `seq_delta` value encoding "no seq guard" (full_seq=0).
 pub const SEQ_DELTA_NO_GUARD: u32 = u32::MAX;
@@ -168,7 +178,7 @@ static SEQ_CLAMPS: AtomicU64 = AtomicU64::new(0);
 /// Sentinel `birth_delta` value encoding "no birth recorded"
 /// (full_birth_lsn=0). Used by legacy / scanner direct-insert paths
 /// that don't carry a birth_lsn. Mirrors `SEQ_DELTA_NO_GUARD`'s shape.
-pub const BIRTH_DELTA_NO_RECORD: u32 = u32::MAX;
+pub const BIRTH_DELTA_NO_RECORD: u64 = U40_MAX;
 
 /// Sentinel `pba_delta` value for the transient "unit not yet placed
 /// against a leaf base" state used by `UnitMeta::write_to` when it
@@ -176,7 +186,52 @@ pub const BIRTH_DELTA_NO_RECORD: u32 = u32::MAX;
 /// before the new base is committed to the header). Live on-disk
 /// units always carry a real delta. Mirrors `BIRTH_DELTA_NO_RECORD`'s
 /// shape so the encode/decode patterns stay uniform.
-pub const PBA_DELTA_NO_RECORD: u32 = u32::MAX;
+pub const PBA_DELTA_NO_RECORD: u64 = U40_MAX;
+
+/// Largest value of the 5-byte unit-dict deltas.
+const U40_MAX: u64 = (1 << 40) - 1;
+
+/// Byte offset of the 5-byte `birth_delta` within a unit record.
+const UNIT_BIRTH_DELTA_OFFSET: usize = 19;
+
+/// `pba_delta`: the first 5 bytes of a unit record, big-endian. Read as one
+/// 8-byte load — a record is 24 B, so the load stays inside it.
+#[inline]
+fn read_pba_delta(unit: &[u8]) -> u64 {
+    u64::from_be_bytes(unit[..8].try_into().unwrap()) >> 24
+}
+
+/// `birth_delta`: the last 5 bytes of a unit record, big-endian.
+#[inline]
+fn read_birth_delta(unit: &[u8]) -> u64 {
+    u64::from_be_bytes(
+        unit[COMPACT_UNIT_BYTES - 8..COMPACT_UNIT_BYTES]
+            .try_into()
+            .unwrap(),
+    ) & U40_MAX
+}
+
+#[inline]
+fn write_u40(out: &mut [u8], v: u64) {
+    debug_assert!(v <= U40_MAX);
+    out[..5].copy_from_slice(&v.to_be_bytes()[3..]);
+}
+
+/// Can `v` be stored in a v6 unit record without loss? The record keeps the
+/// original size as a u16 count of 4 KiB blocks, so a size that is not a whole
+/// number of blocks (or above 65535 blocks) has no representation. Callers
+/// check this before touching the leaf.
+#[inline]
+pub(crate) fn check_encodable(unit: &UnitMeta) -> Result<()> {
+    let blocks = unit.unit_original_size / BLOCK_SIZE_4K;
+    if unit.unit_original_size % BLOCK_SIZE_4K != 0 || blocks > u16::MAX as u32 {
+        return Err(MetaDbError::InvalidArgument(format!(
+            "L2P unit original size {} is not 0..=65535 whole 4 KiB blocks (base_pba={})",
+            unit.unit_original_size, unit.base_pba
+        )));
+    }
+    Ok(())
+}
 
 /// Onyx 4 KiB block size used to recover `unit_lba_count` from
 /// `unit_original_size`. Must match
@@ -211,9 +266,9 @@ pub const COMPACT_ENTRIES_OFFSET: usize = COMPACT_HEADER_BYTES;
 /// Byte offset at which the unit dictionary begins.
 pub const COMPACT_UNIT_DICT_OFFSET: usize = COMPACT_ENTRIES_OFFSET + COMPACT_ENTRIES_REGION_BYTES;
 
-/// Size of one unit-dict entry on disk (v5).
+/// Size of one unit-dict entry on disk (v6).
 /// Layout:
-///   `[pba_delta 4 | comp_sz 4 | orig_sz 4 | slot_off 2 | crc32 4 | comp 1 | flags 1 | birth_delta 4]`.
+///   `[pba_delta 5 | comp_sz 4 | orig_blocks 2 | slot_off 2 | crc32 4 | comp 1 | flags 1 | birth_delta 5]`.
 /// (`unit_lba_count` is derived from `unit_original_size` on decode.
 /// `base_pba = header.base_pba + pba_delta` is the full per-unit PBA.)
 pub const COMPACT_UNIT_BYTES: usize = 24;
@@ -226,15 +281,12 @@ pub const DENSE_FOOTPRINT_BYTES: usize = LEAF_BITMAP_BYTES + LEAF_ENTRY_COUNT * 
 
 /// Maximum number of distinct units a single leaf can reference. With
 /// v5 schema (header grew another 8 B for base_pba, unit dict shrank
-/// 4 B because `base_pba` is now a u32 delta against the header base)
+/// 4 B because `base_pba` is now a delta against the header base)
 /// the worst-case footprint is `42 + 896 + N×24` which fits 4032 B up
 /// to **N = 128 = LEAF_ENTRY_COUNT** (`42 + 896 + 128×24 = 4010 B`,
 /// 22 B headroom — same headroom v4 had at N = 110). The pathological
 /// "every slot a unique unit" case (synthetic `--refill_buffers` /
-/// 1-LBA-per-unit) now fits exactly. Workloads that legitimately span
-/// > 4 G PBA blocks within a single leaf trip the rebase fallback in
-/// `compact_in_place_full` and surface Corruption (mirrors
-/// birth_delta's > 4 G LSN edge case).
+/// 1-LBA-per-unit) now fits exactly.
 pub const MAX_UNITS_PER_LEAF: usize = 128;
 
 /// Byte offset (within the leaf payload) of unit `i` in the dictionary.
@@ -269,7 +321,7 @@ pub const fn compact_size(unit_count: usize) -> usize {
 /// the round trip is exact (asserted in `from_value`).
 ///
 /// `birth_lsn` is carried as the full u64 in memory but encoded on disk
-/// as a u32 delta against the leaf-local `base_birth_lsn` (mirrors the
+/// as a u40 delta against the leaf-local `base_birth_lsn` (mirrors the
 /// per-entry seq delta scheme). `0` is the "not yet stamped" sentinel
 /// and is preserved across encode/decode (stored as
 /// [`BIRTH_DELTA_NO_RECORD`]).
@@ -316,7 +368,7 @@ impl UnitMeta {
             (unit.flags & 0x02) != 0
                 || u16::from_be_bytes(v[17..19].try_into().unwrap()) as u32 * BLOCK_SIZE_4K
                     == unit.unit_original_size,
-            "v5 compact encoding requires unit_original_size == lba_count * 4096 (unless FLAG_ZERO)"
+            "compact encoding requires unit_original_size == lba_count * 4096 (unless FLAG_ZERO)"
         );
         let entry = EntryDelta {
             offset_in_unit: u16::from_be_bytes(v[19..21].try_into().unwrap()),
@@ -325,7 +377,7 @@ impl UnitMeta {
         (unit, entry)
     }
 
-    /// Encode unit fields (v5). The 4 B `pba_delta` head and 4 B
+    /// Encode unit fields (v6). The 5 B `pba_delta` head and 5 B
     /// `birth_delta` tail are filled by [`try_write_pba_delta`] /
     /// [`try_write_birth_delta`] which know the leaf-local bases; pure
     /// `write_to` writes both sentinels ("not yet placed against a
@@ -334,18 +386,21 @@ impl UnitMeta {
     /// updated).
     #[inline]
     fn write_to(&self, out: &mut [u8; COMPACT_UNIT_BYTES]) {
-        out[0..4].copy_from_slice(&PBA_DELTA_NO_RECORD.to_be_bytes());
-        out[4..8].copy_from_slice(&self.unit_compressed_size.to_be_bytes());
-        out[8..12].copy_from_slice(&self.unit_original_size.to_be_bytes());
-        out[12..14].copy_from_slice(&self.slot_offset.to_be_bytes());
-        out[14..18].copy_from_slice(&self.crc32.to_be_bytes());
-        out[18] = self.compression;
-        out[19] = self.flags;
-        out[20..24].copy_from_slice(&BIRTH_DELTA_NO_RECORD.to_be_bytes());
+        // Lossless for every unit `check_encodable` accepts.
+        debug_assert!(check_encodable(self).is_ok());
+        let original_blocks = (self.unit_original_size / BLOCK_SIZE_4K) as u16;
+        write_u40(&mut out[0..5], PBA_DELTA_NO_RECORD);
+        out[5..9].copy_from_slice(&self.unit_compressed_size.to_be_bytes());
+        out[9..11].copy_from_slice(&original_blocks.to_be_bytes());
+        out[11..13].copy_from_slice(&self.slot_offset.to_be_bytes());
+        out[13..17].copy_from_slice(&self.crc32.to_be_bytes());
+        out[17] = self.compression;
+        out[18] = self.flags;
+        write_u40(&mut out[UNIT_BIRTH_DELTA_OFFSET..], BIRTH_DELTA_NO_RECORD);
     }
 
-    /// Encode the per-unit `pba_delta` against `base_pba` (v5). Returns
-    /// `NeedsRebase` if the delta would overflow `u32::MAX` (or if
+    /// Encode the per-unit `pba_delta` against `base_pba`. Returns
+    /// `NeedsRebase` if the delta would overflow 40 bits (or if
     /// `base_pba < header.base_pba`); callers must run
     /// [`compact_in_place_with_incoming_pba`] and retry. Mirrors
     /// [`try_write_birth_delta`] but signals "first unit, adopt
@@ -361,7 +416,7 @@ impl UnitMeta {
     ) -> WritePbaOutcome {
         let (delta, outcome) = if !has_base {
             (
-                0u32,
+                0u64,
                 WritePbaOutcome::AdoptedBase {
                     new_base: self.base_pba,
                 },
@@ -370,17 +425,17 @@ impl UnitMeta {
             return WritePbaOutcome::NeedsRebase;
         } else {
             let diff = self.base_pba - base_pba;
-            if diff >= PBA_DELTA_NO_RECORD as u64 {
+            if diff >= PBA_DELTA_NO_RECORD {
                 return WritePbaOutcome::NeedsRebase;
             }
-            (diff as u32, WritePbaOutcome::Written)
+            (diff, WritePbaOutcome::Written)
         };
-        out[0..4].copy_from_slice(&delta.to_be_bytes());
+        write_u40(&mut out[0..5], delta);
         outcome
     }
 
     /// Encode the per-unit `birth_delta` against `base_birth_lsn`.
-    /// Returns `NeedsRebase` if the delta would overflow `u32::MAX`
+    /// Returns `NeedsRebase` if the delta would overflow 40 bits
     /// (or if `birth_lsn < base_birth_lsn`); callers must
     /// [`compact_in_place_with_incoming_birth`] and retry.
     #[inline]
@@ -393,7 +448,7 @@ impl UnitMeta {
             (BIRTH_DELTA_NO_RECORD, WriteBirthOutcome::Written)
         } else if base_birth_lsn == 0 {
             (
-                0u32,
+                0u64,
                 WriteBirthOutcome::AdoptedBase {
                     new_base: self.birth_lsn,
                 },
@@ -402,22 +457,22 @@ impl UnitMeta {
             return WriteBirthOutcome::NeedsRebase;
         } else {
             let diff = self.birth_lsn - base_birth_lsn;
-            if diff >= BIRTH_DELTA_NO_RECORD as u64 {
+            if diff >= BIRTH_DELTA_NO_RECORD {
                 return WriteBirthOutcome::NeedsRebase;
             }
-            (diff as u32, WriteBirthOutcome::Written)
+            (diff, WriteBirthOutcome::Written)
         };
-        out[20..24].copy_from_slice(&delta.to_be_bytes());
+        write_u40(&mut out[UNIT_BIRTH_DELTA_OFFSET..], delta);
         outcome
     }
 
-    /// Decode the 24 B unit dict entry (v5), reconstructing the full
+    /// Decode the 24 B unit dict entry (v6), reconstructing the full
     /// `base_pba` from `header.base_pba` + `pba_delta` and the full
     /// `birth_lsn` from `header.base_birth_lsn` + `birth_delta`.
     #[inline]
     fn read_from(buf: &[u8], base_birth_lsn: u64, base_pba: u64) -> Self {
         debug_assert!(buf.len() >= COMPACT_UNIT_BYTES);
-        let pba_delta = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+        let pba_delta = read_pba_delta(buf);
         // PBA_DELTA_NO_RECORD is a transient sentinel only ever set by
         // `write_to` while a unit is staged before
         // `try_write_pba_delta` commits the real delta. On a live page
@@ -429,36 +484,33 @@ impl UnitMeta {
         let resolved_pba = if pba_delta == PBA_DELTA_NO_RECORD {
             base_pba
         } else {
-            base_pba.wrapping_add(pba_delta as u64)
+            base_pba.wrapping_add(pba_delta)
         };
-        let birth_delta = u32::from_be_bytes(buf[20..24].try_into().unwrap());
+        let birth_delta = read_birth_delta(buf);
         let birth_lsn = if birth_delta == BIRTH_DELTA_NO_RECORD {
             0
         } else {
-            base_birth_lsn.wrapping_add(birth_delta as u64)
+            base_birth_lsn.wrapping_add(birth_delta)
         };
         UnitMeta {
             base_pba: resolved_pba,
-            unit_compressed_size: u32::from_be_bytes(buf[4..8].try_into().unwrap()),
-            unit_original_size: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
-            slot_offset: u16::from_be_bytes(buf[12..14].try_into().unwrap()),
-            crc32: u32::from_be_bytes(buf[14..18].try_into().unwrap()),
-            compression: buf[18],
-            flags: buf[19],
+            unit_compressed_size: u32::from_be_bytes(buf[5..9].try_into().unwrap()),
+            unit_original_size: u16::from_be_bytes(buf[9..11].try_into().unwrap()) as u32
+                * BLOCK_SIZE_4K,
+            slot_offset: u16::from_be_bytes(buf[11..13].try_into().unwrap()),
+            crc32: u32::from_be_bytes(buf[13..17].try_into().unwrap()),
+            compression: buf[17],
+            flags: buf[18],
             birth_lsn,
         }
     }
 
     /// Reconstruct `unit_lba_count` from `unit_original_size`. Used by
-    /// `compose` to write back into the L2pValue bytes 17..19.
+    /// `compose` to write back into the L2pValue bytes 17..19. Exact: a
+    /// decoded size is a u16 block count times 4096.
     #[inline]
     fn lba_count(&self) -> u16 {
-        // Onyx writers always set original_size = lba_count * 4096;
-        // round up just in case (a non-4K-aligned size shouldn't occur
-        // in production but we don't want to truncate silently).
-        self.unit_original_size
-            .div_ceil(BLOCK_SIZE_4K)
-            .min(u16::MAX as u32) as u16
+        (self.unit_original_size / BLOCK_SIZE_4K) as u16
     }
 }
 
@@ -505,7 +557,7 @@ pub(crate) enum WriteBirthOutcome {
     /// `base_birth_lsn` was 0; this unit's `birth_lsn` became the new
     /// base. Caller must persist `new_base` to the leaf header.
     AdoptedBase { new_base: u64 },
-    /// Delta would overflow `u32::MAX` (or `birth_lsn < base_birth_lsn`).
+    /// Delta would overflow 40 bits (or `birth_lsn < base_birth_lsn`).
     /// Caller must run [`compact_in_place_with_incoming_birth`] and
     /// retry.
     NeedsRebase,
@@ -520,7 +572,7 @@ pub(crate) enum WritePbaOutcome {
     /// Header `base_pba` was 0; this unit's `base_pba` became the new
     /// base. Caller must persist `new_base` to the leaf header.
     AdoptedBase { new_base: u64 },
-    /// Delta would overflow `u32::MAX` (or `base_pba < header.base_pba`).
+    /// Delta would overflow 40 bits (or `base_pba < header.base_pba`).
     /// Caller must run [`compact_in_place_with_incoming_pba`] and
     /// retry.
     NeedsRebase,
@@ -934,11 +986,11 @@ pub(crate) fn find_or_append_unit(payload: &mut [u8], target: &UnitMeta) -> Opti
     let base_pba = read_base_pba(payload);
     for i in 0..count {
         let off = unit_offset(i);
-        let delta = u32::from_be_bytes(payload[off..off + 4].try_into().unwrap());
+        let delta = read_pba_delta(&payload[off..off + COMPACT_UNIT_BYTES]);
         let pba = if delta == PBA_DELTA_NO_RECORD {
             base_pba
         } else {
-            base_pba.wrapping_add(delta as u64)
+            base_pba.wrapping_add(delta)
         };
         if pba == target.base_pba && read_unit(payload, i) == *target {
             return Some(i as u8);
@@ -1077,7 +1129,7 @@ pub(crate) fn reuse_dead_unit_in_place(
 }
 
 /// True iff encoding `incoming_birth` against `base_birth_lsn` would
-/// overflow `u32::MAX` or underflow (incoming below base). Used by
+/// overflow 40 bits or underflow (incoming below base). Used by
 /// `find_or_append_unit` to decide whether to bail out for a rebase
 /// before mutating the dict.
 #[inline]
@@ -1092,11 +1144,11 @@ pub(crate) fn needs_birth_rebase(base_birth_lsn: u64, incoming_birth: u64) -> bo
         return true;
     }
     let diff = incoming_birth - base_birth_lsn;
-    diff >= BIRTH_DELTA_NO_RECORD as u64
+    diff >= BIRTH_DELTA_NO_RECORD
 }
 
 /// True iff encoding `incoming_pba` against `base_pba` would overflow
-/// `u32::MAX` or underflow (incoming below base). Used by
+/// 40 bits or underflow (incoming below base). Used by
 /// `find_or_append_unit` to decide whether to bail out for a rebase
 /// before mutating the dict. Mirrors [`needs_birth_rebase`] but takes
 /// an explicit `has_base` flag instead of treating `base_pba == 0` as
@@ -1112,7 +1164,7 @@ pub(crate) fn needs_pba_rebase(base_pba: u64, has_base: bool, incoming_pba: u64)
         return true;
     }
     let diff = incoming_pba - base_pba;
-    diff >= PBA_DELTA_NO_RECORD as u64
+    diff >= PBA_DELTA_NO_RECORD
 }
 
 /// Maximum unit-dict capacity given the payload size. With v4's 4032 B
@@ -1321,14 +1373,14 @@ pub(crate) fn compact_in_place_full(
             WriteUnitOutcome::Written | WriteUnitOutcome::AdoptedBases => {}
             WriteUnitOutcome::NeedsPbaRebase => {
                 return Err(MetaDbError::Corruption(format!(
-                    "compact leaf pba_delta would overflow u32 even after rebase: \
+                    "compact leaf pba_delta would overflow u40 even after rebase: \
                      unit_idx={i} base_pba={} base={}",
                     u.base_pba, resolved_base_pba
                 )));
             }
             WriteUnitOutcome::NeedsBirthRebase => {
                 return Err(MetaDbError::Corruption(format!(
-                    "compact leaf birth_delta would overflow u32 even after rebase: \
+                    "compact leaf birth_delta would overflow u40 even after rebase: \
                      unit_idx={i} birth_lsn={} base={}",
                     u.birth_lsn, resolved_base_birth
                 )));

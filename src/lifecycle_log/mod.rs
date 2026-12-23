@@ -7,13 +7,13 @@
 //! apply time:
 //!
 //! - `TakeSnapshot` (new snapshot id + L2P root incref plan)
-//! - `DropSnapshot` (page-decref list computed at plan time)
 //! - `CreateVolume` (new volume entry)
-//! - `DropVolume` (page-decref list across the whole volume tree)
-//! - `CloneVolume` (frozen source shard roots so the clone survives a
-//!   concurrent `DropSnapshot`)
+//! - `CloneVolume` (frozen source shard roots)
 //! - `PromotionChunk` + `PromotionComplete` (per-chunk incref cursor)
 //! - `Discard` (range-delete intent that bypasses the buffer today)
+//!
+//! Dropping a snapshot or a volume needs no record: the sync cycle that
+//! publishes the manifest without it is the drop (`crate::db`, `drop.rs`).
 //!
 //! These live in a single append-only journal file under
 //! `lifecycle_log/lifecycle-{start_seq:020}.log`. Each record carries
@@ -46,6 +46,17 @@ pub mod writer;
 mod tests;
 
 pub use journal::{LifecycleJournal, LifecycleRecord};
-pub use op::{DropMergeTarget, LifecycleOp};
+pub use op::LifecycleOp;
 pub use ring::{BLOCK_SIZE as RING_BLOCK_SIZE, JournalDevice, MemJournalDevice, RingJournal};
 pub use writer::LifecycleWriter;
+
+/// Refuse a record body the frame format cannot carry.
+fn check_body_len(len: usize) -> crate::error::Result<()> {
+    if len > record::WAL_MAX_BODY {
+        return Err(crate::error::MetaDbError::InvalidArgument(format!(
+            "lifecycle body too large: {len} bytes exceeds WAL_MAX_BODY {}",
+            record::WAL_MAX_BODY
+        )));
+    }
+    Ok(())
+}

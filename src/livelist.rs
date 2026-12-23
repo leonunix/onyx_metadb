@@ -471,18 +471,14 @@ where
 
 /// Cancel matched `(pid, birth)` ALLOC/FREE pairs from a chain's records,
 /// returning the surviving live-ALLOC records. A FREE cancels the most
-/// recent un-cancelled ALLOC of the same `(pid, birth)`. Records arrive
-/// tail-first from [`read_chain_records`], so they are sorted by
-/// `event_lsn` first to apply the events in birth order. Used by both
-/// condense and the offline verify equality check.
+/// recent un-cancelled ALLOC of the same `(pid, birth)`, wherever the two stand
+/// in the chain: a fold works through its LBAs, not through its LSNs, so the op
+/// that made an index page can be younger than the one that emptied it again.
+/// Used by both condense and the offline verify equality check.
 pub fn live_allocs(mut records: Vec<LiveRecord>) -> Result<Vec<LiveRecord>> {
     use std::collections::HashMap;
-    // Sort ALLOC strictly before FREE at an otherwise-equal key so a pair
-    // born and freed in the SAME op (`event_lsn == birth_lsn`, e.g. a delete
-    // that COWs then prunes a leaf in one op) always cancels — independent of
-    // the order they were captured / drained / segmented in. `kind == Free`
-    // sorts as 1 (after `Alloc`'s 0).
-    records.sort_by_key(|r| (r.event_lsn, r.pid, r.birth_lsn, r.kind == LiveKind::Free));
+    // Every ALLOC before every FREE.
+    records.sort_by_key(|r| (r.kind == LiveKind::Free, r.event_lsn));
     // (pid, birth) -> stack of outstanding ALLOC records.
     let mut outstanding: HashMap<(PageId, Lsn), Vec<LiveRecord>> = HashMap::new();
     for r in records {
@@ -638,6 +634,12 @@ mod tests {
         assert!(surviving.contains(&(12, 3)));
         assert!(!surviving.contains(&(10, 1)));
         assert_eq!(live.len(), 2);
+    }
+
+    #[test]
+    fn live_allocs_cancels_a_free_that_carries_an_older_lsn() {
+        let records = vec![free(7, 25, 24), alloc(7, 25, 25), alloc(8, 25, 25)];
+        assert_eq!(live_allocs(records).unwrap(), vec![alloc(8, 25, 25)]);
     }
 
     #[test]

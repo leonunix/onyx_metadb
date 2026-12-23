@@ -26,9 +26,10 @@ use std::sync::Arc;
 use crate::error::{MetaDbError, Result};
 use crate::page::{PAGE_PAYLOAD_SIZE, Page, PageHeader, PageType};
 use crate::page_store::PageStore;
+use crate::paged::leaf_compact::COMPACT_VERSION;
 use crate::testing::faults::{FaultController, FaultPoint};
 use crate::types::{
-    Bfg, Lsn, MANIFEST_PAGE_A, MANIFEST_PAGE_B, NULL_PAGE, PageId, SnapshotId, VolumeOrdinal,
+    Bfg, Lba, Lsn, MANIFEST_PAGE_A, MANIFEST_PAGE_B, NULL_PAGE, PageId, SnapshotId, VolumeOrdinal,
 };
 
 /// Version of the current manifest body layout.
@@ -89,9 +90,8 @@ use crate::types::{
 ///
 /// - `lifecycle_replay_seq` (offset 68): the highest lifecycle-log
 ///   record seq whose effects are covered by this checkpoint. The
-///   handful of ops that the buffer cannot carry (DropSnapshot,
-///   DropVolume, CloneVolume, PromotionChunk/Complete, CreateVolume,
-///   TakeSnapshot, Discard) live in `/mnt/onyx-meta/lifecycle.log`;
+///   handful of ops that the buffer cannot carry (CloneVolume,
+///   PromotionChunk/Complete, CreateVolume, Discard) live in `/mnt/onyx-meta/lifecycle.log`;
 ///   recovery replays records with seq > this value.
 ///
 /// `OFF_VARIABLE_START` shifts from 60 → 76. Old v15 manifests are
@@ -100,7 +100,7 @@ use crate::types::{
 /// v17: added a
 /// second top-level shard group — the per-L2P-page refcount store
 /// (`crate::l2p_page_rc::L2pPageRc`, the eventual replacement for the
-/// page-header `refcount` byte). The fixed-header `OFF_RESERVED_28`
+/// page-header `refcount` byte). The fixed-header offset-28
 /// slot now carries `l2p_page_rc_shard_count: u32`, and the variable
 /// region grows two arrays right after the refcount arrays:
 /// `l2p_page_rc_shard_roots [count × 8]` then
@@ -275,10 +275,13 @@ const OFF_FREE_LIST_HEAD: usize = 12;
 const OFF_SHARD_COUNT: usize = 20;
 const OFF_DEDUP_SHARDS: usize = 24;
 // v7 used this slot for `dedup_reverse_level_count`; v8..v16 reserved it
-// (zero-filled). v17 repurposed it for `l2p_page_rc_shard_count: u32`;
-// v22 DELETED the per-L2P-page refcount store, so the slot reverts to
-// reserved (zero-filled). Decoders dispatch on the version field above.
-const OFF_RESERVED_28: usize = 28;
+// (zero-filled). v17 repurposed it for `l2p_page_rc_shard_count: u32`, v22
+// deleted that store and zero-filled the slot again. It now holds the L2P leaf
+// format the database's leaves are written in
+// (`paged::leaf_compact::COMPACT_VERSION`, u32). Leaves are not migrated, so a
+// different value (0 = written before the slot was used, leaf format v5) is
+// refused at open instead of failing on the first leaf read.
+const OFF_LEAF_FORMAT: usize = 28;
 const OFF_NEXT_SNAPSHOT_ID: usize = 32;
 const OFF_NEXT_VOLUME_ORD: usize = 40;
 // 42..44 reserved for alignment / future flags
@@ -317,19 +320,22 @@ const OFF_VARIABLE_START: usize = 116;
 /// l2p_roots_page(8) + created_lsn(8). v18 (BFG) appends
 /// `page_dead_list_tail_pid(8)` at offset 32, growing the row 32 → 40.
 /// The 6 bytes at 10..16 stay reserved for future per-snapshot flags.
-const SNAPSHOT_ENTRY_SIZE: usize = 48;
+/// `released_below(8)` came with leaf format v6, which no older database opens
+/// under, hence without a body version of its own.
+const SNAPSHOT_ENTRY_SIZE: usize = 56;
 /// Byte offset of `page_dead_list_tail_pid` within a v18 snapshot row.
 const OFF_SNAP_PAGE_DEADLIST_TAIL: usize = 32;
 /// v21: byte offset of `capture_watermark` within the snapshot row.
 const OFF_SNAP_CAPTURE_WATERMARK: usize = 40;
+const OFF_SNAP_RELEASED_BELOW: usize = 48;
 
 const _: () = {
     assert!(OFF_BODY_VERSION + 4 == OFF_CHECKPOINT_LSN);
     assert!(OFF_CHECKPOINT_LSN + 8 == OFF_FREE_LIST_HEAD);
     assert!(OFF_FREE_LIST_HEAD + 8 == OFF_SHARD_COUNT);
     assert!(OFF_SHARD_COUNT + 4 == OFF_DEDUP_SHARDS);
-    assert!(OFF_DEDUP_SHARDS + 4 == OFF_RESERVED_28);
-    assert!(OFF_RESERVED_28 + 4 == OFF_NEXT_SNAPSHOT_ID);
+    assert!(OFF_DEDUP_SHARDS + 4 == OFF_LEAF_FORMAT);
+    assert!(OFF_LEAF_FORMAT + 4 == OFF_NEXT_SNAPSHOT_ID);
     assert!(OFF_NEXT_SNAPSHOT_ID + 8 == OFF_NEXT_VOLUME_ORD);
     assert!(OFF_NEXT_VOLUME_ORD + 4 == OFF_SNAPSHOT_COUNT);
     assert!(OFF_SNAPSHOT_COUNT + 4 == OFF_VOLUME_COUNT);
@@ -342,9 +348,9 @@ const _: () = {
     assert!(OFF_PAGE_HIGH_WATER + 8 == OFF_JOURNAL_RING_HEAD);
     assert!(OFF_JOURNAL_RING_HEAD + 8 == OFF_DEDUP_MIGRATION_OLD_HEAD);
     assert!(OFF_DEDUP_MIGRATION_OLD_HEAD + 8 == OFF_VARIABLE_START);
-    assert!(SNAPSHOT_ENTRY_SIZE == 48);
     assert!(OFF_SNAP_PAGE_DEADLIST_TAIL + 8 == OFF_SNAP_CAPTURE_WATERMARK);
-    assert!(OFF_SNAP_CAPTURE_WATERMARK + 8 == SNAPSHOT_ENTRY_SIZE);
+    assert!(OFF_SNAP_CAPTURE_WATERMARK + 8 == OFF_SNAP_RELEASED_BELOW);
+    assert!(OFF_SNAP_RELEASED_BELOW + 8 == SNAPSHOT_ENTRY_SIZE);
 };
 
 /// Maximum number of shard roots that fit in one snapshot-roots page.
@@ -469,6 +475,10 @@ pub struct SnapshotEntry {
     /// concurrency) so `birth_lsn(P) <= youngest ⟺ P captured` stays exact.
     /// `created_lsn` keeps its `last_applied` value for dedup/lineage/ordering.
     pub capture_watermark: Lsn,
+    /// Below this LBA the snapshot no longer pins the blocks it maps: they were
+    /// given up on the way to dropping it, and may be reused. Non-zero means
+    /// that nothing but dropping it is left to do with the snapshot.
+    pub released_below: Lba,
 }
 
 impl SnapshotEntry {
@@ -493,7 +503,8 @@ pub(crate) use snapshot_roots::{load_snapshot_roots, write_snapshot_roots_page};
 pub use store::{LoadedManifest, ManifestStore};
 pub(crate) use store::{catalog_chain_pids_all_slots, free_list_reserve_pids_all_slots};
 pub use volume::{
-    VOLUME_ENTRY_FIXED_SIZE, VOLUME_FLAG_CLONE_LINEAGE, VOLUME_FLAG_DROP_PENDING, VolumeEntry,
+    VOLUME_ENTRY_FIXED_SIZE, VOLUME_FLAG_CLONE_LINEAGE, VOLUME_FLAG_CLONE_SOURCE,
+    VOLUME_FLAG_DROP_PENDING, VolumeEntry,
     decode_volume_entry_inline, encode_volume_entry_inline, volume_entry_inline_size,
 };
 
@@ -818,9 +829,8 @@ impl Manifest {
             .copy_from_slice(&(refcount_shard_count as u32).to_le_bytes());
         p[OFF_DEDUP_SHARDS..OFF_DEDUP_SHARDS + 4]
             .copy_from_slice(&(dedup_shards as u32).to_le_bytes());
-        // v22: OFF_RESERVED_28 (the former v17 l2p_page_rc shard-count slot) is
-        // reserved again — left zero-filled by `p.fill(0)` above.
-        let _ = OFF_RESERVED_28;
+        p[OFF_LEAF_FORMAT..OFF_LEAF_FORMAT + 4]
+            .copy_from_slice(&u32::from(COMPACT_VERSION).to_le_bytes());
         p[OFF_NEXT_SNAPSHOT_ID..OFF_NEXT_SNAPSHOT_ID + 8]
             .copy_from_slice(&self.next_snapshot_id.to_le_bytes());
         p[OFF_NEXT_VOLUME_ORD..OFF_NEXT_VOLUME_ORD + 2]
@@ -915,7 +925,7 @@ impl Manifest {
 
     /// Serialise the snapshot table into the byte stream that
     /// [`crate::manifest::catalog`] splits across the snapshot chain. Each
-    /// 48-byte row mirrors the former inline layout; every entry must carry a
+    /// row mirrors the former inline layout; every entry must carry a
     /// durable `l2p_roots_page` (the check that used to live in `encode`).
     pub(crate) fn encode_snapshot_catalog_bytes(&self) -> Result<Vec<u8>> {
         for entry in &self.snapshots {
@@ -938,8 +948,33 @@ impl Manifest {
                 .copy_from_slice(&entry.page_dead_list_tail_pid.to_le_bytes());
             r[OFF_SNAP_CAPTURE_WATERMARK..OFF_SNAP_CAPTURE_WATERMARK + 8]
                 .copy_from_slice(&entry.capture_watermark.to_le_bytes());
+            r[OFF_SNAP_RELEASED_BELOW..OFF_SNAP_RELEASED_BELOW + 8]
+                .copy_from_slice(&entry.released_below.to_le_bytes());
         }
         Ok(buf)
+    }
+
+    /// Snapshot `id`, for anything but dropping it.
+    pub(crate) fn readable_snapshot(&self, id: SnapshotId) -> Result<&SnapshotEntry> {
+        let snapshot = self
+            .find_snapshot(id)
+            .ok_or_else(|| MetaDbError::InvalidArgument(format!("unknown snapshot id {id}")))?;
+        if snapshot.released_below > 0 {
+            return Err(MetaDbError::InvalidArgument(format!(
+                "snapshot {id} is half dropped and holds its blocks no longer; drop it again",
+            )));
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn release_snapshot_below(&mut self, id: SnapshotId, lba: Lba) -> Result<()> {
+        let snapshot = self
+            .snapshots
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| MetaDbError::Corruption(format!("release of unknown snapshot {id}")))?;
+        snapshot.released_below = snapshot.released_below.max(lba);
+        Ok(())
     }
 
     fn decode(page: &Page, page_store: &PageStore) -> Result<Self> {
@@ -1006,9 +1041,14 @@ impl Manifest {
                 "manifest refcount shard_count {refcount_shard_count} exceeds page capacity {MAX_SHARD_ROOTS_PER_PAGE}",
             )));
         }
-        // v22: OFF_RESERVED_28 (the former v17 l2p_page_rc shard-count slot)
-        // is reserved/zero again and ignored.
-        let _ = OFF_RESERVED_28;
+        let leaf_format =
+            u32::from_le_bytes(p[OFF_LEAF_FORMAT..OFF_LEAF_FORMAT + 4].try_into().unwrap());
+        if leaf_format != u32::from(COMPACT_VERSION) {
+            return Err(MetaDbError::Corruption(format!(
+                "database uses L2P leaf format {leaf_format} (0 = v5 or older), this binary only \
+                 reads v{COMPACT_VERSION}; leaves are not migrated, recreate the database",
+            )));
+        }
         let dedup_shards = u32::from_le_bytes(
             p[OFF_DEDUP_SHARDS..OFF_DEDUP_SHARDS + 4]
                 .try_into()
@@ -1219,6 +1259,11 @@ fn decode_snapshot_catalog_bytes(
             l2p_shard_roots,
             page_dead_list_tail_pid,
             capture_watermark,
+            released_below: u64::from_le_bytes(
+                r[OFF_SNAP_RELEASED_BELOW..OFF_SNAP_RELEASED_BELOW + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
         });
     }
     Ok(snapshots)

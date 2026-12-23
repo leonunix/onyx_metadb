@@ -615,10 +615,10 @@ pub struct Config {
     /// PBA→hash index). The snapshot / descendant-branch pin checks still bail
     /// the whole volume, which covers ACTIVE clones, but a clone that finished
     /// promotion (parent_vol_ord cleared) is no longer pinned — so this flag is
-    /// only correct when the DB **never** creates snapshots or clones, i.e.
-    /// every `rc > 0` is class (a). Onyx — which exposes no snapshot/clone in
-    /// its CLI or meta layer — sets this true; metadb standalone (and any DB
-    /// that uses snapshot/clone) MUST leave it false.
+    /// only correct when the DB **never** promotes a clone, i.e. every
+    /// `rc > 0` is class (a). Onyx, whose clones stay dependent on their source,
+    /// sets this true; metadb standalone (and any DB that promotes clones) MUST
+    /// leave it false.
     pub lineage_gc_drop_dedup_shared: bool,
 }
 
@@ -715,7 +715,7 @@ impl Config {
             lineage_gc_enabled: false,
             lineage_gc_interval_ms: 1000,
             lineage_gc_max_cycles_per_wake: 256,
-            // Conservative default: only onyx (no snapshot/clone) flips this on.
+            // Conservative default: only onyx (promotes no clone) flips this on.
             lineage_gc_drop_dedup_shared: false,
             rebuild_free_list_on_open: true,
             reclaim_orphans_on_open: true,

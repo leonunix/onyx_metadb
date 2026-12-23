@@ -78,6 +78,7 @@ fn snap(
         l2p_shard_roots: bx(l2p),
         page_dead_list_tail_pid: NULL_PAGE,
         capture_watermark: lsn,
+        released_below: 0,
     }
 }
 
@@ -100,6 +101,7 @@ fn boot_vol_at(shard_count: u32, roots: &[PageId], checkpoint_lsn: Lsn) -> Volum
         dead_list_tail_pid: NULL_PAGE,
         parent_vol_ord: None,
         branched_at_lsn: 0,
+        source_snapshot: None,
         promotion_cursor: None,
         page_dead_list_head_pid: NULL_PAGE,
         page_dead_list_tail_pid: NULL_PAGE,
@@ -444,6 +446,29 @@ fn decode_rejects_unsupported_body_versions() {
     }
 }
 
+/// Leaves are not migrated between leaf formats, so a database whose manifest
+/// names another one (0 = written before the field existed) must be refused at
+/// open, not fail on its first leaf read.
+#[test]
+fn decode_rejects_another_leaf_format() {
+    let dir = TempDir::new().unwrap();
+    let ps = mk_store(&dir);
+    for bad_format in [0u32, u32::from(COMPACT_VERSION) - 1, u32::from(COMPACT_VERSION) + 1] {
+        let mut page = Page::new(PageHeader::new(PageType::Manifest, 1));
+        {
+            let p = page.payload_mut();
+            p[OFF_BODY_VERSION..OFF_BODY_VERSION + 4]
+                .copy_from_slice(&MANIFEST_BODY_VERSION.to_le_bytes());
+            p[OFF_LEAF_FORMAT..OFF_LEAF_FORMAT + 4].copy_from_slice(&bad_format.to_le_bytes());
+        }
+        page.seal();
+        match Manifest::decode(&page, &ps).unwrap_err() {
+            MetaDbError::Corruption(msg) => assert!(msg.contains("L2P leaf format"), "{msg}"),
+            e => panic!("expected corruption, got {e}"),
+        }
+    }
+}
+
 #[test]
 fn v6_volumes_table_round_trip() {
     // Exercise multi-volume encode/decode with non-zero ords and a
@@ -483,6 +508,7 @@ fn v6_volumes_table_round_trip() {
                 dead_list_tail_pid: NULL_PAGE,
                 parent_vol_ord: None,
                 branched_at_lsn: 0,
+                source_snapshot: None,
                 promotion_cursor: None,
                 page_dead_list_head_pid: NULL_PAGE,
                 page_dead_list_tail_pid: NULL_PAGE,
@@ -606,6 +632,7 @@ fn volume_entry_inline_round_trip() {
         dead_list_tail_pid: NULL_PAGE,
         parent_vol_ord: None,
         branched_at_lsn: 0,
+        source_snapshot: None,
         promotion_cursor: None,
         page_dead_list_head_pid: NULL_PAGE,
         page_dead_list_tail_pid: NULL_PAGE,
@@ -637,6 +664,7 @@ fn volume_entry_inline_rejects_shard_count_mismatch() {
         dead_list_tail_pid: NULL_PAGE,
         parent_vol_ord: None,
         branched_at_lsn: 0,
+        source_snapshot: None,
         promotion_cursor: None,
         page_dead_list_head_pid: NULL_PAGE,
         page_dead_list_tail_pid: NULL_PAGE,
@@ -666,6 +694,7 @@ fn volume_entry_inline_rejects_buffer_too_small() {
         dead_list_tail_pid: NULL_PAGE,
         parent_vol_ord: None,
         branched_at_lsn: 0,
+        source_snapshot: None,
         promotion_cursor: None,
         page_dead_list_head_pid: NULL_PAGE,
         page_dead_list_tail_pid: NULL_PAGE,
@@ -696,6 +725,7 @@ fn volume_entry_decode_rejects_truncated_roots() {
         dead_list_tail_pid: NULL_PAGE,
         parent_vol_ord: None,
         branched_at_lsn: 0,
+        source_snapshot: None,
         promotion_cursor: None,
         page_dead_list_head_pid: NULL_PAGE,
         page_dead_list_tail_pid: NULL_PAGE,
@@ -731,6 +761,7 @@ fn volume_entry_many_back_to_back() {
             dead_list_tail_pid: NULL_PAGE,
             parent_vol_ord: None,
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: None,
             page_dead_list_head_pid: NULL_PAGE,
             page_dead_list_tail_pid: NULL_PAGE,
@@ -750,6 +781,7 @@ fn volume_entry_many_back_to_back() {
             dead_list_tail_pid: NULL_PAGE,
             parent_vol_ord: None,
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: None,
             page_dead_list_head_pid: NULL_PAGE,
             page_dead_list_tail_pid: NULL_PAGE,
@@ -769,6 +801,7 @@ fn volume_entry_many_back_to_back() {
             dead_list_tail_pid: NULL_PAGE,
             parent_vol_ord: None,
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: None,
             page_dead_list_head_pid: NULL_PAGE,
             page_dead_list_tail_pid: NULL_PAGE,
@@ -838,6 +871,7 @@ fn v11_per_shard_durable_seq_round_trip() {
             dead_list_tail_pid: NULL_PAGE,
             parent_vol_ord: None,
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: None,
             page_dead_list_head_pid: NULL_PAGE,
             page_dead_list_tail_pid: NULL_PAGE,
@@ -1036,6 +1070,7 @@ fn v10_manifest_is_rejected_after_flag_day_to_v12() {
             dead_list_tail_pid: NULL_PAGE,
             parent_vol_ord: None,
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: None,
             page_dead_list_head_pid: NULL_PAGE,
             page_dead_list_tail_pid: NULL_PAGE,
@@ -1079,6 +1114,7 @@ fn v14_volume_entry_round_trip_carries_lineage_fields() {
         dead_list_tail_pid: 0x5555_6666_7777_8888,
         parent_vol_ord: Some(9),
         branched_at_lsn: 0xDEAD_BEEF,
+        source_snapshot: Some(0xC10E),
         promotion_cursor: Some(0x1234),
         page_dead_list_head_pid: 0x9999_AAAA_BBBB_CCCC,
         page_dead_list_tail_pid: 0xDDDD_EEEE_FFFF_0001,
@@ -1110,6 +1146,7 @@ fn v14_volume_entry_round_trip_carries_lineage_fields() {
         dead_list_tail_pid: NULL_PAGE,
         parent_vol_ord: None,
         branched_at_lsn: 0,
+        source_snapshot: None,
         promotion_cursor: None,
         page_dead_list_head_pid: NULL_PAGE,
         page_dead_list_tail_pid: NULL_PAGE,

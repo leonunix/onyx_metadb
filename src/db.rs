@@ -29,12 +29,11 @@ use crate::manifest::{
 };
 use crate::metrics::{MetaMetrics, MetaMetricsSnapshot};
 use crate::op::WalOp;
-use crate::page::PageType;
 use crate::page_store::PageStore;
 use crate::paged::PagedL2p;
 use crate::paged::{DiffEntry, L2pValue};
 use crate::testing::faults::{FaultController, FaultPoint};
-use crate::tx::{ApplyOutcome, Transaction};
+use crate::tx::{ApplyOutcome, FreedMappings, OnFreed, Transaction};
 use crate::types::{FIRST_DATA_PAGE, Lba, Lsn, PageId, Pba, SnapshotId, VolumeOrdinal};
 use crate::verify;
 
@@ -197,20 +196,25 @@ pub struct Db {
     /// Notified whenever a dispatch reservation is registered, becomes
     /// durable, or completes.
     dispatch_cvar: Condvar,
+    /// Held for the whole of `take_snapshot`, `clone_volume`, `drop_snapshot`
+    /// and `drop_volume`, so the set of trees a drop is planned against stays
+    /// fixed while no gate is held. Outermost lock, before `drop_gate`.
+    lifecycle_op_lock: Mutex<()>,
+    /// Without BFG threads the callers of `flush_with_gate` run the sync cycles
+    /// themselves, one at a time. Taken before the open BFG is rolled; the
+    /// holder waits for commits in flight and `apply_gate`, never `drop_gate`.
+    inline_sync: Mutex<()>,
+    /// The drop the next sync cycle publishes (see `drop.rs`).
+    pending_drop: Mutex<Option<drop::PendingDrop>>,
     /// Snapshot readers hold a shared guard; `drop_snapshot` takes the
     /// exclusive side so it can't free pages still visible to a live view.
     snapshot_views: RwLock<()>,
-    /// Serialises `drop_snapshot` against *all* other mutations.
-    /// Every write path in [`commit_ops`](Self::commit_ops) (user writes,
-    /// incref/decref, dedup puts) takes the read side; `drop_snapshot`
-    /// takes the write side. This is necessary because the drop plan
-    /// is rc-dependent — a concurrent `cow_for_write` landing between
-    /// plan computation and WAL apply can change the rcs of pages
-    /// shared with the snapshot, invalidating the cascade decisions
-    /// baked into the plan. The normal `apply_gate` is insufficient
-    /// because concurrent submitters queue WAL records *before*
-    /// taking the apply gate, so their ops can sneak between our plan
-    /// and our apply.
+    /// Stops every commit. Every write path in
+    /// [`commit_ops`](Self::commit_ops) (user writes, incref/decref, dedup
+    /// puts) takes the read side; lifecycle ops take the write side for the
+    /// steps that need the trees to stand still. The normal `apply_gate` is
+    /// insufficient because concurrent submitters queue WAL records *before*
+    /// taking the apply gate.
     ///
     /// Lock order: `drop_gate` → `apply_gate` → `volumes` →
     /// `manifest_state` → shard mutex → `snapshot_views`. Everyone
@@ -428,10 +432,13 @@ pub struct Db {
     /// lifecycle-log seq whose effects are in memory. Persisted as
     /// `manifest.lifecycle_replay_seq`.
     pub(crate) lifecycle_applied_watermark: AtomicU64,
+    /// Which journal records the manifest of a given BFG may claim; see
+    /// [`LifecycleReplayTracker`].
+    pub(crate) lifecycle_replay: Mutex<LifecycleReplayTracker>,
     /// Buffer-backed lifecycle journal. `Some` iff the embedder selected a
     /// non-WAL [`crate::config::MetaDbJournalMode`]: in that mode lifecycle ops
-    /// (`CreateVolume`, `DropVolume`, `CloneVolume`, `DropSnapshot`, promotion
-    /// records) bypass the WAL and append a single
+    /// (`CreateVolume`, `CloneVolume`, `Discard`, promotion records)
+    /// bypass the WAL and append a single
     /// [`crate::lifecycle_log::op::LifecycleOp`] record per fsync. WAL mode
     /// leaves the field `None` and the existing `submit_wal_ops` path is
     /// unchanged.
@@ -491,9 +498,49 @@ pub type FreedPbasSink = Arc<dyn Fn(VolumeOrdinal, Vec<Pba>) + Send + Sync>;
 
 /// Callback that receives `(pba, replaced mapping)` for every PBA an rc-async
 /// commit's refcount stages drove to zero — the same set the synchronous path
-/// reports through `ApplyOutcome::L2pRemap{,Range}::freed_pba(s)`. Runs on a
-/// refcount apply lane; it must not block or call back into metadb.
+/// reports through `ApplyOutcome::L2pRemap{,Range}::freed_pba(s)` — and for
+/// those [`Db::restore_volume_to_snapshot`] frees. Runs on a refcount apply
+/// lane; it must not block or call back into metadb.
 pub type RcFreedSink = Arc<dyn Fn(Vec<(Pba, L2pValue)>) + Send + Sync>;
+
+/// Lifecycle journal records no durable manifest covers yet.
+///
+/// A record's effects are staged into the BFG its caller entered, so only that
+/// group's manifest (or a later one) may claim it. While group `N` is being
+/// synced an op can append and apply in `N + 1`; stamping the newest applied
+/// seq into `N`'s manifest would mark that record replayed-for-good with its
+/// effects still only in RAM.
+#[derive(Default)]
+pub(crate) struct LifecycleReplayTracker {
+    /// seq -> (bfg, applied).
+    open: BTreeMap<u64, (crate::types::Bfg, bool)>,
+}
+
+impl LifecycleReplayTracker {
+    fn appended(&mut self, seq: u64, bfg: crate::types::Bfg) {
+        self.open.insert(seq, (bfg, false));
+    }
+
+    fn applied(&mut self, seq: u64) {
+        if let Some(record) = self.open.get_mut(&seq) {
+            record.1 = true;
+        }
+    }
+
+    /// Highest seq `S` such that every record `<= S` is applied and belongs to
+    /// a group `<= bfg`. `newest` is the highest applied seq.
+    fn covered_by(&self, bfg: crate::types::Bfg, newest: u64) -> u64 {
+        self.open
+            .iter()
+            .find(|(_, (record_bfg, applied))| !applied || *record_bfg > bfg)
+            .map_or(newest, |(seq, _)| newest.min(seq - 1))
+    }
+
+    /// A manifest stamped with `seq` is durable.
+    fn published(&mut self, seq: u64) {
+        self.open = self.open.split_off(&(seq + 1));
+    }
+}
 
 struct ManifestState {
     store: ManifestStore,
@@ -556,11 +603,15 @@ struct DispatchEntry {
     durable: bool,
 }
 
-/// Snapshot view info cached per volume. Kept for snapshot-aware readers and
-/// compatibility with older remap code; RangeDelete no longer uses it for PBA
-/// refcount decisions.
+/// One snapshot that pins what a volume maps, cached per volume.
 #[derive(Clone, Debug)]
 struct SnapInfo {
+    id: SnapshotId,
+    /// `false` for the snapshot a clone was branched from. That one belongs to
+    /// the source volume: it matters to the clone's refcounts only (what the
+    /// clone inherited is counted once, for the snapshot), while the L2P pages
+    /// they share are tracked by `clone_cow_pinners`.
+    own: bool,
     created_lsn: Lsn,
     /// The snapshot's fold-watermark (`max(root.birth_lsn)` over captured
     /// roots). The birth COW-kill oracle (`youngest_snap_lsn`) feeds on
@@ -573,6 +624,37 @@ struct SnapInfo {
     /// captured from the same shard group at take time, so the indices
     /// align).
     l2p_shard_roots: Box<[PageId]>,
+    /// See [`SnapshotEntry::released_below`].
+    released_below: Lba,
+}
+
+impl SnapInfo {
+    fn new(entry: &SnapshotEntry, own: bool) -> Self {
+        Self {
+            id: entry.id,
+            own,
+            released_below: entry.released_below,
+            created_lsn: entry.created_lsn,
+            capture_watermark: entry.capture_watermark,
+            l2p_shard_roots: entry.l2p_shard_roots.clone(),
+        }
+    }
+
+    /// The pins of volume `vol`: its own snapshots and, for a clone, its
+    /// `source` ([`Volume::source_snapshot`]).
+    fn of_volume(
+        snapshots: &[SnapshotEntry],
+        vol: VolumeOrdinal,
+        source: Option<SnapshotId>,
+    ) -> Vec<Self> {
+        let source = snapshots.iter().find(|s| Some(s.id) == source);
+        snapshots
+            .iter()
+            .filter(|s| s.vol_ord == vol)
+            .map(|s| Self::new(s, true))
+            .chain(source.map(|s| Self::new(s, false)))
+            .collect()
+    }
 }
 
 type ApplyWork = Box<dyn FnOnce() + Send + 'static>;
@@ -1335,6 +1417,8 @@ struct Volume {
     /// `0` if no parent. Lineage GC uses this to decide whether parent
     /// PBAs in `[birth, death)` are still observable from descendants.
     branched_at_lsn: Lsn,
+    /// See [`VolumeEntry::source_snapshot`].
+    source_snapshot: Option<SnapshotId>,
     /// Background promotion walker progress. `Some(lba)` while the
     /// walker still has work to do; `None` when idle. Mutated only by
     /// the walker thread under `apply_gate.read()` and cleared by the
@@ -1352,6 +1436,13 @@ fn fresh_page_dead_lists(nshards: usize) -> Vec<Arc<crate::deadlist::DeadListSta
 }
 
 impl Volume {
+    fn mark_clone_source(&self) {
+        self.flags.fetch_or(
+            crate::manifest::VOLUME_FLAG_CLONE_SOURCE,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     fn new(ord: VolumeOrdinal, shards: Vec<L2pShard>, created_lsn: Lsn) -> Self {
         let nshards = shards.len();
         Self {
@@ -1372,6 +1463,7 @@ impl Volume {
             promoted_log_tail_pid: AtomicU64::new(crate::types::NULL_PAGE),
             parent_vol_ord: parking_lot::RwLock::new(None),
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: parking_lot::RwLock::new(None),
         }
     }
@@ -1402,6 +1494,7 @@ impl Volume {
             promoted_log_tail_pid: AtomicU64::new(crate::types::NULL_PAGE),
             parent_vol_ord: parking_lot::RwLock::new(None),
             branched_at_lsn: 0,
+            source_snapshot: None,
             promotion_cursor: parking_lot::RwLock::new(None),
         }
     }
@@ -1428,6 +1521,7 @@ impl Volume {
         tail_pid: crate::types::PageId,
         parent_vol_ord: Option<VolumeOrdinal>,
         branched_at_lsn: Lsn,
+        source_snapshot: Option<SnapshotId>,
         promotion_cursor: Option<crate::types::Lba>,
         page_dead_list_head_pid: crate::types::PageId,
         page_dead_list_tail_pid: crate::types::PageId,
@@ -1465,8 +1559,15 @@ impl Volume {
             promoted_log_tail_pid: AtomicU64::new(promoted_log_tail_pid),
             parent_vol_ord: parking_lot::RwLock::new(parent_vol_ord),
             branched_at_lsn,
+            source_snapshot,
             promotion_cursor: parking_lot::RwLock::new(promotion_cursor),
         }
+    }
+
+    /// The snapshot this clone was branched from; `None` for a volume that is
+    /// no clone, or no longer depends on it.
+    fn source_snapshot(&self) -> Option<SnapshotId> {
+        self.parent_vol_ord.read().and(self.source_snapshot)
     }
 }
 
@@ -1613,7 +1714,10 @@ mod apply;
 mod async_reclaim;
 mod bfg_quiesce;
 mod bfg_sync;
+mod chunked;
 mod commit;
+mod drop;
+mod exclusive;
 mod helpers;
 mod indexes;
 mod l2p;
@@ -1624,6 +1728,7 @@ mod lineage_gc;
 mod livelist_condense;
 mod promotion;
 mod snapshot;
+mod snapshot_release;
 mod streaming_flush;
 mod verify_audit;
 pub use verify_audit::{RefcountAudit, RefcountRepair};

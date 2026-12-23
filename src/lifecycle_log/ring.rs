@@ -75,6 +75,18 @@ impl MemJournalDevice {
             block_count,
         }
     }
+
+    /// A second device holding what this one does now, and `other` as it is at
+    /// that same moment.
+    pub fn copy_with<T>(&self, other: impl FnOnce() -> T) -> (Self, T) {
+        let blocks = self.blocks.lock();
+        let other = other();
+        let copy = Self {
+            blocks: Mutex::new(blocks.clone()),
+            block_count: self.block_count,
+        };
+        (copy, other)
+    }
 }
 
 impl JournalDevice for MemJournalDevice {
@@ -272,27 +284,28 @@ impl RingJournal {
         Ok(last_seen)
     }
 
-    /// Append `body`, flush, return the assigned seq. Fails with a clean
-    /// [`MetaDbError::OutOfSpace`] when the record would overwrite live blocks
-    /// (`JournalFull`) — the caller (range_delete / snapshot / etc.) propagates it.
-    pub fn append(&mut self, body: &[u8]) -> Result<u64> {
-        if body.len() > WAL_MAX_BODY {
-            return Err(MetaDbError::InvalidArgument(format!(
-                "lifecycle body too large: {} bytes exceeds WAL_MAX_BODY {WAL_MAX_BODY}",
-                body.len()
-            )));
-        }
-        let run = run_blocks(body.len());
+    /// Every refusal [`Self::append`] makes before it writes.
+    pub fn check_append(&self, body_len: usize) -> Result<()> {
+        super::check_body_len(body_len)?;
+        let run = run_blocks(body_len);
         if run > self.block_count {
             return Err(MetaDbError::InvalidArgument(format!(
                 "lifecycle record needs {run} blocks but ring holds only {}",
                 self.block_count
             )));
         }
-        let free = self.block_count - self.used;
-        if run > free {
-            return Err(MetaDbError::OutOfSpace); // ring full — see doc; caller propagates.
+        if run > self.block_count - self.used {
+            return Err(MetaDbError::OutOfSpace); // ring full; a checkpoint prunes it.
         }
+        Ok(())
+    }
+
+    /// Append `body`, flush, return the assigned seq. Fails with a clean
+    /// [`MetaDbError::OutOfSpace`] when the record would overwrite live blocks
+    /// (`JournalFull`) — the caller (range_delete / snapshot / etc.) propagates it.
+    pub fn append(&mut self, body: &[u8]) -> Result<u64> {
+        self.check_append(body.len())?;
+        let run = run_blocks(body.len());
         let seq = self.next_seq;
 
         // Frame + zero-pad to a whole number of blocks, then write only free

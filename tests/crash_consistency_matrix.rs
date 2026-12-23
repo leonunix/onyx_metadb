@@ -174,7 +174,7 @@ const FAULTS: &[FaultPoint] = &[
 ];
 
 fn matrix(threads: bool, condense_k: u64, seed: u64, rc_async: bool) -> Vec<FaultPoint> {
-    matrix_with(threads, condense_k, seed, rc_async, false)
+    matrix_with(threads, condense_k, seed, rc_async, false, &[])
 }
 
 fn matrix_with(
@@ -183,6 +183,7 @@ fn matrix_with(
     seed: u64,
     rc_async: bool,
     outside: bool,
+    must_fire: &[FaultPoint],
 ) -> Vec<FaultPoint> {
     let dir = TempDir::new().unwrap();
     let mut rng = Lcg(seed);
@@ -196,10 +197,17 @@ fn matrix_with(
     let mut durable = Model::default();
     let mut live = Model::default();
     let mut fired: Vec<FaultPoint> = Vec::new();
-    for round in 0..(FAULTS.len() * 6) {
+    for round in 0..(FAULTS.len() * 30) {
+        let missing = must_fire.iter().find(|point| !fired.contains(point));
+        let point = match (round < FAULTS.len() * 6, missing) {
+            (true, _) => FAULTS[round % FAULTS.len()],
+            // A cycle condenses only if an earlier one since the open left a
+            // segment, so keep at a point until a round goes without a crash.
+            (false, Some(&point)) => point,
+            (false, None) => break,
+        };
         let ops = 20 + (rng.next() % 40) as usize;
         run_ops(&db, &mut live, &mut rng, &mut next_pba, ops);
-        let point = FAULTS[round % FAULTS.len()];
         // Arm every point until it has fired once, then two rounds in three.
         let crash = !fired.contains(&point) || rng.next() % 3 != 0;
         if crash {
@@ -341,16 +349,14 @@ fn condense_every_cycle(seed: u64, rc_async: bool) {
 
 fn condense_every_cycle_with(seed: u64, rc_async: bool, outside: bool) {
     let before = onyx_metadb::condense_builds_outside_fold();
-    let fired = matrix_with(true, 1, seed, rc_async, outside);
+    let condense = [
+        FaultPoint::RcCondensePostWriteBeforeManifest,
+        FaultPoint::RcCondensePostManifestBeforeFree,
+    ];
+    let fired = matrix_with(true, 1, seed, rc_async, outside, &condense);
     assert_eq!(onyx_metadb::condense_builds_outside_fold() > before, outside);
     assert_fired(&fired, COMMON);
-    assert_fired(
-        &fired,
-        &[
-            FaultPoint::RcCondensePostWriteBeforeManifest,
-            FaultPoint::RcCondensePostManifestBeforeFree,
-        ],
-    );
+    assert_fired(&fired, &condense);
 }
 
 /// After a crash at any point (or a clean drop) and a reopen — which

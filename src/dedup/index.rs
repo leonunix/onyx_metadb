@@ -69,6 +69,14 @@ use super::l1_cache::{L1HotCache, LookupResult};
 use super::sketch::FpSketch;
 use super::staging::{DedupStaging, StagedLookup, StagedMutation};
 
+/// Threads for the full table walk that refills L0 at open. The walk is bound
+/// by batched page reads, so this mostly sets the device queue depth.
+const OPEN_WALK_THREADS: usize = 32;
+
+/// [`DedupIndex::has_room`] limit. Two-choice buckets of 4 hold ~95 % before
+/// puts start to fail.
+const MAX_FILL_PCT: u64 = 85;
+
 /// L0 capacity to use given the on-disk cuckoo bucket count. Mirrors
 /// L3 max capacity (`bucket_count × ENTRIES_PER_BUCKET`) so the filter
 /// can hold every fingerprint L3 can store without saturating.
@@ -288,15 +296,13 @@ impl DedupIndex {
 
     fn rebuild_l0_from_l3(&self) -> Result<()> {
         let (sketch, new, old) = self.snapshot();
-        new.for_each(|hash, _value| {
+        let insert = |hash: Hash8, _value| {
             sketch.insert(fp_of(&hash));
             Ok(())
-        })?;
+        };
+        new.for_each_parallel(OPEN_WALK_THREADS, insert)?;
         if let Some(old) = &old {
-            old.for_each(|hash, _value| {
-                sketch.insert(fp_of(&hash));
-                Ok(())
-            })?;
+            old.for_each_parallel(OPEN_WALK_THREADS, insert)?;
         }
         Ok(())
     }
@@ -772,6 +778,67 @@ impl DedupIndex {
     }
 
     // ---- scans ----
+
+    /// Visit exactly what [`Self::iter`] returns, on up to `threads` threads
+    /// and without materialising it. For a walk with no concurrent mutation
+    /// (onyx's allocator rebuild at open).
+    pub fn for_each_parallel<F>(&self, threads: usize, visit: F) -> Result<()>
+    where
+        F: Fn(Hash8, DedupValue) -> Result<()> + Sync,
+    {
+        let (_, new, old) = self.snapshot();
+        let staged = self.staging.snapshot_all();
+        new.for_each_parallel(threads, |hash, value| {
+            if staged.contains_key(&hash) {
+                return Ok(());
+            }
+            visit(hash, value)
+        })?;
+        if let Some(old) = &old {
+            old.for_each_parallel(threads, |hash, value| {
+                if staged.contains_key(&hash) || new.get(&hash)?.is_some() {
+                    return Ok(());
+                }
+                visit(hash, value)
+            })?;
+        }
+        for (hash, mutation) in staged {
+            if let StagedMutation::Put { value, .. } = mutation {
+                visit(hash, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of steps a lap with [`Self::visit_lap_step`] takes now.
+    pub fn lap_steps(&self) -> usize {
+        self.snapshot().1.walk_batches()
+    }
+
+    /// Visit the entries on one step's 256 consecutive pages, for background
+    /// laps over an index too large to list: one read request, and past the page
+    /// cache.
+    ///
+    /// Shows the active table as of the last checkpoint. An entry staged since,
+    /// or not yet migrated by a running resize, turns up in a later lap; one
+    /// deleted since is still shown.
+    pub fn visit_lap_step(&self, step: usize, mut visit: impl FnMut(Hash8, DedupValue)) -> Result<()> {
+        self.snapshot()
+            .1
+            .visit_batch_uncached(step, &mut |hash, value| {
+                visit(hash, value);
+                Ok(())
+            })
+    }
+
+    /// Whether the table can take more entries without risking a drop. A put
+    /// that finds no slot is dropped at the checkpoint, long after its commit
+    /// raised the block's refcount, and then that block can never be freed; so
+    /// callers stop adding while eviction chains are still short.
+    pub fn has_room(&self) -> bool {
+        let slots = self.bucket_count() * ENTRIES_PER_BUCKET as u64;
+        self.approx_len() + self.staging_len() as u64 <= slots * MAX_FILL_PCT / 100
+    }
 
     /// Every live `(hash, value)` of the LOGICAL index: OLD ∪ NEW (NEW wins)
     /// with every staged mutation applied on top.

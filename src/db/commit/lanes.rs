@@ -573,7 +573,13 @@ impl Db {
                     }
                     for (idx, pba, range_op) in result.remap_freed {
                         match (outcomes[idx].as_mut(), range_op) {
-                            (Some(ApplyOutcome::L2pRemap { freed_pba, .. }), false) => {
+                            (
+                                Some(
+                                    ApplyOutcome::L2pRemap { freed_pba, .. }
+                                    | ApplyOutcome::L2pDelete { freed_pba, .. },
+                                ),
+                                false,
+                            ) => {
                                 *freed_pba = Some(pba);
                             }
                             (Some(ApplyOutcome::L2pRemapRange { freed_pbas, .. }), true) => {

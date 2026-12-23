@@ -106,7 +106,7 @@ fn nonclone_clone_source_overwrite_then_deadlist_drop_no_corruption() {
         }
         db.flush().unwrap();
         // Only clone gone → no CLONE_LINEAGE volume → snapshot drops route to the
-        // NON-clone page-deadlist free-source (HARD `check_page_deadlist_shadow`).
+        // NON-clone page-deadlist free-source (HARD `check_same_pages`).
         db.drop_volume(c1).unwrap().unwrap();
         // vol0 snapshot churn → processes vol0's page-deadlist (with the records
         // from the clone-source overwrite above). The HARD shadow fires here if a

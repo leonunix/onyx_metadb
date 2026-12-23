@@ -351,10 +351,8 @@ fn warmup_pins_all_index_pages_in_small_tree() {
     t.flush().unwrap();
     let stats = t.warmup_index_pages().unwrap();
     assert!(!stats.skipped_budget);
-    // At least the root must be pinned. An exact count depends on
-    // how sparsely the radix spreads the 300 inserts across level-1
-    // subtrees, so just assert non-zero and that cache agrees.
-    assert!(stats.pages_pinned > 0);
+    // The root and the two level-1 pages 300 leaves need.
+    assert_eq!(stats.pages_pinned, 3);
     assert_eq!(t.buf.page_cache().pinned_pages(), stats.pages_pinned,);
 }
 

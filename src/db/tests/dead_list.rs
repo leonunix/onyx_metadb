@@ -281,12 +281,10 @@ fn drop_middle_snapshot_merges_keep_into_s_next() {
 
 #[test]
 fn s2_drop_snapshot_nonclone_frees_via_free_pages() {
-    // BFG: a NON-clone snapshot drop now frees the explicit,
-    // page-rc-independent deadlist set (`DropSnapshot.free_pages = Some(...)`),
-    // NOT the implicit "rc→0" cascade. The HARD `check_page_deadlist_shadow`
-    // proves the set equals the structural free-set before the WAL submit, so
-    // behaviour is unchanged: pages are actually freed, the live mapping
-    // survives, and reopen + strict verify is clean. Here S is the youngest
+    // A NON-clone snapshot drop frees the pages its heir's page dead list
+    // accounts for, which must be those no other tree holds: pages are
+    // actually freed, the live mapping survives, and reopen + strict verify
+    // is clean. Here S is the youngest
     // (and only) snapshot, so the inheritor is the live HEAD.
     let (dir, db) = mk_db();
     for i in 0u64..200 {
@@ -390,7 +388,7 @@ fn s2_drop_snapshot_crash_recovery_completeness() {
 
     // Drop s2 (now youngest → HEAD-inheritor). Pre-fix the post-s2 deaths were
     // lost across the crash, so the inheritor's dl_next under-counted →
-    // check_page_deadlist_shadow MISSING Corruption. Post-fix they are durable
+    // check_same_pages MISSING Corruption. Post-fix they are durable
     // in the HEAD chain (accumulator-seal) → the drop succeeds.
     db.drop_snapshot(s2)
         .unwrap()
@@ -447,7 +445,7 @@ fn s1_promoted_exclone_buffer_fold_capture_watermark_no_hole() {
     // `birth <= youngest_snap_below(death)`), an undercover watermark drops a
     // snapshot-pinned death — yet the drop shadow, seeing `parent_vol_ord=None`,
     // treats the volume as a plain one and EXPECTS that death → the HARD
-    // `check_page_deadlist_shadow` fires MISSING / COMPLETENESS HOLE. The
+    // `check_same_pages` fires MISSING / COMPLETENESS HOLE. The
     // fold-watermark covers the births, so the death is kept and the drop
     // succeeds.
     let dir = TempDir::new().unwrap();

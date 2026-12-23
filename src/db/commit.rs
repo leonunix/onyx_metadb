@@ -1232,20 +1232,6 @@ impl Db {
         Ok(outcome)
     }
 
-    /// Append a lifecycle op to the dedicated journal and reserve an
-    /// LSN for its apply slot. The journal's per-record fsync is the
-    /// durability event; `wal.reserve_unlogged` only bumps the
-    /// in-memory LSN counter so apply ordering and `last_applied_lsn`
-    /// semantics stay intact.
-    ///
-    /// The returned seq is published through
-    /// `lifecycle_applied_watermark` so the next checkpoint commit
-    /// stamps `manifest.lifecycle_replay_seq`.
-    ///
-    /// Callers must hold `apply_gate.write()` (every existing lifecycle
-    /// callsite does) — the watermark bump and the LSN reservation are
-    /// not synchronised against concurrent lifecycle submits otherwise.
-    ///
     /// Commit a single Lineage-GC `FreePbas` op outside of `commit_ops`.
     ///
     /// FreePbas has no lifecycle-journal entry by design — apply is
@@ -1271,10 +1257,8 @@ impl Db {
         // guard sequence below identical to commit_ops.
         let _drop_guard = self.drop_gate.read();
         let _bfg_guard = self.bfg.enter();
-        let footprint = DispatchFootprint::global();
-        let lsn = self.lsn_alloc.reserve(|lsn| {
-            self.register_dispatch_intent(lsn, footprint);
-        })?;
+        let slot = self.reserve_apply_slot(true)?;
+        let lsn = slot.lsn();
         _bfg_guard.record_lsn(lsn);
         self.mark_wal_durable_and_wait_for_dispatch(lsn)?;
         self.wait_lower_rc_async(lsn)?;
@@ -1282,25 +1266,80 @@ impl Db {
         let _apply_guard = self.acquire_commit_apply_gate(lsn);
         let _active = self.enter_active_apply(lsn);
         let outcome = apply_free_pbas(&self.refcount_shards, lsn, _bfg_guard.bfg(), pbas)?;
-        self.finish_global_apply(lsn)?;
-        self.advance_dispatch_lsn(lsn);
+        slot.finish()?;
         Ok(outcome)
     }
 
+    /// Reserve one LSN outside the commit pipeline. The returned slot owns the
+    /// obligation to complete it; see [`ApplySlot`]. `dispatch` registers a
+    /// Global footprint, for callers that race live commits.
+    pub(super) fn reserve_apply_slot(&self, dispatch: bool) -> Result<ApplySlot<'_>> {
+        if let Some(err) = self.commit_poison_error() {
+            return Err(err);
+        }
+        let lsn = self.lsn_alloc.reserve(|lsn| {
+            if dispatch {
+                self.register_dispatch_intent(lsn, DispatchFootprint::global());
+            }
+        })?;
+        Ok(ApplySlot {
+            db: self,
+            lsn,
+            journal_seq: None,
+            finished: false,
+        })
+    }
+
+    /// Append `lifecycle_op` to the lifecycle journal, then reserve its LSN.
+    /// `bfg` is the open group the caller holds a guard on: a manifest covers
+    /// the record only once that group is synced and the slot is finished.
+    ///
+    /// The append comes first, under the journal lock, so a refused record
+    /// (too large, journal full) costs no LSN and the engine stays usable, and
+    /// no commit ever waits on this fsync. An append that fails later than that
+    /// check may still have reached the device; a restart would then replay it
+    /// over anything applied since, so nothing more may apply: the commit
+    /// pipeline is poisoned.
+    ///
+    /// Callers must hold `apply_gate.write()`; those holding only
+    /// `drop_gate.read()` use [`Self::submit_lifecycle_op_with_dispatch`].
     pub(super) fn submit_lifecycle_op(
         &self,
         lifecycle_op: &crate::lifecycle_log::LifecycleOp,
-    ) -> Result<Lsn> {
+        bfg: crate::types::Bfg,
+    ) -> Result<ApplySlot<'_>> {
+        self.append_and_reserve(lifecycle_op, bfg, false)
+    }
+
+    fn append_and_reserve(
+        &self,
+        lifecycle_op: &crate::lifecycle_log::LifecycleOp,
+        bfg: crate::types::Bfg,
+        dispatch: bool,
+    ) -> Result<ApplySlot<'_>> {
+        if let Some(err) = self.commit_poison_error() {
+            return Err(err);
+        }
         let journal = self.lifecycle_journal.as_ref().ok_or_else(|| {
-            MetaDbError::Corruption(
-                "submit_lifecycle_op called without an open lifecycle journal".into(),
-            )
+            MetaDbError::Corruption("lifecycle op without an open lifecycle journal".into())
         })?;
         let body = crate::lifecycle_log::op::encode(lifecycle_op);
-        let lsn = self.lsn_alloc.reserve(|_| {})?;
-        let seq = journal.lock().append(&body)?;
-        self.set_lifecycle_applied_watermark(seq);
-        Ok(lsn)
+        let mut journal = journal.lock();
+        journal.check_append(body.len())?;
+        let appended = self
+            .faults
+            .inject(FaultPoint::LifecycleAppend)
+            .and_then(|()| journal.append(&body))
+            .and_then(|seq| {
+                self.lifecycle_replay.lock().appended(seq, bfg);
+                let mut slot = self.reserve_apply_slot(dispatch)?;
+                slot.journal_seq = Some(seq);
+                Ok(slot)
+            });
+        if let Err(err) = &appended {
+            self.poison_commit_waiters(err);
+        }
+        appended
     }
 
     /// Lifecycle commit variant for callers that hold only
@@ -1316,34 +1355,16 @@ impl Db {
     /// (refcount_drainer concurrent test caught this).
     ///
     /// On return the caller must still acquire `apply_gate.read()`,
-    /// run the apply, then call `finish_global_apply` +
-    /// `advance_dispatch_lsn` to release the dispatch entry.
+    /// run the apply, then [`ApplySlot::finish`] the slot.
     pub(super) fn submit_lifecycle_op_with_dispatch(
         &self,
         lifecycle_op: &crate::lifecycle_log::LifecycleOp,
-    ) -> Result<Lsn> {
-        let journal = self.lifecycle_journal.as_ref().ok_or_else(|| {
-            MetaDbError::Corruption(
-                "submit_lifecycle_op_with_dispatch called without an open lifecycle journal".into(),
-            )
-        })?;
-        let body = crate::lifecycle_log::op::encode(lifecycle_op);
-        let footprint = DispatchFootprint::global();
-        let lsn = self.lsn_alloc.reserve(|lsn| {
-            self.register_dispatch_intent(lsn, footprint);
-        })?;
-        match journal.lock().append(&body) {
-            Ok(seq) => {
-                self.set_lifecycle_applied_watermark(seq);
-            }
-            Err(err) => {
-                self.forget_dispatch_intent(lsn);
-                return Err(err);
-            }
-        }
-        self.mark_wal_durable_and_wait_for_dispatch(lsn)?;
-        self.wait_lower_rc_async(lsn)?;
-        Ok(lsn)
+        bfg: crate::types::Bfg,
+    ) -> Result<ApplySlot<'_>> {
+        let slot = self.append_and_reserve(lifecycle_op, bfg, true)?;
+        self.mark_wal_durable_and_wait_for_dispatch(slot.lsn())?;
+        self.wait_lower_rc_async(slot.lsn())?;
+        Ok(slot)
     }
 
     /// Out-of-lane refcount stagers (`commit_free_pbas`, promotion lifecycle
@@ -1401,7 +1422,7 @@ impl Db {
     ///   in shard index order" invariant still holds.
     ///
     /// Defensive fallback: if the batch contains a lifecycle op
-    /// (DropSnapshot, CreateVolume, DropVolume, CloneVolume), a guarded
+    /// (CreateVolume, CloneVolume), a guarded
     /// remap, or a remap against a volume with live snapshots, we fall
     /// back to serial apply. Lifecycle ops do not currently reach
     /// `commit_ops` from any caller — they have their own entry points
@@ -1426,31 +1447,7 @@ impl Db {
     }
 
     fn batch_requires_serial_apply(&self, ops: &[WalOp]) -> bool {
-        if batch_contains_lifecycle_op(ops) {
-            return true;
-        }
-
-        // Guarded remaps used to fall back to serial apply because the
-        // lane path's `apply_l2p_bucket` did not honour the guard. The
-        // bucket now does the rc check inline (same lock order as the
-        // serial path: L2P shard write → refcount shard lock), so guard
-        // alone no longer forces serial. Snapshot-bearing volumes still
-        // need the serial path for the snap-pin walk inside
-        // `apply_l2p_remap` / `apply_l2p_remap_range` — the lane
-        // path's leaf-run primitives do not consult `snap_infos`.
-        let mut remap_vols = HashSet::new();
-        for op in ops {
-            match op {
-                WalOp::L2pRemap { vol_ord, .. } | WalOp::L2pRemapRange { vol_ord, .. } => {
-                    remap_vols.insert(*vol_ord);
-                }
-                _ => {}
-            }
-        }
-
-        remap_vols
-            .into_iter()
-            .any(|vol_ord| !self.snap_info_for_vol(vol_ord).is_empty())
+        batch_requires_serial_apply(ops, &|vol| self.snap_info_for_vol(vol))
     }
 
     fn batch_uses_serial_apply(&self, ops: &[WalOp]) -> bool {
@@ -1473,7 +1470,7 @@ impl Db {
         self.commit_cvar.notify_all();
     }
 
-    fn commit_poison_error(&self) -> Option<MetaDbError> {
+    pub(super) fn commit_poison_error(&self) -> Option<MetaDbError> {
         if !self
             .commit_poisoned
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1663,31 +1660,82 @@ impl Db {
     }
 }
 
-fn replay_batch_requires_serial_apply(
+/// One reserved LSN. `last_applied_lsn` advances over the contiguous prefix of
+/// completed LSNs, so a slot that is never completed would block every later
+/// lifecycle op and serial commit forever, some of them holding the write
+/// gates. [`Self::finish`] completes it; dropping it unfinished (any error or
+/// panic between reservation and apply) poisons the commit pipeline instead,
+/// which wakes the waiters with an error. The journal record, if any, then
+/// stays uncovered by every manifest and is replayed on the next open.
+#[must_use]
+pub(super) struct ApplySlot<'a> {
+    db: &'a Db,
+    lsn: Lsn,
+    journal_seq: Option<u64>,
+    finished: bool,
+}
+
+impl ApplySlot<'_> {
+    pub(super) fn lsn(&self) -> Lsn {
+        self.lsn
+    }
+
+    /// The op is fully applied: publish the LSN and let the group's manifest
+    /// cover the journal record.
+    pub(super) fn finish(mut self) -> Result<()> {
+        if let Some(seq) = self.journal_seq {
+            self.db.lifecycle_replay.lock().applied(seq);
+            self.db.set_lifecycle_applied_watermark(seq);
+        }
+        self.db.finish_global_apply(self.lsn)?;
+        self.db.advance_dispatch_lsn(self.lsn);
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for ApplySlot<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.db
+                .poison_commit_waiters(&MetaDbError::Corruption(format!(
+                    "the op at LSN {} failed after its slot was reserved; restart required",
+                    self.lsn
+                )));
+            self.db.forget_dispatch_intent(self.lsn);
+        }
+    }
+}
+
+/// Lifecycle ops are serial, and so is every L2P op of a volume with snapshot
+/// pins: deciding whether a snapshot still counts the replaced mapping takes the
+/// walk in `apply_l2p_remap` / `apply_l2p_remap_range` / `stage_delete_rc`,
+/// which the lane path's leaf-run primitives do not do. (Guards alone do not
+/// force serial: `apply_l2p_bucket` checks them inline.)
+fn batch_requires_serial_apply(
     ops: &[WalOp],
     snap_info_for_vol: &dyn Fn(VolumeOrdinal) -> Vec<SnapInfo>,
 ) -> bool {
     if batch_contains_lifecycle_op(ops) {
         return true;
     }
-
-    let mut remap_vols = HashSet::new();
-    for op in ops {
-        match op {
-            WalOp::L2pRemap { vol_ord, .. } | WalOp::L2pRemapRange { vol_ord, .. } => {
-                remap_vols.insert(*vol_ord);
-            }
-            _ => {}
-        }
-    }
-    remap_vols
-        .into_iter()
+    let vols: HashSet<VolumeOrdinal> = ops
+        .iter()
+        .filter_map(|op| match op {
+            WalOp::L2pPut { vol_ord, .. }
+            | WalOp::L2pDelete { vol_ord, .. }
+            | WalOp::L2pRemap { vol_ord, .. }
+            | WalOp::L2pRemapRange { vol_ord, .. } => Some(*vol_ord),
+            _ => None,
+        })
+        .collect();
+    vols.into_iter()
         .any(|vol_ord| !snap_info_for_vol(vol_ord).is_empty())
 }
 
 /// Record per-op-type apply latency for the serial fallback path.
-/// Lifecycle ops (DropSnapshot / CreateVolume / DropVolume / CloneVolume) are
-/// rare and self-instrument elsewhere, so they're skipped here.
+/// Lifecycle ops (CreateVolume / CloneVolume) are rare and self-instrument
+/// elsewhere, so they're skipped here.
 fn record_per_op_apply(metrics: &MetaMetrics, op: &WalOp, elapsed: std::time::Duration) {
     match op {
         WalOp::L2pPut { .. } => metrics.record_apply_l2p_put(elapsed),

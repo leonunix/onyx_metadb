@@ -906,12 +906,10 @@ fn drop_clone_promotion_decref_survives_reopen() {
     assert_livelist_clean(dir.path());
 }
 
-/// Under rc-authoritative reclaim the promoted-PBA reclaim actuator is OFF: the hot path already
-/// increfs per mapping (and onyx's `range_delete` decrefs them at delete), so a
-/// promotion-edge decref here would double-decref a still-parent-mapped PBA.
-/// The drop must surface nothing and leave the promotion edges intact.
+/// Authoritative refcounts count the clone's own mappings and leave what it
+/// inherited to its source, so the increfs of a promotion would never be undone.
 #[test]
-fn drop_clone_rc_authoritative_skips_promotion_decref() {
+fn promotion_is_refused_with_authoritative_refcounts() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = crate::config::Config::new(dir.path());
     cfg.shards_per_partition = 1;
@@ -922,23 +920,7 @@ fn drop_clone_rc_authoritative_skips_promotion_decref() {
     let snap = db.take_snapshot(base).unwrap();
     let clone = db.clone_volume(snap).unwrap();
     db.insert(clone, 100, v(0xC0)).unwrap(); // clone-private PBA 192
-    db.promote_volume(clone).unwrap();
-    let rc_before = db.get_refcount(192).unwrap();
-    assert!(
-        rc_before > 0,
-        "promotion should have pinned the private PBA"
-    );
-
-    let report = db.drop_volume(clone).unwrap().expect("clone dropped");
-    assert!(
-        report.freed_pbas.is_empty(),
-        "promoted-PBA reclaim must surface nothing under rc-authoritative reclaim"
-    );
-    // Promoted-PBA reclaim did not touch PBA-rc (drop frees only metadb pages via page-rc here).
-    assert_eq!(
-        db.get_refcount(192).unwrap(),
-        rc_before,
-        "promoted-PBA reclaim must not decref under rc-authoritative reclaim"
-    );
-    drop(db);
+    let before = db.get_refcount(192).unwrap();
+    assert!(db.promote_volume(clone).is_err());
+    assert_eq!(db.get_refcount(192).unwrap(), before);
 }

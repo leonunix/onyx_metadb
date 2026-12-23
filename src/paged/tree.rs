@@ -435,7 +435,7 @@ impl PagedL2p {
         // snapshot able to pin a not-yet-folded death (the only under-pin the
         // floor ever guarded). The `!private` gate above already excludes the
         // intra-batch transients the old `rc == 1` exclusion covered. The
-        // page-rc-INDEPENDENT `check_birth_shadow` / `check_page_deadlist_shadow`
+        // page-rc-INDEPENDENT `check_birth_shadow` / `check_same_pages`
         // oracles are the HARD tripwire now that the inverted shadow is gone.
         let snapshot_pinned = match self.clone_birth_lsn {
             // clone COW-kill CLONE arm: the page-rc-independent clone pinner-set term.
@@ -839,48 +839,41 @@ impl PagedL2p {
     /// byte count typically exceeds available memory, and random-get
     /// latency is bounded by index misses, not leaf misses.
     ///
-    /// Warmup stops early and returns `skipped_budget = true` once
-    /// `PageCache::pin` refuses a pin (global budget exhausted). The
-    /// caller can inspect the returned stats to decide whether to
-    /// raise `Config::index_pin_bytes`.
+    /// Level by level from the root, so a pin budget (shared by all trees) that
+    /// runs out leaves the upper levels pinned; the walk then stops and returns
+    /// `skipped_budget = true`. The caller can inspect the returned stats to
+    /// decide whether to raise `Config::index_pin_bytes`.
     ///
-    /// Idempotent: calling twice pins the same pages twice (the
-    /// second call is a no-op in `PageCache::pin` replace path). Cost
-    /// is `O(total_index_pages)` read IO — usually < 1/256 of the
-    /// tree's total bytes, so measured in tens of MiB for a 200M-key
-    /// tree.
+    /// Idempotent: pinning a pinned page again is a no-op. Reads every index
+    /// page, in batches: with the leaves spread over the shards by hash, a
+    /// 49 TiB volume has millions of them, minutes when read one by one.
     pub fn warmup_index_pages(&mut self) -> Result<WarmupStats> {
         let mut stats = WarmupStats::default();
-        if self.root == NULL_PAGE || self.root_level == 0 {
-            // Either no tree at all, or the root is a leaf and there
-            // are no index pages to pin.
+        if self.root == NULL_PAGE {
             return Ok(stats);
         }
         let cache = self.buf.page_cache().clone();
-        // BFS. A Vec acts as the frontier — we don't need FIFO order.
-        let mut frontier: Vec<(PageId, u8)> = Vec::with_capacity(64);
-        frontier.push((self.root, self.root_level));
-        while let Some((pid, level)) = frontier.pop() {
-            if level == 0 {
-                // Leaf — do not pin.
-                continue;
-            }
-            let page = cache.get(pid)?;
-            expect_page_level(&page, pid, level, "paged::warmup_index_pages")?;
-            if !cache.pin(pid, page.clone()) {
-                stats.skipped_budget = true;
-                // Do not enqueue children once the budget is out: the
-                // whole point is to pin a dense reachable index set,
-                // not scatter pins across disconnected subtrees.
-                continue;
-            }
-            stats.pages_pinned += 1;
-            for slot in 0..INDEX_FANOUT {
-                let child = index_child_at(&page, slot);
-                if child != NULL_PAGE {
-                    frontier.push((child, level - 1));
+        let mut nodes = vec![self.root];
+        for level in (1..=self.root_level).rev() {
+            let mut children = Vec::new();
+            for batch in nodes.chunks(INDEX_FANOUT) {
+                for (&pid, page) in batch.iter().zip(cache.get_many(batch)?) {
+                    expect_page_level(&page, pid, level, "paged::warmup_index_pages")?;
+                    if !cache.pin(pid, page.clone()) {
+                        stats.skipped_budget = true;
+                        return Ok(stats);
+                    }
+                    stats.pages_pinned += 1;
+                    if level > 1 {
+                        children.extend(
+                            (0..INDEX_FANOUT)
+                                .map(|slot| index_child_at(&page, slot))
+                                .filter(|&child| child != NULL_PAGE),
+                        );
+                    }
                 }
             }
+            nodes = children;
         }
         Ok(stats)
     }
@@ -1420,117 +1413,6 @@ impl PagedL2p {
         let mut out = Vec::new();
         merge_diff_into(&a_items, &b_items, &mut out);
         self.finish_op(Ok(out))
-    }
-
-    /// Build an rc-dependent drop plan rooted at `snap_root`. The walk
-    /// cascades: the root always contributes, and a page's children
-    /// contribute only if the page's structural refcount would hit 0 after
-    /// the (hypothetical) decrement. No mutations happen — this is a
-    /// read-only simulation.
-    ///
-    /// Returns the ordered list of pages to decrement. Safe under
-    /// concurrent writers ONLY if the caller holds a lock that
-    /// excludes concurrent `cow_for_write`; a COW landing between plan
-    /// and apply can bump a shared page's rc and invalidate the
-    /// cascade decisions here. `Db::drop_snapshot` takes
-    /// `drop_gate.write()` for exactly that reason.
-    ///
-    /// `NULL_PAGE` input returns an empty vec (empty shard). `structural_rc`
-    /// is the live-global-graph in-edge map (see
-    /// [`collect_drop_pages_with_birth`](Self::collect_drop_pages_with_birth)).
-    pub fn collect_drop_pages(
-        &mut self,
-        snap_root: PageId,
-        structural_rc: &std::collections::BTreeMap<PageId, u32>,
-    ) -> Result<Vec<PageId>> {
-        Ok(self
-            .collect_drop_pages_with_birth(snap_root, structural_rc)?
-            .into_iter()
-            .map(|(pid, _, _)| pid)
-            .collect())
-    }
-
-    /// `collect_drop_pages`, but also returning each visited page's immutable
-    /// `birth_lsn` and its STRUCTURAL refcount at plan time. The birth rides
-    /// the page read the cascade already performs (no extra IO); the rc lets
-    /// the caller recover the *freed* subset — pages with `rc == 1` whose `-1`
-    /// decref reaches zero are freed by `apply_drop_*_pages`, while `rc > 1`
-    /// entries are the decref-only shared boundary (a page still pinned by
-    /// another root, decremented but kept).
-    ///
-    /// BFG: per-L2P-page refcounting was DELETED, so the rc no longer
-    /// comes from a page-rc array. The caller supplies `structural_rc` — the
-    /// number of parent edges pointing at each page in the live global L2P
-    /// graph (every surviving volume head + every snapshot root, plus this
-    /// dying volume's roots), computed once by
-    /// [`collect_paged_refcounts_for_roots`](crate::db::apply::collect_paged_refcounts_for_roots).
-    /// Because each COW tree is a tree (one parent per page within a single
-    /// root), a page's combined in-edge count is exactly the number of live
-    /// roots whose tree routes through it — i.e. the old global page-rc for
-    /// every page reachable from a live root. `structural_rc == 1` therefore
-    /// equals "reachable from this volume only" (C-exclusive), so the
-    /// `rc == 1` cascade gating and the
-    /// [`Db::check_clone_livelist_shadow`](crate::db) `structural_free` LHS
-    /// stay identical to the page-rc era.
-    pub fn collect_drop_pages_with_birth(
-        &mut self,
-        snap_root: PageId,
-        structural_rc: &std::collections::BTreeMap<PageId, u32>,
-    ) -> Result<Vec<(PageId, Lsn, u32)>> {
-        use crate::page::PageType;
-        if snap_root == NULL_PAGE {
-            return self.finish_op(Ok(Vec::new()));
-        }
-        let mut out: Vec<(PageId, Lsn, u32)> = Vec::new();
-        let mut worklist: Vec<PageId> = vec![snap_root];
-        while let Some(pid) = worklist.pop() {
-            // Structural in-edge count over the live global graph supplied by
-            // the caller; a page reachable from this dying volume is always
-            // present (the map was built over a root-set that includes this
-            // volume's roots). The page read supplies the type + children for
-            // the cascade walk and the immutable birth_lsn for the livelist
-            // shadow partition.
-            let rc = structural_rc.get(&pid).copied().ok_or_else(|| {
-                MetaDbError::Corruption(format!(
-                    "paged::collect_drop_pages: page {pid} missing from the structural refcount map"
-                ))
-            })?;
-            let (page_type, birth, children) = {
-                let page = self.buf.read(pid)?;
-                let header = page.header()?;
-                let children = match header.page_type {
-                    PageType::PagedIndex => crate::paged::format::index_collect_children(page),
-                    PageType::PagedLeaf => Vec::new(),
-                    other => {
-                        return self.finish_op(Err(MetaDbError::Corruption(format!(
-                            "paged::collect_drop_pages: unexpected page type {other:?} at {pid}"
-                        ))));
-                    }
-                };
-                (header.page_type, header.birth_lsn, children)
-            };
-            if rc == 0 {
-                return self.finish_op(Err(MetaDbError::Corruption(format!(
-                    "paged::collect_drop_pages: page {pid} already at refcount 0"
-                ))));
-            }
-            out.push((pid, birth, rc));
-            // Only recurse into children if the decrement would free
-            // this page — matches the old page-rc cascade.
-            if rc == 1 && matches!(page_type, PageType::PagedIndex) {
-                worklist.extend(children);
-            }
-        }
-        self.finish_op(Ok(out))
-    }
-
-    /// Evict `pid` from this tree's local page buffer so the next
-    /// read goes back to the shared page cache / disk. Used by
-    /// `Db::drop_snapshot` after the WAL-apply path writes pages via
-    /// the bare `PageStore`, which bypasses `PageBuf`. If `pid` was
-    /// never cached here the call is a no-op.
-    pub fn forget_page(&mut self, pid: PageId) {
-        self.buf.forget(pid);
     }
 
     /// Replace the in-memory root pointer + level. Called by `Db`

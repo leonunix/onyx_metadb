@@ -490,6 +490,15 @@ impl MemDevice {
         }
     }
 
+    /// A second device holding what this one does now: a crash at this moment,
+    /// provided the journal device was copied before.
+    pub fn copy(&self) -> Self {
+        Self {
+            bytes: Mutex::new(self.bytes.lock().clone()),
+            capacity_pages: self.capacity_pages,
+        }
+    }
+
     fn read_page_bytes(&self, page_id: PageId) -> Result<Page> {
         let off = (page_id as usize)
             .checked_mul(PAGE_SIZE)

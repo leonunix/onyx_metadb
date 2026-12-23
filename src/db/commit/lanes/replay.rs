@@ -17,7 +17,7 @@ impl Db {
     ) -> Result<Vec<ApplyOutcome>> {
         const BUCKET_THRESHOLD: usize = 8;
         if ops.len() < BUCKET_THRESHOLD
-            || replay_batch_requires_serial_apply(ops, snap_info_for_vol)
+            || batch_requires_serial_apply(ops, snap_info_for_vol)
         {
             let mut outcomes = Vec::with_capacity(ops.len());
             for op in ops {

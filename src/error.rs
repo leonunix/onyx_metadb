@@ -67,6 +67,11 @@ pub enum MetaDbError {
     #[error("corruption: {0}")]
     Corruption(String),
 
+    /// The caller's callback ended a long operation between two of its steps.
+    /// What is done stays done; calling again continues.
+    #[error("stopped by the caller")]
+    Stopped,
+
     /// Raised only by the fault-injection framework under the
     /// `fault-injection` feature. Never returned in production builds.
     #[error("fault injected at {0}")]

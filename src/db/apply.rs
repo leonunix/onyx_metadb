@@ -8,14 +8,11 @@ mod volume;
 pub(super) use dedup::{apply_dedup_delete_with_rc, apply_dedup_put_with_rc, apply_free_pbas};
 pub(super) use l2p::{
     apply_l2p_range_delete, apply_l2p_remap, apply_l2p_remap_range, drain_live_events,
-    drain_live_events_into, drain_page_deaths_into, record_dead, scan_l2p_range, seq_guard_rejects,
-    stage_delete_rc, stage_remap_rc, stamp_birth_lsn,
+    drain_live_events_into, drain_page_deaths_into, rc_counts, record_dead, scan_l2p_range, seq_guard_rejects,
+    snapshot_pins, snapshot_wms_of, stage_delete_rc, stage_l2p_range_delete, stage_remap_rc, stamp_birth_lsn,
 };
 pub(super) use promotion::{apply_promotion_chunk, apply_promotion_complete};
-pub(super) use volume::{
-    apply_create_volume, apply_drop_snapshot_pages_and_decrefs, apply_drop_volume,
-    build_clone_volume_shards, collect_paged_refcounts_for_roots,
-};
+pub(super) use volume::{apply_create_volume, build_clone_volume_shards};
 
 /// Must be invoked **before** the caller drops the tree write guard:
 /// the guard's lifetime is what makes "tree.root() at publish time" a
@@ -31,19 +28,11 @@ pub(super) fn publish_l2p_read_view(shard: &L2pShard, tree: &PagedL2p) {
 /// locally-constructed state during `open`. Private to this module
 /// because `Shard` is.
 ///
-/// `lsn` is the WAL record LSN the op is applying at; used only by
-/// `DropSnapshot` to stamp page generations for idempotent replay.
-/// Callers that don't have an exact LSN (e.g. `replay_into`, which
-/// passes the enclosing record's LSN) just pass the best available
-/// value — the only correctness requirement is that `lsn` strictly
-/// increases across apply invocations, which is already guaranteed by
-/// WAL LSN monotonicity.
-///
-/// `DropSnapshot` mutates the in-memory manifest; callers that need
-/// that side effect must handle the `manifest.snapshots.retain(...)`
-/// themselves after calling this function. This split keeps
-/// `apply_op_bare` usable in the replay path (which owns a bare
-/// `Manifest`) and the live path (which owns a `Mutex<ManifestState>`).
+/// `lsn` is the WAL record LSN the op is applying at. Callers that don't
+/// have an exact LSN (e.g. `replay_into`, which passes the enclosing
+/// record's LSN) just pass the best available value — the only
+/// correctness requirement is that `lsn` strictly increases across apply
+/// invocations, which is already guaranteed by WAL LSN monotonicity.
 ///
 /// `snap_info_for_vol` is a per-volume callback returning the live
 /// snapshot view info for that volume (empty `Vec` for no-snap case).
@@ -196,7 +185,7 @@ pub(super) fn apply_op_bare(
             // rc-authoritative: decref the deleted reference inline, suppressed
             // when a live snapshot still pins it (`stage_delete_rc`).             // (flag off): dead-list + lineage GC drives reclaim. (`snap_infos`
             // hoisted above for the snapshot watermark COW-kill arm.)
-            if rc_authoritative {
+            let freed_pba = if rc_authoritative {
                 stage_delete_rc(
                     refcount_shards,
                     bfg,
@@ -206,13 +195,15 @@ pub(super) fn apply_op_bare(
                     prev,
                     &snap_infos,
                     lsn,
-                )?;
-            }
+                )?
+            } else {
+                None
+            };
             // BFG: a direct delete COWs the path to the
             // deleted leaf; record any displaced page.
             l2p::drain_page_deaths(volume, sid, &mut tree, &snap_infos);
             l2p::drain_live_events(volume, &mut tree);
-            Ok(ApplyOutcome::L2pPrev(prev))
+            Ok(ApplyOutcome::L2pDelete { prev, freed_pba })
         }
         // `DedupPut` is now the
         // only event that bumps global rc — the hot-path L2P apply arms

@@ -465,6 +465,10 @@ pub fn onyx_l2p_value(pba: Pba, salt: u64) -> L2pValue {
     // model that flag (these proptests exercise non-zero remaps), so
     // mask it off so refcount semantics match the model.
     bytes[27] &= !0x02;
+    // The leaf codec stores the unit's size as its number of 4 KiB blocks.
+    let blocks = 1 + (salt >> 32) as u16 % 32;
+    bytes[13..17].copy_from_slice(&(u32::from(blocks) * 4096).to_be_bytes());
+    bytes[17..19].copy_from_slice(&blocks.to_be_bytes());
     L2pValue(bytes)
 }
 

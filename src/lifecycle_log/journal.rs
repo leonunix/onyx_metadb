@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use crc32c::crc32c;
 
 use super::record::{
-    DecodeError, WAL_HEADER_SIZE, WAL_MAX_BODY, WalRecordIter, WalRecordRef, encode as encode_frame,
+    DecodeError, WAL_HEADER_SIZE, WalRecordIter, WalRecordRef, encode as encode_frame,
 };
 use crate::error::{MetaDbError, Result};
 
@@ -74,12 +74,7 @@ impl LifecycleJournal {
     /// journal makes no group-commit attempt — every record pays for
     /// one `fdatasync`, which is fine at the rate lifecycle ops fire.
     pub fn append(&mut self, body: &[u8]) -> Result<u64> {
-        if body.len() > WAL_MAX_BODY {
-            return Err(MetaDbError::InvalidArgument(format!(
-                "lifecycle body too large: {} bytes exceeds WAL_MAX_BODY {WAL_MAX_BODY}",
-                body.len()
-            )));
-        }
+        super::check_body_len(body.len())?;
         let seq = self.next_seq;
         self.next_seq = self
             .next_seq

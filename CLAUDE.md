@@ -112,12 +112,12 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 - WAL 有 `group_commit_max_batch_bytes` / 超时合批，Phase 8b 把 commit path
   的全局锁去掉后真正形成 batch：多 writer 场景下 fsync 数接近 `ceil(ops / batch)`，
   不再是 1:1。单线程提交仍是 1 fsync/op，因为 writer 端没有并发 submit 可合。
-- **DropSnapshot 走 WAL**：`TakeSnapshot` 仍然只靠 manifest commit（没落盘的
-  snapshot 等同于没存在过），但 `DropSnapshot` 会同时改页 refcount 和 snapshot
-  列表，单次 manifest commit 无法把两者原子化。所以 drop 记录进 WAL，带 rc
-  级联算出来的 page 列表；apply 对每页做 `rc--`，靠 `page.generation >= lsn`
-  做重放幂等。`drop_snapshot` 取 `drop_gate.write()` 排他，确保 plan 期间无
-  并发 `cow_for_write` 改动共享页；commit 路径取 `drop_gate.read()` 共享。
+- **drop_snapshot / drop_volume 不写日志**：一次 drop = 一次 sync cycle 的 manifest 发布，
+  heir 的合并 dead list 和要释放的页（parked，已计入同一个 manifest 的 free bitmap）一起生效，
+  没有大小上限，replay 无事可做。规划只持 `lifecycle_op_lock`，发布段持 `drop_gate.write()`，
+  见 `src/db/drop.rs` 模块文档。
+- **日志记录由 `for_each_chunk` / `lifecycle_step`（`src/db/chunked.rs`）限长**：先 append 后 reserve
+  LSN；一条记录的效果必须全部 stage 进调用方所在的 BFG。
 
 ### Manifest swap
 
@@ -136,7 +136,7 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   释放的页**（`PageStore::snapshot_persistable_free_bitmap` + `ManifestStore::stage_free_after_restart`）：
   checkpoint 收集 L2P retired 快照、rc `pending_superseded`、dedup `checkpoint_superseded`、segment
   页、L2P 未用预留 + sample 之后取的分配批次（PageBuf `batch_log`）；cold-path commit（open 恢复 /
-  condense-on-open、drop_volume、restore、`commit_refcount_roots`）在 commit 前调
+  condense-on-open、restore）在 commit 前调
   `helpers::stage_cold_commit_restart_free`。**新增"commit 之后才 free"的路径必须同样登记**，否则每次
   崩溃（或离线工具 open 完就退出）都会永久漏页——bitmap 读入后没有任何东西会再找回它们
   （`metadb-rebuild-free-list` / `Config::device_free_list_scan_on_open` 是唯一的离线回收）。
@@ -156,13 +156,24 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 
 - **只有 L2P 支持 snapshot**。Refcount 是累计量、dedup 是 global，都不做 point-in-time。
   看到 "shard_roots.is_empty()" 类的 `debug_assert` 就是在挡这条。
+- **`rc_authoritative_reclaim` 下的计数规则**：`rc(pba)` = 指向它的不同
+  `(volume, lba, value)` 个数（卷当前映射 ∪ 该卷各 snapshot，同一映射只算一次）+ dedup_index 条目数。
+  clone 继承来的映射（与源 snapshot 在该 LBA 的 value 相同）算在源 snapshot 头上，clone 不重复计。
+  源 snapshot 按 id 认（`VolumeEntry::source_snapshot`），不能用 `created_lsn`：中间没有 commit 的两个 snapshot 这个值相同。
+  因此覆盖 / 删除时必须先问 `any_snap_pins`（自己的 snapshot + clone 的源 snapshot，`SnapInfo::of_volume`）；
+  有 pin 的卷整批走 serial apply（`batch_requires_serial_apply`），lane 路径不做这个判断。
+- **`drop_snapshot` 先还 rc 再删页**（`src/db/snapshot_release.rs`）：按 `CHUNK_LBAS` 分段，每段一条只带范围的
+  `ReleaseSnapshot` 记录，replay 时重新计算；`SnapshotEntry::released_below` 以下该 snapshot 不再 pin 任何块。
+  中途失败 / 崩溃留下的 snapshot 只能再删一次（`readable_snapshot` 拒绝其余操作），会从断点继续。
+  还有 clone 依赖时拒绝删除。改这条规则必须跑 `src/db/tests/snapshot_refcounts.rs`（随机操作 + 崩溃，逐步对账）。
+- **snapshot 的 `capture_watermark` 来自 tree 的 `next_generation`**，所以 open 时它必须高于
+  `max_durable_seq()`，不是 `checkpoint_lsn`（所有 shard 的最小值，一个闲 shard 就把它拖得很低）；
+  偏低会让重启后新建 snapshot 的页在下一次覆盖写时被释放。
 - Snapshot 读走 `SnapshotView`，持 `snapshot_views.read()` 共享 guard；`drop_snapshot`
-  拿写侧，保证不会释放还在被读的页。
-- `drop_snapshot` 取 `drop_gate.write()` 排他，确保 plan 期间无并发 `cow_for_write`
-  改动共享页；commit 路径取 `drop_gate.read()` 共享。`take_snapshot` 只靠 manifest
-  commit（没落盘的 snapshot 等同于没存在过），但 `DropSnapshot` 会同时改页 refcount
-  和 snapshot 列表，单次 manifest commit 无法把两者原子化，所以 drop 走 WAL，apply 对
-  每页做 `rc--`、靠 `page.generation >= lsn` 做重放幂等。
+  发布之后、释放页之前拿一次写侧，等还在读的 view 退出。
+- 一棵树要死时该释放哪些页，由 `src/db/exclusive.rs` 按位置对比 index 页得出（不读 leaf、不碰
+  无关卷）；依赖"页在树里从不换位置"。能跨卷共享页的只有带 `VOLUME_FLAG_CLONE_LINEAGE` /
+  `VOLUME_FLAG_CLONE_SOURCE` 的卷。
 
 ## Soak 门控（持续生效，不只是 Phase 8a）
 

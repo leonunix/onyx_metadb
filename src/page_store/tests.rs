@@ -402,7 +402,7 @@ fn incremental_free_bitmap_tracks_reclaim_and_run_reuse() {
 }
 
 #[test]
-fn allocate_run_sorts_unordered_reclaim_stack_lazily() {
+fn allocate_run_finds_runs_in_any_reclaim_order() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("pages.onyx_meta");
     let ps = PageStore::create(&path).unwrap();
@@ -413,24 +413,22 @@ fn allocate_run_sorts_unordered_reclaim_stack_lazily() {
     }
     ps.write_page(live_tail, &mk_page(1, 9)).unwrap();
 
-    // Reclaim higher ids first, then lower ids. Reclaim deliberately appends
-    // each sorted batch without sorting the accumulated stack.
+    // Reclaim higher ids first, then lower ids.
     ps.free_run(start + 4, 2, 99).unwrap();
     ps.try_reclaim().unwrap();
     ps.free_run(start + 1, 2, 100).unwrap();
     ps.try_reclaim().unwrap();
     assert_eq!(ps.free_list_len(), 4);
 
-    // The contiguous allocator sorts on demand and can still recover the
-    // higher two-page extent. The lower extent remains available and marked
-    // in the persisted bitmap.
-    assert_eq!(ps.allocate_run(2).unwrap(), start + 4);
+    // One extent is taken; the other remains available and marked in the
+    // persisted bitmap.
+    assert_eq!(ps.allocate_run(2).unwrap(), start + 1);
     assert_eq!(ps.free_list_len(), 2);
     let (_, bitmap) = ps.snapshot_free_bitmap_and_high_water();
     for pid in start..=live_tail {
         let bit = (pid - FIRST_DATA_PAGE) as usize;
         let is_free = bitmap[bit / 8] & (1 << (bit % 8)) != 0;
-        assert_eq!(is_free, (start + 1..start + 3).contains(&pid));
+        assert_eq!(is_free, (start + 4..start + 6).contains(&pid));
     }
 }
 
@@ -498,7 +496,7 @@ fn reclaim_truncates_contiguous_free_tail() {
     );
     let (high_water, bitmap) = ps.snapshot_free_bitmap_and_high_water();
     assert_eq!(high_water, start + 2);
-    assert_eq!(bitmap.len(), free_bitmap_len(high_water));
+    assert_eq!(bitmap.len(), ((high_water - FIRST_DATA_PAGE) as usize).div_ceil(8));
     assert!(bitmap.iter().all(|byte| *byte == 0));
 
     // Growing back into the truncated range must not resurrect padding bits

@@ -24,6 +24,17 @@ pub enum LifecycleWriter {
 }
 
 impl LifecycleWriter {
+    /// The refusals [`Self::append`] makes before it writes anything (record
+    /// too large, ring full). Checked first, they are clean errors: the journal
+    /// is untouched. Any other append failure leaves the record maybe durable
+    /// (and a torn frame in a segment file).
+    pub fn check_append(&self, body_len: usize) -> Result<()> {
+        match self {
+            LifecycleWriter::File(_) => super::check_body_len(body_len),
+            LifecycleWriter::Ring(r) => r.check_append(body_len),
+        }
+    }
+
     /// Append `body`, fsync/flush, return the assigned monotonic seq.
     pub fn append(&mut self, body: &[u8]) -> Result<u64> {
         match self {

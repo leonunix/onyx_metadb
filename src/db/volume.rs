@@ -31,6 +31,10 @@ impl Db {
     /// No manifest commit happens inside this function; the next natural
     /// [`flush`](Self::flush) captures the new volumes table.
     pub fn create_volume(&self) -> Result<VolumeOrdinal> {
+        self.with_journal_room(|| self.create_volume_gated())
+    }
+
+    fn create_volume_gated(&self) -> Result<VolumeOrdinal> {
         let _drop_guard = self.drop_gate.write();
         // Forced sync mirrors the other lifecycle ops. Not strictly
         // required (no whole-page rc RMW happens here) but kept so the
@@ -81,6 +85,7 @@ impl Db {
                 dead_list_tail_pid: crate::types::NULL_PAGE,
                 parent_vol_ord: None,
                 branched_at_lsn: 0,
+                source_snapshot: None,
                 promotion_cursor: None,
                 page_dead_list_head_pid: crate::types::NULL_PAGE,
                 page_dead_list_tail_pid: crate::types::NULL_PAGE,
@@ -94,13 +99,14 @@ impl Db {
         };
 
         let lifecycle_op = crate::lifecycle_log::LifecycleOp::CreateVolume { ord, shard_count };
-        let lsn = self.submit_lifecycle_op(&lifecycle_op)?;
+        let slot = self.submit_lifecycle_op(&lifecycle_op, _bfg_guard.bfg())?;
+        let lsn = slot.lsn();
         _bfg_guard.record_lsn(lsn);
         self.faults.inject(FaultPoint::CommitPostWalBeforeApply)?;
 
         // Under our two write gates no other commit is between submit
         // and apply, so last_applied_lsn + 1 == lsn already. The cvar
-        // wait keeps the pattern symmetric with `drop_snapshot`.
+        // wait keeps the pattern symmetric with `clone_volume`.
         self.wait_for_global_apply_turn(lsn)?;
 
         let (shards, roots) = apply_create_volume(
@@ -152,6 +158,7 @@ impl Db {
                 // walker.
                 parent_vol_ord: None,
                 branched_at_lsn: 0,
+                source_snapshot: None,
                 promotion_cursor: None,
                 page_dead_list_head_pid: crate::types::NULL_PAGE,
                 page_dead_list_tail_pid: crate::types::NULL_PAGE,
@@ -165,902 +172,9 @@ impl Db {
                 .ok_or_else(|| MetaDbError::Corruption("volume ord overflow".into()))?;
         }
 
-        self.finish_global_apply(lsn)?;
-        self.advance_dispatch_lsn(lsn);
+        slot.finish()?;
 
         Ok(ord)
-    }
-
-    /// Drop the volume at `vol_ord`. Refuses to drop the bootstrap
-    /// volume (ord 0) or any volume with a live snapshot pinning it.
-    /// Unknown ordinals return `Ok(None)` to mirror `drop_snapshot`'s
-    /// idempotent shape.
-    ///
-    /// Serialisation:
-    /// - `drop_gate.write()` — excludes every `commit_ops` path. The
-    ///   rc-dependent drop plan relies on no concurrent `cow_for_write`
-    ///   moving rcs out from under us.
-    /// - No forced BFG sync at entry. The drop frees pages from an explicit
-    ///   structural reachability set (per-L2P-page
-    ///   refcounting was deleted, BFG), so there is no whole-page rc
-    ///   write left for a concurrent flush IO phase to
-    ///   clobber. The `force_compact_l2p_buffers` + `flush_locked_l2p_shards`
-    ///   below are the only drain this path needs (mirrors
-    ///   `drop_snapshot` / `range_delete`). Holding `drop_gate.write` across
-    ///   a full forced sync (which waits on the background quiesce/sync
-    ///   pipeline) was the range_delete-class pipeline stall.
-    /// - `apply_gate.write()` — serialises the WAL submit + apply against
-    ///   [`Db::run_sync_cycle_body`]'s manifest-commit window.
-    /// - `snapshot_views.write()` — waits for outstanding
-    ///   [`SnapshotView`]s to drop before any page is freed.
-    ///
-    /// Crash semantics:
-    /// - Before WAL fsync: no effect observable.
-    /// - After WAL fsync, before/during apply: recovery replays the op
-    ///   using the durable plan + per-page generation stamp for
-    ///   idempotency, yielding the same final state as a clean run.
-    ///
-    /// No manifest commit happens inside this function; the next
-    /// natural [`flush`](Self::flush) captures the new volumes list.
-    ///
-    /// Collect every surviving L2P root for a `drop_volume` of the shard range
-    /// `target_start..target_end`: every OTHER volume's live root from the
-    /// locked `l2p_guards` (NOT the on-disk manifest — surviving volumes' COW'd
-    /// roots are only refreshed into it at the drop's commit, so a stale
-    /// manifest root would manufacture a false free) ∪ every snapshot's roots
-    /// (snapshots always survive a volume drop). Shared by the CLONE_LINEAGE
-    /// reachability shadow (`check_clone_livelist_shadow` RHS + the promoted-PBA reclaim
-    /// promoted-PBA gate) and the non-clone (page-rc removal / non-clone reachability) reachability free-set.
-    fn collect_surviving_roots(
-        &self,
-        l2p_guards: &[RwLockWriteGuard<'_, PagedL2p>],
-        target_start: usize,
-        target_end: usize,
-    ) -> Result<Vec<PageId>> {
-        let mut surviving_roots: Vec<PageId> = Vec::new();
-        for (i, tree) in l2p_guards.iter().enumerate() {
-            if i >= target_start && i < target_end {
-                continue;
-            }
-            let r = tree.root();
-            if r != crate::types::NULL_PAGE {
-                surviving_roots.push(r);
-            }
-        }
-        let mstate = self.manifest_state.lock();
-        for snap in &mstate.manifest.snapshots {
-            let roots = crate::verify::snapshot_roots(
-                &self.page_store,
-                snap.l2p_roots_page,
-                &snap.l2p_shard_roots,
-            )?;
-            surviving_roots.extend(
-                roots
-                    .iter()
-                    .copied()
-                    .filter(|&r| r != crate::types::NULL_PAGE),
-            );
-        }
-        Ok(surviving_roots)
-    }
-
-    pub fn drop_volume(&self, vol_ord: VolumeOrdinal) -> Result<Option<DropVolumeReport>> {
-        if vol_ord == BOOTSTRAP_VOLUME_ORD {
-            return Err(MetaDbError::InvalidArgument(
-                "cannot drop the bootstrap volume (ord=0)".into(),
-            ));
-        }
-        let _drop_guard = self.drop_gate.write();
-        // Forced BFG sync first (as in `drop_snapshot`): this op ends in a
-        // full checkpoint, so every data-plane mutation applied before it —
-        // notably the dedup index's staged mutations, which only a sync cycle
-        // drains — must already be durable as one published BFG cut. With
-        // `drop_gate.write` held nothing new stages, so the checkpoint below
-        // carries only this op's own (lifecycle-journaled) effects.
-        // `bfg.enter()` comes AFTER the sync (the roll waits for
-        // `inflight == 0`) and pins the new Open BFG.
-        self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
-        // `_bfg_guard.record_lsn(lsn)` (after the WAL submit below) records
-        // this op's LSN into `slot_max_lsn(open_bfg)` so WAL prune sees it.
-        let _bfg_guard = self.bfg.enter();
-        let _apply_guard = self.apply_gate.write();
-        let _view_guard = self.snapshot_views.write();
-
-        // Live snapshots on the dying volume would outlive their source
-        // trees' roots. Reject and let the caller drop them first.
-        {
-            let mstate = self.manifest_state.lock();
-            if mstate
-                .manifest
-                .snapshots
-                .iter()
-                .any(|s| s.vol_ord == vol_ord)
-            {
-                return Err(MetaDbError::InvalidArgument(format!(
-                    "cannot drop volume {vol_ord} with live snapshots"
-                )));
-            }
-            // descendant
-            // clones whose `parent_vol_ord == vol_ord` rely on the
-            // parent's COW-shared L2P pages until their promotion walker
-            // finishes. Dropping the parent now would free those pages
-            // out from under live descendants. Cross-volume snap_pin
-            // (lineage pinning) keeps the parent's PBA-level data observable,
-            // but the L2P page tree itself is per-volume — once we
-            // collect-and-free the parent's pages there's nothing for
-            // the descendant to COW from. Reject and let the caller
-            // either promote the descendants to independence first or
-            // drop them. `parent_vol_ord` is cleared by
-            // `LifecycleOp::PromotionComplete`, so this naturally accepts
-            // post-promotion descendants.
-            if let Some(child) = mstate
-                .manifest
-                .volumes
-                .iter()
-                .find(|v| v.parent_vol_ord == Some(vol_ord))
-            {
-                return Err(MetaDbError::InvalidArgument(format!(
-                    "cannot drop volume {vol_ord} with descendant clone {} pending promotion \
-                     (parent_vol_ord still set)",
-                    child.ord
-                )));
-            }
-        }
-
-        let volume = match self.volumes.read().get(&vol_ord).cloned() {
-            Some(v) => v,
-            None => return Ok(None),
-        };
-
-        // Lock ALL volumes' shards + refcount shards so we can flush
-        // them and later commit a refreshed manifest. With the entry forced
-        // sync removed (buffer-backed journal), drain the L2P buffer into the trees first
-        // so `collect_drop_pages_with_birth` / the root sample observe every
-        // applied op and `checkpoint_lsn` stays safe (mirrors drop_snapshot).
-        // All volumes (not scoped): the manifest refresh below covers every
-        // surviving volume's roots. `drop_gate.write` keeps slots from refilling.
-        self.force_compact_l2p_buffers()?;
-        let volumes_snap = self.volumes_snapshot();
-        let mut l2p_guards = lock_all_l2p_shards_for(&volumes_snap);
-        flush_locked_l2p_shards(&mut l2p_guards)?;
-        self.flush_all_refcount_shards()?;
-
-        // Locate the dying volume's shard range within l2p_guards.
-        let mut target_start = 0usize;
-        for vol in &volumes_snap {
-            if vol.ord == vol_ord {
-                break;
-            }
-            target_start += vol.shards.len();
-        }
-        let target_end = target_start + volume.shards.len();
-
-        // BFG: collect each dropped L2P page with its
-        // immutable birth + STRUCTURAL refcount, so the clone-drop livelist
-        // shadow below can recover the freed subset (rc == 1) and the
-        // origin/clone-private partition. `clone_roots` feeds the shadow's
-        // reachability RHS.
-        let mut clone_roots: Vec<PageId> = Vec::new();
-        for tree in &l2p_guards[target_start..target_end] {
-            let root = tree.root();
-            if root != crate::types::NULL_PAGE {
-                clone_roots.push(root);
-            }
-        }
-        // page-rc removal (page-rc deleted): the per-page plan-time refcount now comes from
-        // an explicit STRUCTURAL in-edge count over the live global L2P graph —
-        // this dying volume's roots ∪ every surviving volume head ∪ every
-        // snapshot root. In a forest of COW trees (one parent per page within
-        // any single root) a page's combined in-edge count equals the number of
-        // live roots whose tree routes through it, i.e. the old global page-rc
-        // for every page reachable from a live root. `rc == 1` therefore still
-        // means "reachable from this volume only" (C-exclusive), keeping the
-        // cascade gating and `check_clone_livelist_shadow.structural_free`
-        // identical to the page-rc era. Frozen here under the held gates.
-        let structural_rc = {
-            let surviving = self.collect_surviving_roots(&l2p_guards, target_start, target_end)?;
-            let mut all_roots = clone_roots.clone();
-            all_roots.extend_from_slice(&surviving);
-            crate::db::apply::collect_paged_refcounts_for_roots(&self.page_store, &all_roots)?
-        };
-        let mut pages_with_birth: Vec<(PageId, Lsn, u32)> = Vec::new();
-        for tree in &mut l2p_guards[target_start..target_end] {
-            let root = tree.root();
-            if root == crate::types::NULL_PAGE {
-                continue;
-            }
-            pages_with_birth.extend(tree.collect_drop_pages_with_birth(root, &structural_rc)?);
-        }
-        let mut pages: Vec<PageId> = pages_with_birth.iter().map(|(p, _, _)| *p).collect();
-        // dead-list: walk the volume's segment chain backward from its
-        // tail. BFG: these segment pages are `allocate_run`-allocated and
-        // are NEVER page-rc/tree-reachable, so the post-page-rc removal apply (which frees only
-        // the `free_pages` tree set, not `pages`) cannot reclaim them — collect
-        // them for the EAGER `free_idempotent` loop below (mirroring the v19
-        // page-livelist chain), NOT into `pages`. (Pre-page-rc removal they were added to
-        // `pages` but the page-rc cascade skipped them as untracked `prev == 0`,
-        // so they already rode orphan-reclaim — the old comment claiming eager
-        // apply-time release was inaccurate even then.) The chain also picks up
-        // any in-memory buffer entries; those records are now obsolete and
-        // discarded (the volume itself is gone).
-        let deadlist_chain_pids: Vec<PageId> = {
-            let tail = volume
-                .dead_list_tail_pid
-                .load(std::sync::atomic::Ordering::Acquire);
-            let head = volume
-                .dead_list_head_pid
-                .load(std::sync::atomic::Ordering::Acquire);
-            if tail == crate::types::NULL_PAGE {
-                Vec::new()
-            } else {
-                // Bound the walk by `dead_list_head_pid`. An autonomous lineage
-                // GC cycle may have advanced the head and freed the older
-                // segments, leaving the current head's `prev_seg_pid` pointing
-                // at a freed (or later recycled) page — see
-                // `advance_head_pid_durable`, which walks with the SAME head
-                // boundary for exactly this reason. The unbounded
-                // `walk_chain_pages` would follow that stale link past the head
-                // into a `Free` page and abort with `wrong page_type`. We hold
-                // `apply_gate.write`, which the head advance also requires for
-                // its manifest commit + atomic promotion, so `(tail, head)` is a
-                // consistent pair and every segment in `[head..tail]` is live
-                // (lineage GC only frees strictly below the current head).
-                let page_store = self.page_store.clone();
-                let segs = crate::deadlist::walk_chain_segments(tail, head, |pid| {
-                    page_store.read_page(pid)
-                })?;
-                segs.iter()
-                    .flat_map(|s| (0..s.seg_page_count as u64).map(move |i| s.page_id + i))
-                    .collect()
-            }
-        };
-        // Discard the volume's outstanding dead-list buffer — it
-        // describes overwrites that targeted this volume's own LBAs,
-        // which are about to disappear.
-        let _ = volume.dead_list.drain();
-        // BFG: collect this clone's page-livelist (v19) segment
-        // chain so it can be EAGERLY freed once the manifest commit below
-        // drops the entry. Segment pages are allocated via `allocate_run` and
-        // are never page-rc-tracked, so routing them through `pages` / the
-        // page-rc decref cascade is a no-op (`apply_drop_snapshot_pages` floors
-        // a 0→-1 decref and skips at `prev == 0`). They must be freed DIRECTLY
-        // — the same `free_idempotent` path condense and lineage GC use for
-        // their old segments. Read the tail atomic NOW, before the commit
-        // clears the entry; a crash between the commit and the free leaves the
-        // segments as orphans `reclaim_orphan_pages` sweeps on the next open
-        // (the same backstop the tree pages ride). The page-deadlist (v18)
-        // chain is intentionally left on its existing path. The in-memory
-        // livelist buffer is dropped with `volume`.
-        let livelist_chain_pids: Vec<PageId> = {
-            let tail = volume
-                .page_live_list_tail_pid
-                .load(std::sync::atomic::Ordering::Acquire);
-            if tail == crate::types::NULL_PAGE {
-                Vec::new()
-            } else {
-                let page_store = self.page_store.clone();
-                crate::livelist::walk_chain_pages(tail, |pid| page_store.read_page(pid))?
-            }
-        };
-
-        // BFG: for a CLONE, cross-check the page-rc
-        // free-set against an independent C-exclusive reachability walk
-        // BEFORE the irreversible cascade. Surviving roots = every OTHER
-        // volume's live shard roots (read from the locked, just-flushed trees
-        // in `l2p_guards`, NOT the on-disk manifest — other volumes' COW'd
-        // roots are only refreshed into it at the commit below, so a stale
-        // manifest root would manufacture a false premature) plus every
-        // snapshot's roots. The drop+apply+snapshot_views write gates plus the
-        // `force_compact_l2p_buffers` + `l2p_page_rc.flush()` above keep the
-        // graph + page-rc quiescent and fold-consistent (the entry forced sync
-        // is gone, buffer-backed journal; the page-rc `get_consistent` read carries the
-        // fold-consistency); running before the WAL submit / manifest commit
-        // means a Corruption abort leaves no half-applied drop. Page-rc stays
-        // authoritative — this is a shadow assertion, NOT the free decision.
-        // gated on the sticky
-        // `VOLUME_FLAG_CLONE_LINEAGE` flag — set once at clone creation, never
-        // cleared, surviving `PromotionComplete` (which clears `parent_vol_ord`)
-        // — so a *promoted* ex-clone is ALSO covered. Promotion is lite (bumps
-        // only the global PBA refcount + clears `parent_vol_ord`, does NOT
-        // COW-divide the page tree or touch the L2P page-rc), so a promoted
-        // ex-clone may still page-rc-SHARE L2P pages with its lineage; lineage tracking's
-        // narrower `parent_vol_ord.is_some()` gate skipped it. Widening is
-        // strictly additive (the flag is 0 on plain volumes, sticky on clones)
-        // and SOUND: the reachability `exclusive` set below is birth-agnostic
-        // C-exclusivity, so it handles the DAG hazards natively — descendant-share (a born>B
-        // page shared with a promoted descendant E stays reachable from E, a
-        // survivor → kept) and origin-fallthrough (a born≤B origin page sole-owned to this
-        // volume → freed, and drops out of both livelist sides by birth). The
-        // `missing→HARD` precondition (surviving_roots complete) is re-proven
-        // for the promoted case on `check_clone_livelist_shadow` below. Page-rc
-        // stays authoritative — still a shadow assertion, NOT the free decision.
-        // The promoted-PBA decref (promoted-PBA reclaim) and the manifest commit both stamp this
-        // LSN; read it once here — stable under the held `apply_gate.write` (no
-        // commit advances `last_applied_lsn` while we hold it).
-        let checkpoint_lsn = *self.last_applied_lsn.lock();
-        // promoted-PBA reclaim: clone promotion-edge PBAs whose rc reached 0 and that no survivor
-        // maps, surfaced to onyx. Declared here so it is in scope at the return
-        // (stays empty for non-clones / rc-authoritative).
-        let mut surfaced_freed: Vec<Pba> = Vec::new();
-        // BFG: the authoritative, page-rc-independent free-set
-        // frozen into the WAL op. Always `Some` now: a CLONE_LINEAGE drop gets
-        // the reachability `exclusive` set cross-checked by
-        // `check_clone_livelist_shadow` (the `if` arm); a non-clone (unflagged)
-        // drop gets the same reachability `exclusive` set directly (the `else`
-        // arm, page-rc removal / non-clone reachability — replaced the legacy page-rc cascade that page-rc removal deletes).
-        let mut free_pages: Option<Vec<PageId>> = None;
-        // promoted-PBA reclaim: the promoted-PBA edges to decref + the survivor data-PBA set are
-        // COMPUTED here (read-only, under the held gates) but APPLIED post-commit
-        // (see the post-commit decref block) — the refcount array writes data
-        // pages in place, so a pre-commit decref-flush would make the decref
-        // durable while the clone is still in the not-yet-committed manifest, and
-        // a crash there is an rc undercount = premature free. Stays empty for
-        // non-clones / rc-authoritative / no-promotion.
-        let mut s0_promoted: Vec<Pba> = Vec::new();
-        let mut s0_survivor_pbas: std::collections::HashSet<Pba> = std::collections::HashSet::new();
-        if (volume.flags.load(std::sync::atomic::Ordering::Relaxed)
-            & crate::manifest::VOLUME_FLAG_CLONE_LINEAGE)
-            != 0
-        {
-            let surviving_roots =
-                self.collect_surviving_roots(&l2p_guards, target_start, target_end)?;
-            // reconstruct this clone's persistent page-livelist
-            // (v19) ALLOC/FREE log as the THIRD independent ground truth the
-            // shadow cross-checks (alongside the page-rc cascade and the
-            // reachability walk). The on-disk segment chain alone UNDER-counts:
-            // `force_compact_l2p_buffers` above drained the tree's `live_events`
-            // witness into the in-memory `LiveListState` buffer but did NOT seal
-            // it to the chain, and `drop_volume` never seals (the volume dies),
-            // so records written since the last checkpoint flush live only in
-            // the buffer. Union the sealed chain with a non-destructive `peek()`
-            // of that buffer — exactly as `drop_snapshot` unions the source
-            // volume's `page_dead_list.peek()` for its inheritor merge. The
-            // drop+apply+snapshot_views write gates are held, so no concurrent
-            // apply pushes records: `peek()` is a stable snapshot here.
-            let live_records: Vec<crate::livelist::LiveRecord> = {
-                let tail = volume
-                    .page_live_list_tail_pid
-                    .load(std::sync::atomic::Ordering::Acquire);
-                let mut recs = if tail == crate::types::NULL_PAGE {
-                    Vec::new()
-                } else {
-                    let page_store = self.page_store.clone();
-                    crate::livelist::read_chain_records(tail, |p| page_store.read_page(p))?
-                };
-                recs.extend(volume.page_live_list.peek());
-                recs
-            };
-            free_pages = Some(self.check_clone_livelist_shadow(
-                vol_ord,
-                volume.branched_at_lsn,
-                &pages_with_birth,
-                &clone_roots,
-                &surviving_roots,
-                &live_records,
-            )?);
-
-            // BFG: close the clone-promotion global
-            // PBA-rc over-pin. The promotion walker incref'd +1 per clone-
-            // referenced head_pba (incl. parent-COW-shared PBAs); under             // rc-neutral writes nothing ever decref'd them, so onyx's
-            // delete-time "free iff rc==0" never reclaims the LV3 block. We undo
-            // each logged +1, SURVIVOR-GATED: a promoted PBA still reachable from
-            // a surviving root (any other volume's current L2P or any snapshot's
-            // L2P — exactly `surviving_roots`) is decref'd but NEVER surfaced (a
-            // survivor still maps it; surfacing it = PBA-level premature free,
-            // the CRC class this port exists to kill).
-            //
-            // Excluded under rc-authoritative reclaim: there the hot path already
-            // increfs per mapping, so onyx's `delete_blockmap_range` (run BEFORE
-            // this drop) already decrefs the clone's mapping edges via
-            // `range_delete`; a second promotion-edge decref here would drive a
-            // still-parent-mapped PBA to 0 → premature free under the
-            // rc-authoritative GC authority. The over-pin this actuator fixes
-            // exists ONLY in the rc-neutral () regime.
-            //
-            // This block only READS (under the held gates, after the shadow
-            // `?`): the promoted-PBA log → the multiset of edges to decref, and
-            // `survivor_pbas` → the surface gate. The actual rc DECREF is applied
-            // post-commit (the refcount array writes data pages in place, so a
-            // pre-commit decref-flush would be durable while the clone is still
-            // in the un-committed manifest — an rc undercount = premature free on
-            // a crash there). See the post-commit decref block below.
-            if !self.rc_authoritative_reclaim {
-                let promoted: Vec<Pba> = {
-                    let tail = volume
-                        .promoted_log_tail_pid
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    if tail == crate::types::NULL_PAGE {
-                        Vec::new()
-                    } else {
-                        // Multiplicity preserved: `promotion.rs` emits one Alloc
-                        // record per +1 edge (1:1), so a PBA logged K times is
-                        // decref'd K times. The log is fsync'd synchronously on
-                        // the live commit path (no un-sealed buffer to union,
-                        // unlike the livelist) but is NOT re-emitted on WAL replay
-                        // (`promotion.rs` faithfulness note), so a
-                        // promote-then-crash-without-flush leaves a subset of
-                        // edges un-logged → still over-pinned: a data-safe
-                        // residual strictly smaller than the pre-promoted-PBA reclaim leak.
-                        let page_store = self.page_store.clone();
-                        crate::livelist::read_chain_records(tail, |p| page_store.read_page(p))?
-                            .into_iter()
-                            .filter(|r| r.kind == crate::livelist::LiveKind::Alloc)
-                            .map(|r| r.pid) // the `pid` slot carries the raw Pba
-                            .collect()
-                    }
-                };
-                if !promoted.is_empty() {
-                    // Survivor data-PBA set: head_pbas reachable from every
-                    // surviving root (other volumes' current roots + every
-                    // snapshot root — `surviving_roots`, frozen under the held
-                    // gates). Reuses the warm shared page_cache (no per-root cache
-                    // allocation) and the page_store walk — no l2p_guards index.
-                    s0_survivor_pbas = crate::verify::reachable_l2p_head_pbas(
-                        &self.page_store,
-                        &self.page_cache,
-                        &surviving_roots,
-                    )?;
-                    s0_promoted = promoted;
-                }
-            }
-        } else {
-            // BFG (non-clone reachability): non-clone (unflagged) volume drop. The
-            // page-rc cascade was the legacy free-source here (`free_pages =
-            // None`); page-rc removal deletes it, so freeze the page-rc-INDEPENDENT
-            // reachability free-set instead — exactly the birth-agnostic
-            // exclusivity the CLONE_LINEAGE arm computes, minus the livelist
-            // cross-check (non-clones emit no livelist records). `exclusive`
-            // = pages reachable only from the dying volume = pages no survivor
-            // maps. An unflagged volume that was a clone *source* still shares
-            // pages with a promoted ex-clone at rc>1; `surviving_roots` includes
-            // that ex-clone's roots, so the shared pages drop out of `exclusive`
-            // (they stay live), matching what the rc cascade did (decref 2→1, no
-            // free). For a truly private volume every page is exclusive. The
-            // result is a subset of `pages` (the rc-cascade frontier): an
-            // A-exclusive page is rc==1, reached via the rc==1 edges
-            // `collect_drop_pages_with_birth` recurses, so it is in `pages` —
-            // satisfying the `set ⊆ pages` apply invariant.
-            let surviving_roots =
-                self.collect_surviving_roots(&l2p_guards, target_start, target_end)?;
-            let reachable_clone =
-                crate::verify::reachable_l2p_pages(&self.page_store, &clone_roots)?;
-            let reachable_surv =
-                crate::verify::reachable_l2p_pages(&self.page_store, &surviving_roots)?;
-            let mut exclusive: Vec<PageId> = reachable_clone
-                .difference(&reachable_surv)
-                .copied()
-                .collect();
-            exclusive.sort_unstable();
-            free_pages = Some(exclusive);
-        }
-
-        // Commit a manifest that:
-        //   (a) reflects current roots for every surviving volume
-        //       (prior commit_ops cows may have moved their roots
-        //       without touching the on-disk manifest),
-        //   (b) no longer lists this volume, and
-        //   (c) has the dedup memtables flushed so the new
-        //       checkpoint_lsn doesn't skip in-RAM-only dedup rows
-        //       during WAL replay.
-        //
-        // Doing this BEFORE the page-freeing cascade is load-bearing:
-        // on crash between commit and cascade, reopen sees no vol_ord
-        // entry and simply leaves the tree pages as orphans for
-        // `reclaim_orphan_pages` to collect. If we instead committed
-        // with `vol_ord` still present (its roots about to be freed),
-        // a crash between cascade and a *later* commit would leave
-        // the on-disk manifest pointing at Free pages, and
-        // `open_l2p_shards` would fail at the next open.
-        // `force_compact_l2p_buffers()` above folded every surviving volume's
-        // buffer, pushing snapshot-pinned page-deaths into their accumulators.
-        // This commit makes those folded roots durable and advances
-        // `checkpoint_lsn`, so the deaths those roots imply must be sealed into
-        // the same commit. Otherwise they survive only in volatile RAM, and a
-        // hard crash loses them before a later `drop_snapshot` can free them.
-        // below. The dropped volume itself is skipped (its deadlist is freed by
-        // the cascade after the commit).
-        let survivors: Vec<Arc<Volume>> = volumes_snap
-            .iter()
-            .filter(|v| v.ord != vol_ord)
-            .cloned()
-            .collect();
-        self.seal_all_page_dead_lists(&survivors, checkpoint_lsn)?;
-        let dedup_generation = max_generation_from_two_groups(&l2p_guards, &self.refcount_shards);
-        let dedup_update = {
-            let mut mstate = self.manifest_state.lock();
-            let dedup_update =
-                self.prepare_dedup_manifest_update(&mut mstate.manifest, dedup_generation, None)?;
-            debug_assert_eq!(
-                self.dedup_index.staging_len(),
-                0,
-                "drop_volume checkpoint with staged dedup mutations (missing forced sync?)"
-            );
-            self.refresh_manifest_from_locked(
-                &mut mstate.manifest,
-                &volumes_snap,
-                &l2p_guards,
-                Some(checkpoint_lsn),
-            )?;
-            mstate.manifest.volumes.retain(|v| v.ord != vol_ord);
-            mstate.manifest.checkpoint_lsn = checkpoint_lsn;
-            // buffer-backed journal: no forced BFG sync ran ahead of this commit, so it is the
-            // checkpoint that makes the flushes above durable and must advance
-            // the lifecycle/buffer replay watermarks. CRITICAL for clone drops:
-            // the `flush_all_refcount_shards()` above force-folded the clone's
-            // PromotionChunk increfs into the durable refcount array — without
-            // bumping `lifecycle_replay_seq` here, reopen would re-replay those
-            // increfs on top of the now-durable array and double-count them. (The
-            // promoted-PBA reclaim promotion-edge DECREFS are applied post-commit and are NOT
-            // lifecycle ops, so they are never replayed either way.) The
-            // `DropVolume` op is submitted AFTER this commit, so its seq is
-            // correctly excluded here and replayed on the next open. Held under
-            // `apply_gate.write`. See `stamp_replay_watermarks` (its doc names
-            // this exact PromotionChunk hazard).
-            self.stamp_replay_watermarks(&mut mstate.manifest);
-            let mut manifest = mstate.manifest.clone();
-            stage_cold_commit_restart_free(
-                &mut mstate.store,
-                &l2p_guards,
-                &self.refcount_shards,
-                &[],
-            );
-            mstate.store.commit(&mut manifest)?;
-            mstate.manifest = manifest;
-            dedup_update
-        };
-        commit_l2p_checkpoint(&mut l2p_guards, dedup_generation)?;
-        commit_refcount_checkpoint(&self.refcount_shards, dedup_generation)?;
-        self.finish_dedup_manifest_update(dedup_update, dedup_generation)?;
-        drop(l2p_guards);
-        // H1 tripwire: this commit advanced checkpoint_lsn; no surviving volume
-        // may retain a page-death the durable roots imply (death_lsn <= cut).
-        #[cfg(debug_assertions)]
-        self.debug_assert_page_deaths_sealed(&survivors, checkpoint_lsn);
-
-        let lifecycle_op = crate::lifecycle_log::LifecycleOp::DropVolume {
-            ord: vol_ord,
-            pages: pages.clone(),
-            free_pages: free_pages.clone(),
-        };
-        let lsn = self.submit_lifecycle_op(&lifecycle_op)?;
-        _bfg_guard.record_lsn(lsn);
-        self.faults.inject(FaultPoint::CommitPostWalBeforeApply)?;
-        // Fault window specific to drop_volume: WAL record durable, no
-        // page decref has touched disk yet. Recovery re-drives the full
-        // cascade from the WAL op's inlined `pages` list.
-        self.faults
-            .inject(FaultPoint::DropVolumePostWalBeforeApply)?;
-        self.wait_for_global_apply_turn(lsn)?;
-
-        let pages_freed = apply_drop_volume(&self.page_store, lsn, &pages, free_pages.as_deref())?;
-        self.faults
-            .inject(FaultPoint::CommitPostApplyBeforeLsnBump)?;
-
-        // apply_drop_snapshot_pages wrote pages through page_store,
-        // bypassing shard-local PageBuf + shared page_cache — invalidate
-        // both so the next cow_for_write / lookup pulls fresh bytes.
-        for &pid in &pages {
-            self.page_cache.invalidate(pid);
-            for shard in &volume.shards {
-                shard.tree.write().forget_page(pid);
-            }
-        }
-        // BFG: eagerly free the clone's page-livelist segment
-        // chain (collected above, before the manifest commit dropped the
-        // entry). `free_idempotent` is crash-safe + idempotent — an already-
-        // freed pid (crash mid-loop) returns `Ok(false)`, and any pid not yet
-        // freed on a crash is an orphan `reclaim_orphan_pages` sweeps on open.
-        // Invalidate the cache so a stale segment byte can't shadow a recycled
-        // allocation. The freed pages drain via `reclaim_freed_pages` below.
-        for &pid in &livelist_chain_pids {
-            self.page_store.free_idempotent(pid, lsn)?;
-            self.page_cache.invalidate(pid);
-        }
-        // BFG: eagerly free the volume's page-deadlist segment chain too
-        // (collected above) — same crash-safe `free_idempotent` + invalidate as
-        // the livelist chain. The dropped volume has no live snapshots (drop
-        // refuses them), so the chain is exclusively its own; post-page-rc removal apply no
-        // longer reaches these untracked segment pages. Without this they leak to
-        // `reclaim_orphan_pages` on the next open (the pre-page-rc removal behavior).
-        for &pid in &deadlist_chain_pids {
-            self.page_store.free_idempotent(pid, lsn)?;
-            self.page_cache.invalidate(pid);
-        }
-
-        // BFG: APPLY the promoted-PBA decrefs now — POST-commit, published by a
-        // second manifest commit. A decref durable while the clone is still
-        // listed is an rc undercount for a live clone = premature free (the CRC
-        // class this port kills); applying it strictly after the commit that
-        // removed the clone makes that state unreachable. The crash states are
-        // (clone present, no decref) [before the first commit], (clone gone, no
-        // decref) [between the two] and (clone gone, decref durable) [after]; a
-        // lost decref is a data-safe over-pin (never corruption). The fold is
-        // COW, so it becomes durable only through `commit_refcount_roots`
-        // naming its roots (the decref is non-WAL and not replay-reconstructed).
-        // The drop/apply/snapshot_views write gates are still held (function
-        // scope), so the survivor state is unchanged since the pre-commit
-        // `s0_survivor_pbas` walk.
-        if !s0_promoted.is_empty() {
-            for &pba in &s0_promoted {
-                let sid = crate::db::apply::shard_for_key(&self.refcount_shards, pba);
-                let (prev, new) = self.refcount_shards[sid].rc.stage_unskippable(
-                    _bfg_guard.bfg(),
-                    pba,
-                    -1,
-                    checkpoint_lsn,
-                )?;
-                // Surface iff this decref reached 0 from a positive count AND no
-                // survivor maps it. `prev > 0` matches `stage`'s documented
-                // `freed_pba` contract and guards against a floored decref-past-0
-                // (which returns new==0 with prev==0) being surfaced as a
-                // spurious free. `new==0` ⇒ no other rc edge survives (a sibling
-                // clone's promotion edge or a dedup membership would keep rc>0);
-                // a survivor mapping it via an rc-neutral exclusive write is
-                // caught by `s0_survivor_pbas` → never surfaced.
-                if new == 0 && prev > 0 && !s0_survivor_pbas.contains(&pba) {
-                    surfaced_freed.push(pba);
-                }
-            }
-            self.flush_all_refcount_shards()?;
-            self.commit_refcount_roots()?;
-        }
-        // Free the clone's promoted-PBA log segment chain. Like the page-livelist
-        // chain above, these segments are page-rc-UNtracked and not in `pages`,
-        // so they must be freed DIRECTLY (else they leak until the next open's
-        // `reclaim_orphan_pages`). `free_idempotent` is crash-safe (a crash mid-
-        // loop leaves the rest as orphans reclaimed on open). Read the tail off
-        // `volume` before the `drop(volume)` below.
-        {
-            let tail = volume
-                .promoted_log_tail_pid
-                .load(std::sync::atomic::Ordering::Acquire);
-            if tail != crate::types::NULL_PAGE {
-                let page_store = self.page_store.clone();
-                let chain = crate::livelist::walk_chain_pages(tail, |p| page_store.read_page(p))?;
-                for pid in chain {
-                    self.page_store.free_idempotent(pid, lsn)?;
-                    self.page_cache.invalidate(pid);
-                }
-            }
-        }
-        drop(volume);
-
-        {
-            let mut volumes_map = self.volumes.write();
-            volumes_map.remove(&vol_ord);
-        }
-        {
-            let mut mstate = self.manifest_state.lock();
-            mstate.manifest.volumes.retain(|v| v.ord != vol_ord);
-        }
-        // Volume is gone; drop any cached oldest-snap-lsn entry. Note:
-        // `drop_volume` rejects volumes with live snapshots (checked at
-        // entry), so the cache slot here is normally already empty —
-        // this is just defensive cleanup.
-        self.forget_snap_info(vol_ord);
-
-        self.finish_global_apply(lsn)?;
-        self.advance_dispatch_lsn(lsn);
-
-        // Drain everything apply_drop_volume queued for deferred reclaim.
-        // Snapshot views are excluded above (`snapshot_views.write()`),
-        // and live readers can only have non-this-volume views, so any
-        // page tags here are eligible the moment min_active_pin advances
-        // past them.
-        self.reclaim_freed_pages()?;
-
-        Ok(Some(DropVolumeReport {
-            vol_ord,
-            pages_freed,
-            freed_pbas: surfaced_freed,
-        }))
-    }
-
-    /// BFG: cross-check the per-clone page-livelist
-    /// free model against the structural ground truth `drop_volume` still
-    /// frees from — the page-rc `collect_drop_pages` cascade. Page-rc stays
-    /// AUTHORITATIVE; this only observes and aborts on a soundness divergence,
-    /// so a clone-churn soak can prove the livelist model equals page-rc
-    /// before deletes page-rc and makes the livelist the sole free
-    /// source.
-    ///
-    /// For a clone C with `B = branched_at_lsn`, the set of L2P pages this
-    /// drop releases — `freed_with_birth` entries with `rc == 1`, the pages
-    /// whose `-1` decref reaches zero (`rc > 1` are the decref-only shared
-    /// boundary, kept) — must equal the set of pages reachable from C's roots
-    /// that are **C-exclusive**: reachable from no *surviving* manifest root
-    /// (any other volume head or any snapshot, including snapshots/clones of
-    /// C). `birth_lsn` does NOT gate the free for clones — cross-volume DAG
-    /// sharing makes the single-vol `birth > B` predicate unsound in both
-    /// directions (the audit found premature-free and leak
-    /// counterexamples, both at a *legal* drop after `PromotionComplete`
-    /// clears `parent_vol_ord` while leaving page-rc sharing intact). Birth is
-    /// carried only to partition the freed set into origin (`birth <= B`) vs
-    /// clone-private (`birth > B`) for diagnostics and the livelist
-    /// substrate.
-    ///
-    /// The RHS is computed by an INDEPENDENT reachability walk
-    /// ([`crate::verify::reachable_l2p_pages`], a set-difference), a different
-    /// code path from the page-rc cascade so the assertion is
-    /// non-tautological. Posture mirrors the `drop_snapshot` page-deadlist
-    /// shadow before its escalation:
-    ///   - **premature** (page-rc would free a page still reachable from a
-    ///     surviving root — the premature-free case the port exists to kill) →
-    ///     HARD [`MetaDbError::Corruption`]. Only fires on a real page-rc
-    ///     under-count: a reachability-walk error can only shrink this set
-    ///     (an omitted survivor edge enlarges `exclusive`, never the
-    ///     premature difference), so the HARD direction can't false-fire.
-    ///   - **missing** (the exclusivity walk frees a page page-rc keeps live)
-    ///     → HARD [`MetaDbError::Corruption`] (escalation, was a
-    ///     soft warn). **Soundness precondition**: `surviving_roots` is COMPLETE
-    ///     for a legal drop of any `VOLUME_FLAG_CLONE_LINEAGE` volume — every
-    ///     OTHER live volume's just-flushed root + every snapshot root, frozen
-    ///     under drop_gate.write + apply_gate.write + snapshot_views.write. An
-    ///     incomplete `surviving_roots` would over-enlarge `exclusive` and
-    ///     manufacture a false `missing`. **re-proof for the
-    ///     widened (promoted-ex-clone) gate**: promotion (`apply/promotion.rs`)
-    ///     edits only the `parent_vol_ord`/`promotion_cursor` RwLocks and NEVER
-    ///     removes a volume from `self.volumes`, so a promoted ex-clone's
-    ///     descendants AND its former parent are all still in
-    ///     `volumes_snapshot()` → their roots are in `surviving_roots` →
-    ///     correctly subtracted. A promoted descendant escaping the
-    ///     `parent_vol_ord == Some(self)` entry-rejection is harmless (it is
-    ///     still a survivor). reachability is transitive, so arbitrary DAG depth
-    ///     is covered. Checked AFTER premature so `structural_free == exclusive`
-    ///     holds for the livelist reduction below.
-    ///   - **livelist cross-check** (, NEW) → HARD. With the two
-    ///     checks above passing, `structural_free == exclusive`, so the
-    ///     clone-private part of the free-set is `exclusive ∩ {birth > B}`.
-    ///     The persistent v19 livelist's live-ALLOC set (`LA`, an INDEPENDENT
-    ///     on-disk source) must reproduce exactly that: `LA \ surviving_roots
-    ///     == { (pid,birth) ∈ structural_free : birth > B }`. Keyed on
-    ///     `(pid, birth)` (a pid can recur across births). This re-validates
-    ///     the substrate invariant `LA == reachable(C) ∩ {birth > B}` through
-    ///     the persistent chain at drop time — disk vs reachability vs page-rc,
-    ///     three independent ground truths. The born≤B origin-fallthrough
-    ///     pages page-rc frees are NOT in the livelist by construction and drop
-    ///     out of both sides.
-    /// Returns the reachability `exclusive` set (sorted). With premature and
-    /// missing cases both treated as hard errors, `Ok` means it equals
-    /// `structural_free`, making it the authoritative page-rc-independent
-    /// free-set for CLONE_LINEAGE drops.
-    fn check_clone_livelist_shadow(
-        &self,
-        vol_ord: VolumeOrdinal,
-        branched_at_lsn: Lsn,
-        freed_with_birth: &[(PageId, Lsn, u32)],
-        clone_roots: &[PageId],
-        surviving_roots: &[PageId],
-        live_records: &[crate::livelist::LiveRecord],
-    ) -> Result<Vec<PageId>> {
-        use std::collections::HashSet;
-
-        // LHS — page-rc structural FREE set (authoritative): pages whose -1
-        // decref reaches zero (rc == 1 at plan time). rc > 1 entries are the
-        // decref-only shared boundary, kept, so excluded here.
-        let structural_free: HashSet<PageId> = freed_with_birth
-            .iter()
-            .filter(|(_, _, rc)| *rc == 1)
-            .map(|(pid, _, _)| *pid)
-            .collect();
-
-        // RHS — independent "C-exclusive reachable" set: reachable from C's
-        // roots and from NO surviving root.
-        let survivor_reachable =
-            crate::verify::reachable_l2p_pages(&self.page_store, surviving_roots)?;
-        let clone_reachable = crate::verify::reachable_l2p_pages(&self.page_store, clone_roots)?;
-        let exclusive: HashSet<PageId> = clone_reachable
-            .difference(&survivor_reachable)
-            .copied()
-            .collect();
-
-        // origin vs clone-private partition of the freed set (diagnostics
-        // only; does not gate the free).
-        let (origin, clone_private) = freed_with_birth.iter().filter(|(_, _, rc)| *rc == 1).fold(
-            (0usize, 0usize),
-            |(o, c), (_, birth, _)| {
-                if *birth <= branched_at_lsn {
-                    (o + 1, c)
-                } else {
-                    (o, c + 1)
-                }
-            },
-        );
-
-        let mut premature: Vec<PageId> = structural_free.difference(&exclusive).copied().collect();
-        if !premature.is_empty() {
-            premature.sort_unstable();
-            return Err(MetaDbError::Corruption(format!(
-                "drop_volume {vol_ord} (clone, B={branched_at_lsn}): page-rc would free {} \
-                 page(s) still reachable from a surviving root (PREMATURE FREE): {premature:?} \
-                 (free={} exclusive={} origin={origin} clone_private={clone_private})",
-                premature.len(),
-                structural_free.len(),
-                exclusive.len(),
-            )));
-        }
-        let mut missing: Vec<PageId> = exclusive.difference(&structural_free).copied().collect();
-        if !missing.is_empty() {
-            missing.sort_unstable();
-            return Err(MetaDbError::Corruption(format!(
-                "drop_volume {vol_ord} (clone, B={branched_at_lsn}): C-exclusive reachability \
-                 frees {} page(s) page-rc keeps live (COMPLETENESS HOLE / page-rc leak): \
-                 {missing:?} (free={} exclusive={} origin={origin} clone_private={clone_private})",
-                missing.len(),
-                structural_free.len(),
-                exclusive.len(),
-            )));
-        }
-
-        // Livelist cross-check (). `LA` = the persistent v19
-        // live-ALLOC set, keyed on (pid, birth) to match the substrate
-        // invariant (`live_allocs` can legitimately carry one pid twice across
-        // births — a pid-only projection would mask a real (pid,birth)
-        // divergence). `live_allocs` also HARD-errors on a FREE with no prior
-        // ALLOC (chain corruption).
-        let la = crate::livelist::live_allocs(live_records.to_vec())?;
-        let la_exclusive: HashSet<(PageId, Lsn)> = la
-            .iter()
-            .filter(|r| !survivor_reachable.contains(&r.pid))
-            .map(|r| (r.pid, r.birth_lsn))
-            .collect();
-        let clone_private_freed: HashSet<(PageId, Lsn)> = freed_with_birth
-            .iter()
-            .filter(|(_, birth, rc)| *rc == 1 && *birth > branched_at_lsn)
-            .map(|(pid, birth, _)| (*pid, *birth))
-            .collect();
-        if la_exclusive != clone_private_freed {
-            let mut over: Vec<(PageId, Lsn)> = la_exclusive
-                .difference(&clone_private_freed)
-                .copied()
-                .collect();
-            let mut under: Vec<(PageId, Lsn)> = clone_private_freed
-                .difference(&la_exclusive)
-                .copied()
-                .collect();
-            over.sort_unstable();
-            under.sort_unstable();
-            return Err(MetaDbError::Corruption(format!(
-                "drop_volume {vol_ord} (clone, B={branched_at_lsn}): page-livelist disagrees with \
-                 the page-rc clone-private free-set. over-logged (livelist names, page-rc keeps): \
-                 {over:?}; under-logged (page-rc frees, livelist omits): {under:?} \
-                 (la_exclusive={} clone_private_freed={})",
-                la_exclusive.len(),
-                clone_private_freed.len(),
-            )));
-        }
-        // All checks clean ⇒ exclusive == structural_free. Hand it back
-        // sorted (deterministic WAL `free_pages`) as the free-set authoritative
-        // free-set.
-        let mut free_pages: Vec<PageId> = exclusive.into_iter().collect();
-        free_pages.sort_unstable();
-        Ok(free_pages)
-    }
-
-    /// Test shim: drive [`Db::check_clone_livelist_shadow`] with
-    /// caller-crafted inputs so the divergence detectors can be exercised
-    /// directly (the production call site only ever passes a self-consistent
-    /// free-set). `db::tests` is a sibling module and cannot reach the
-    /// private method otherwise.
-    #[cfg(test)]
-    pub(in crate::db) fn test_check_clone_livelist_shadow(
-        &self,
-        vol_ord: VolumeOrdinal,
-        branched_at_lsn: Lsn,
-        freed_with_birth: &[(PageId, Lsn, u32)],
-        clone_roots: &[PageId],
-        surviving_roots: &[PageId],
-        live_records: &[crate::livelist::LiveRecord],
-    ) -> Result<()> {
-        self.check_clone_livelist_shadow(
-            vol_ord,
-            branched_at_lsn,
-            freed_with_birth,
-            clone_roots,
-            surviving_roots,
-            live_records,
-        )
-        .map(|_| ())
     }
 
     /// VDO-style writable clone of snapshot `src_snap_id`. The new volume's
@@ -1071,7 +185,7 @@ impl Db {
     ///
     /// The source snapshot must still be alive at call time —
     /// [`drop_snapshot`](Self::drop_snapshot) after the clone is fine
-    /// (the clone's incref keeps the shared pages pinned), but dropping
+    /// (a drop leaves alone what another tree holds), but dropping
     /// before the clone leaves no valid `src_shard_roots` to inline into
     /// the WAL record.
     ///
@@ -1102,6 +216,11 @@ impl Db {
     /// [`flush`](Self::flush) — or, on crash, the post-replay commit in
     /// [`open`](Self::open) — captures the new volumes table.
     pub fn clone_volume(&self, src_snap_id: SnapshotId) -> Result<VolumeOrdinal> {
+        let _op_guard = self.lifecycle_op_lock.lock();
+        self.with_journal_room(|| self.clone_volume_gated(src_snap_id))
+    }
+
+    fn clone_volume_gated(&self, src_snap_id: SnapshotId) -> Result<VolumeOrdinal> {
         let _drop_guard = self.drop_gate.write();
         // No forced BFG sync here. The page-rc incref is now a `stage` into the
         // array (clobber-free), so the
@@ -1122,14 +241,7 @@ impl Db {
         // same ordinal.
         let (src_ord, src_shard_roots, new_ord, branched_at_lsn) = {
             let mstate = self.manifest_state.lock();
-            let entry = mstate
-                .manifest
-                .snapshots
-                .iter()
-                .find(|s| s.id == src_snap_id)
-                .ok_or_else(|| {
-                    MetaDbError::InvalidArgument(format!("unknown snapshot id {src_snap_id}"))
-                })?;
+            let entry = mstate.manifest.readable_snapshot(src_snap_id)?;
             if (mstate.manifest.volumes.len() as u32) >= self.max_volumes {
                 return Err(MetaDbError::InvalidArgument(format!(
                     "max_volumes ({}) reached",
@@ -1163,6 +275,7 @@ impl Db {
                 dead_list_tail_pid: crate::types::NULL_PAGE,
                 parent_vol_ord: Some(entry.vol_ord),
                 branched_at_lsn: entry.created_lsn,
+                source_snapshot: Some(entry.id),
                 promotion_cursor: None,
                 page_dead_list_head_pid: crate::types::NULL_PAGE,
                 page_dead_list_tail_pid: crate::types::NULL_PAGE,
@@ -1186,13 +299,14 @@ impl Db {
             src_snap_id,
             src_shard_roots: src_shard_roots.clone(),
         };
-        let lsn = self.submit_lifecycle_op(&lifecycle_op)?;
+        let slot = self.submit_lifecycle_op(&lifecycle_op, _bfg_guard.bfg())?;
+        let lsn = slot.lsn();
         _bfg_guard.record_lsn(lsn);
         self.faults.inject(FaultPoint::CommitPostWalBeforeApply)?;
 
         // Under our two write gates no other commit sits between submit
         // and apply; the cvar wait is defensive and matches
-        // `create_volume` / `drop_snapshot`.
+        // `create_volume`.
         self.wait_for_global_apply_turn(lsn)?;
 
         // BFG: per-L2P-page refcounting is deleted, so the clone no
@@ -1227,6 +341,11 @@ impl Db {
             // `Volume::new` defaults they would overwrite the manifest
             // commit's correctly-set lineage trio on the very next
             // checkpoint.
+            // Before anything can write to either volume again: from here on the
+            // source must not reuse a page the clone reads.
+            if let Some(source) = volumes_map.get(&src_ord) {
+                source.mark_clone_source();
+            }
             volumes_map.insert(
                 new_ord,
                 Arc::new(Volume::with_lineage(
@@ -1238,6 +357,7 @@ impl Db {
                     crate::types::NULL_PAGE,
                     Some(src_ord),
                     branched_at_lsn,
+                    Some(src_snap_id),
                     None,
                     crate::types::NULL_PAGE,
                     crate::types::NULL_PAGE,
@@ -1255,6 +375,9 @@ impl Db {
         {
             let mut mstate = self.manifest_state.lock();
             let durable_seqs = vec![lsn; shard_count as usize].into_boxed_slice();
+            for source in mstate.manifest.volumes.iter_mut().filter(|v| v.ord == src_ord) {
+                source.flags |= crate::manifest::VOLUME_FLAG_CLONE_SOURCE;
+            }
             mstate.manifest.volumes.push(VolumeEntry {
                 ord: new_ord,
                 shard_count,
@@ -1283,6 +406,7 @@ impl Db {
                 // ultimately lets the parent be dropped independently.
                 parent_vol_ord: Some(src_ord),
                 branched_at_lsn,
+                source_snapshot: Some(src_snap_id),
                 promotion_cursor: None,
                 page_dead_list_head_pid: crate::types::NULL_PAGE,
                 page_dead_list_tail_pid: crate::types::NULL_PAGE,
@@ -1294,10 +418,10 @@ impl Db {
             mstate.manifest.next_volume_ord = new_ord
                 .checked_add(1)
                 .ok_or_else(|| MetaDbError::Corruption("volume ord overflow".into()))?;
+            self.recompute_snap_info(&mstate.manifest, new_ord);
         }
 
-        self.finish_global_apply(lsn)?;
-        self.advance_dispatch_lsn(lsn);
+        slot.finish()?;
 
         Ok(new_ord)
     }
@@ -1364,7 +488,7 @@ impl Db {
         self.snap_info_cache
             .lock()
             .get(&vol)
-            .and_then(|infos| infos.iter().map(|s| s.created_lsn).max())
+            .and_then(|infos| infos.iter().filter(|s| s.own).map(|s| s.created_lsn).max())
     }
 
     /// v21 (snapshot watermark): the live snapshots' `capture_watermark`s for `vol`, the
@@ -1375,7 +499,7 @@ impl Db {
         self.snap_info_cache
             .lock()
             .get(&vol)
-            .map(|infos| infos.iter().map(|s| s.capture_watermark).collect())
+            .map(|infos| super::apply::snapshot_wms_of(infos))
             .unwrap_or_default()
     }
 
@@ -1416,24 +540,14 @@ impl Db {
         clone_cow_pinners_from(&volumes, vol, own_snap_wms)
     }
 
-    /// Recompute the cache entry for `vol` from `manifest.snapshots`.
-    /// Callers must already hold a manifest lock or be in a state where
-    /// the snapshot list is stable for `vol` (typically `apply_gate` or
-    /// `drop_gate` write-side).
-    pub(super) fn recompute_snap_info(&self, vol: VolumeOrdinal) {
-        let infos: Vec<SnapInfo> = self
-            .manifest_state
-            .lock()
-            .manifest
-            .snapshots
-            .iter()
-            .filter(|s| s.vol_ord == vol)
-            .map(|s| SnapInfo {
-                created_lsn: s.created_lsn,
-                capture_watermark: s.capture_watermark,
-                l2p_shard_roots: s.l2p_shard_roots.clone(),
-            })
-            .collect();
+    /// Recompute the cache entry for `vol` from `manifest.snapshots`. The
+    /// caller holds the manifest lock.
+    pub(super) fn recompute_snap_info(&self, manifest: &Manifest, vol: VolumeOrdinal) {
+        let source = self
+            .volume(vol)
+            .ok()
+            .and_then(|volume| self.refcount_source(&volume));
+        let infos = SnapInfo::of_volume(&manifest.snapshots, vol, source);
         let mut cache = self.snap_info_cache.lock();
         if infos.is_empty() {
             cache.remove(&vol);
@@ -1445,17 +559,20 @@ impl Db {
     /// Bulk-rebuild the cache from the current manifest. Used at open /
     /// recovery and after batched lifecycle replay.
     pub(super) fn recompute_all_snap_infos(&self) {
-        let mut by_vol: BTreeMap<VolumeOrdinal, Vec<SnapInfo>> = BTreeMap::new();
-        for snap in &self.manifest_state.lock().manifest.snapshots {
-            by_vol.entry(snap.vol_ord).or_default().push(SnapInfo {
-                created_lsn: snap.created_lsn,
-                capture_watermark: snap.capture_watermark,
-                l2p_shard_roots: snap.l2p_shard_roots.clone(),
-            });
+        self.snap_info_cache.lock().clear();
+        let mstate = self.manifest_state.lock();
+        for vol in self.volumes() {
+            self.recompute_snap_info(&mstate.manifest, vol);
         }
-        let mut cache = self.snap_info_cache.lock();
-        cache.clear();
-        cache.extend(by_vol);
+    }
+
+    /// The source snapshot as far as refcounts are concerned: only
+    /// authoritative ones count mappings, so only they have to leave inherited
+    /// mappings to the snapshot.
+    fn refcount_source(&self, volume: &Volume) -> Option<SnapshotId> {
+        self.rc_authoritative_reclaim
+            .then(|| volume.source_snapshot())
+            .flatten()
     }
 
     /// Drop the cache entry for `vol` (used by `drop_volume`).
@@ -1653,78 +770,6 @@ impl Db {
         self.dedup_index.migration_status()
     }
 
-    /// Paged-array refcount no longer needs per-shard guards held
-    /// across snapshot / flush prepare windows: each `RcShard` has
-    /// its own internal mutex covering apply + read, and snapshot
-    /// semantics are unchanged because refcount is not snapshotted.
-    /// Callers that previously asked for guards now operate directly
-    /// on the shards via [`flush_all_refcount_shards`] /
-    /// [`refresh_manifest_from_shards`].
-    pub(super) fn flush_all_refcount_shards(&self) -> Result<()> {
-        for shard in &self.refcount_shards {
-            shard.rc.flush()?;
-        }
-        Ok(())
-    }
-
-    /// Publish the in-memory refcount roots (+ segment-directory heads) with
-    /// a manifest that changes nothing else, then release what the previous
-    /// roots referenced. A cold fold outside a checkpoint writes COW pages + a
-    /// fresh map; it is durable only once a manifest names its root. Caller
-    /// holds `apply_gate.write()`.
-    pub(super) fn commit_refcount_roots(&self) -> Result<()> {
-        let mut mstate = self.manifest_state.lock();
-        let mut manifest = mstate.manifest.clone();
-        manifest.refcount_shard_roots = self
-            .refcount_shards
-            .iter()
-            .map(|shard| shard.rc.meta_page_id())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        if manifest.refcount_delta_run_heads.len() == self.refcount_shards.len() {
-            manifest.refcount_delta_run_heads = self
-                .refcount_shards
-                .iter()
-                .map(|shard| shard.rc.durable_segment_dir_head())
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-        }
-        stage_cold_commit_restart_free(&mut mstate.store, &[], &self.refcount_shards, &[]);
-        mstate.store.commit(&mut manifest)?;
-        mstate.manifest = manifest;
-        drop(mstate);
-        commit_refcount_checkpoint(&self.refcount_shards, self.last_applied_lsn_best_effort())
-    }
-
-    /// Refresh manifest fields that mirror in-memory state.
-    ///
-    /// Does NOT touch `checkpoint_lsn` — that is the durable-WAL LSN
-    /// cursor and is only ever advanced by code paths that have taken
-    /// `apply_gate.write()` (flush / take_snapshot / drop_snapshot) and
-    /// therefore have an authoritative reading of `last_applied_lsn`.
-    ///
-    /// `durable_override` is durable-seq rollout (per-shard durable-seq) plumbing: callers
-    /// that just flushed every shard and are about to write
-    /// `manifest.checkpoint_lsn = last_applied_lsn` pass `Some(lsn)`
-    /// so the persisted per-shard `durable_seq` arrays match the new
-    /// checkpoint. Passing `None` reads atomics (used by `flush_with_gate`
-    /// post-commit and by `open` recovery).
-    pub(super) fn refresh_manifest_from_locked(
-        &self,
-        manifest: &mut Manifest,
-        volumes: &[Arc<Volume>],
-        l2p_guards: &[RwLockWriteGuard<'_, PagedL2p>],
-        durable_override: Option<Lsn>,
-    ) -> Result<()> {
-        refresh_manifest_entries(
-            manifest,
-            volumes,
-            l2p_guards,
-            &self.refcount_shards,
-            durable_override,
-        )
-    }
-
     pub(super) fn current_generation(&self) -> Lsn {
         let volumes = self.volumes_snapshot();
         let l2p = lock_all_l2p_shards_for(&volumes);
@@ -1827,11 +872,12 @@ pub(in crate::db) fn clone_cow_pinners_from(
     // born at `B` shares all origin pages born `<= B`, and a precise lineage walk
     // can't see a promoted ex-clone (sticky flag, cleared `parent_vol_ord`), so —
     // exactly as the CLONE arm's descendant term — take the all-clone superset.
-    // Empty when no clones exist → ZERO change to the common non-clone path. The
-    // resulting over-COW on an unrelated volume is benign: it only fires while a
-    // clone is live, and then every snapshot drop routes to the clone-involved snapshot drop reachability
-    // free-set (computed from current structure, idempotent free), never a
-    // deadlist double-free.
+    // The resulting over-COW is benign. A volume that was never cloned takes
+    // none of it: its page dead list then holds exactly what its own snapshots
+    // pin, which `drop_snapshot` relies on.
+    if target.flags.load(Ordering::Relaxed) & crate::manifest::VOLUME_FLAG_CLONE_SOURCE == 0 {
+        return Vec::new();
+    }
     let mut clone_branches = Vec::new();
     for other in volumes.values() {
         if other.flags.load(Ordering::Relaxed) & crate::manifest::VOLUME_FLAG_CLONE_LINEAGE != 0 {

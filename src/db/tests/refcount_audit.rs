@@ -122,7 +122,7 @@ fn free_but_off_list(db: &Db) -> Vec<PageId> {
 
 /// Pages the reopened store can never hand out again: unreachable from the
 /// manifest (verify's orphans) or [`free_but_off_list`].
-fn unallocatable_pages(db: &Db) -> Vec<PageId> {
+pub(super) fn unallocatable_pages(db: &Db) -> Vec<PageId> {
     let report = db
         .verify(crate::verify::VerifyOptions::default())
         .unwrap();

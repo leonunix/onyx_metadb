@@ -37,7 +37,7 @@
 
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{MetaDbError, Result};
 use crate::lifecycle_log::LifecycleOp;
 use crate::types::{Lba, Pba, VolumeOrdinal};
 
@@ -91,6 +91,12 @@ impl Db {
         if volume.parent_vol_ord.read().is_none() {
             return Ok(PromotionStep::NotApplicable);
         }
+        if self.rc_authoritative_reclaim {
+            return Err(MetaDbError::InvalidArgument(format!(
+                "volume {vol_ord} cannot be promoted with authoritative refcounts: they count \
+                 its own mappings already"
+            )));
+        }
         let start_lba = volume.promotion_cursor.read().unwrap_or(0);
 
         // Collect up to MAX_PROMOTION_CHUNK_PBAS (lba, pba) pairs at
@@ -108,20 +114,22 @@ impl Db {
             // Cursor is past every live mapping. Emit the completion
             // record and return; the apply path clears both
             // `parent_vol_ord` and `promotion_cursor`.
-            self.commit_promotion_complete(vol_ord)?;
+            self.with_journal_room(|| self.commit_promotion_complete(vol_ord))?;
             return Ok(PromotionStep::Completed);
         }
 
         let next_cursor = chunk.next_cursor;
         let increfs = chunk.pbas.len();
-        self.commit_promotion_chunk(vol_ord, chunk.pbas, next_cursor)?;
+        self.with_journal_room(|| {
+            self.commit_promotion_chunk(vol_ord, chunk.pbas.clone(), next_cursor)
+        })?;
 
         if next_cursor.is_none() {
             // Last chunk by construction (we drained all remaining
             // mappings). Emit the trailing completion record in the
             // same call so the caller doesn't need a follow-up
             // iteration just to clear the lineage edge.
-            self.commit_promotion_complete(vol_ord)?;
+            self.with_journal_room(|| self.commit_promotion_complete(vol_ord))?;
             Ok(PromotionStep::Completed)
         } else {
             Ok(PromotionStep::ChunkApplied {
@@ -136,6 +144,10 @@ impl Db {
     /// [`LifecycleOp::PromotionComplete`] that clears `parent_vol_ord`.
     /// Returns `true` if `vol_ord` was an un-promoted clone now made
     /// independent, `false` if it was not a clone / already promoted.
+    ///
+    /// Refused with authoritative refcounts. Promotion counts every mapping of
+    /// the clone, those it wrote itself a second time, and none of those only
+    /// its snapshots still hold.
     ///
     /// Public so the `metadb-soak` harness (a separate binary crate that can
     /// only reach `pub` API) can drive the promote→drop interleave the
@@ -172,7 +184,8 @@ impl Db {
             pba_increfs: pba_increfs.clone(),
             next_cursor,
         };
-        let lsn = self.submit_lifecycle_op_with_dispatch(&lifecycle_op)?;
+        let slot = self.submit_lifecycle_op_with_dispatch(&lifecycle_op, _bfg_guard.bfg())?;
+        let lsn = slot.lsn();
         _bfg_guard.record_lsn(lsn);
 
         let _apply_guard = self.acquire_commit_apply_gate(lsn);
@@ -195,10 +208,9 @@ impl Db {
         // page is fsync'd here, the anchor persists at the next manifest flush.
         //
         // NON-FATAL by design: the increfs are already applied + WAL-durable
-        // (`apply_promotion_chunk` above) and `finish_global_apply` MUST still
+        // (`apply_promotion_chunk` above) and `slot.finish()` MUST still
         // run, so an emit IO failure (ENOSPC/EIO) must NOT `?`-return here — that
-        // would leave `last_applied_lsn` stuck at `lsn-1` (never advanced, never
-        // poisoned) and hang every later lifecycle commit. A failed/dropped log
+        // would poison the commit pipeline over a leak. A failed/dropped log
         // segment only means this chunk's edges are not yet decref-able at drop
         // = a residual over-pin leak (data-safe, == today's behaviour), never a
         // free of a live PBA.
@@ -222,32 +234,27 @@ impl Db {
             );
         }
 
-        {
-            let mut mstate = self.manifest_state.lock();
-            if let Some(entry) = mstate
-                .manifest
-                .volumes
-                .iter_mut()
-                .find(|e| e.ord == vol_ord)
-            {
-                entry.promotion_cursor = next_cursor;
-                // Mirror the promoted-log anchors the emit just advanced, so
-                // the in-memory manifest stays consistent between flushes (the
-                // flush's `refresh_manifest_*` re-reads them from the volume
-                // atomics regardless).
-                if let Some(vol) = self.volumes.read().get(&vol_ord) {
-                    entry.promoted_log_head_pid = vol
-                        .promoted_log_head_pid
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    entry.promoted_log_tail_pid = vol
-                        .promoted_log_tail_pid
-                        .load(std::sync::atomic::Ordering::Acquire);
-                }
+        slot.finish()?;
+        // A sync cycle waits for the gate's readers while it holds the manifest.
+        drop(_active);
+        drop(_apply_guard);
+        let mut mstate = self.manifest_state.lock();
+        let mut entries = mstate.manifest.volumes.iter_mut();
+        if let Some(entry) = entries.find(|e| e.ord == vol_ord) {
+            entry.promotion_cursor = next_cursor;
+            // Mirror the promoted-log anchors the emit just advanced, so
+            // the in-memory manifest stays consistent between flushes (the
+            // flush's `refresh_manifest_*` re-reads them from the volume
+            // atomics regardless).
+            if let Some(vol) = self.volumes.read().get(&vol_ord) {
+                entry.promoted_log_head_pid = vol
+                    .promoted_log_head_pid
+                    .load(std::sync::atomic::Ordering::Acquire);
+                entry.promoted_log_tail_pid = vol
+                    .promoted_log_tail_pid
+                    .load(std::sync::atomic::Ordering::Acquire);
             }
         }
-
-        self.finish_global_apply(lsn)?;
-        self.advance_dispatch_lsn(lsn);
         Ok(())
     }
 
@@ -311,7 +318,8 @@ impl Db {
         let _drop_guard = self.drop_gate.read();
         let _bfg_guard = self.bfg.enter();
         let lifecycle_op = LifecycleOp::PromotionComplete { vol_ord };
-        let lsn = self.submit_lifecycle_op_with_dispatch(&lifecycle_op)?;
+        let slot = self.submit_lifecycle_op_with_dispatch(&lifecycle_op, _bfg_guard.bfg())?;
+        let lsn = slot.lsn();
         _bfg_guard.record_lsn(lsn);
 
         let _apply_guard = self.acquire_commit_apply_gate(lsn);
@@ -319,21 +327,16 @@ impl Db {
 
         super::apply_promotion_complete(&self.volumes.read(), vol_ord)?;
 
-        {
-            let mut mstate = self.manifest_state.lock();
-            if let Some(entry) = mstate
-                .manifest
-                .volumes
-                .iter_mut()
-                .find(|e| e.ord == vol_ord)
-            {
-                entry.parent_vol_ord = None;
-                entry.promotion_cursor = None;
-            }
+        slot.finish()?;
+        // As in `commit_promotion_chunk`.
+        drop(_active);
+        drop(_apply_guard);
+        let mut mstate = self.manifest_state.lock();
+        let mut entries = mstate.manifest.volumes.iter_mut();
+        if let Some(entry) = entries.find(|e| e.ord == vol_ord) {
+            entry.parent_vol_ord = None;
+            entry.promotion_cursor = None;
         }
-
-        self.finish_global_apply(lsn)?;
-        self.advance_dispatch_lsn(lsn);
         Ok(())
     }
 }

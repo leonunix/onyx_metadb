@@ -176,23 +176,32 @@ impl Db {
     /// checkpoint.
     pub(crate) fn stage_rc_deltas(&self, deltas: &[(Pba, i64)]) -> Result<()> {
         let _drop_guard = self.drop_gate.read();
+        self.stage_rc_deltas_gated(deltas).map(|_| ())
+    }
+
+    /// The caller holds `drop_gate`. Returns the PBAs a delta brought to zero.
+    pub(super) fn stage_rc_deltas_gated(&self, deltas: &[(Pba, i64)]) -> Result<Vec<Pba>> {
         let bfg_guard = self.bfg.enter();
-        let footprint = DispatchFootprint::global();
-        let lsn = self.lsn_alloc.reserve(|lsn| {
-            self.register_dispatch_intent(lsn, footprint);
-        })?;
+        let slot = self.reserve_apply_slot(true)?;
+        let lsn = slot.lsn();
         bfg_guard.record_lsn(lsn);
         self.mark_wal_durable_and_wait_for_dispatch(lsn)?;
         let _apply_guard = self.acquire_commit_apply_gate(lsn);
         let _active = self.enter_active_apply(lsn);
+        let mut freed = Vec::new();
         for &(pba, delta) in deltas {
             let sid = crate::db::apply::shard_for_key(&self.refcount_shards, pba);
-            self.refcount_shards[sid]
-                .rc
-                .stage_unskippable(bfg_guard.bfg(), pba, delta, lsn)?;
+            let (before, after) = self.refcount_shards[sid].rc.stage_unskippable(
+                bfg_guard.bfg(),
+                pba,
+                delta,
+                lsn,
+            )?;
+            if before > 0 && after == 0 {
+                freed.push(pba);
+            }
         }
-        self.finish_global_apply(lsn)?;
-        self.advance_dispatch_lsn(lsn);
-        Ok(())
+        slot.finish()?;
+        Ok(freed)
     }
 }

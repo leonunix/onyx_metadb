@@ -419,6 +419,16 @@ impl Db {
         // run_sync_cycle body re-acquires it for the sample phase.
         // The try-write above is purely a "should we even bother
         // rolling" gate matching the legacy try_flush behaviour.
+        let _inline_sync = if blocking_gate {
+            self.inline_sync.lock()
+        } else if let Some(guard) = self.inline_sync.try_lock() {
+            guard
+        } else {
+            return Ok(false);
+        };
+        if let Some(err) = self.sync_poison_error() {
+            return Err(err);
+        }
         let target = self.bfg.roll_to_quiescing();
         // `roll_to_quiescing` is idempotent under shutdown (returns
         // current open without advancing). Re-check whether the slot
@@ -441,13 +451,13 @@ impl Db {
         let result = self.run_sync_cycle(target, kind);
         match result {
             Ok(()) => {
-                self.bfg.mark_synced(target);
                 self.metrics.record_checkpoint_sync_phase(
                     target,
                     kind,
                     crate::metrics::CheckpointSyncPhase::Idle,
                     Some(self.last_applied_lsn_best_effort()),
                 );
+                self.bfg.mark_synced(target);
                 Ok(true)
             }
             Err(err) => {
@@ -1782,6 +1792,7 @@ impl Db {
             &mut page_live_list_overrides,
             wal_checkpoint,
         );
+        self.admit_pending_drop(dead_list_plans.iter().map(|plan| (plan.vol.ord, plan.kind)));
         // BFG — drop-volume TOCTOU: the volume set is sampled GATELESS at
         // the top of this cycle (`volumes_snapshot()` above). A `drop_volume`
         // that committed between that sample and this `apply_gate.write()`
@@ -1902,6 +1913,7 @@ impl Db {
         // The take is manifest-only — no lifecycle
         // journal record, so `lifecycle_replay_seq` below is unaffected.
         self.add_pending_snapshot_entries(&mut manifest_state.manifest, bfg);
+        self.apply_pending_drop(&mut manifest_state.manifest);
         // Compute the new global checkpoint_lsn as
         // `min(per-shard last_flushed_lsn)`, treating every shard
         // selected this round as if its atomic were already at
@@ -1918,25 +1930,20 @@ impl Db {
         let new_checkpoint_lsn =
             self.compute_min_last_flushed_lsn_after(&volumes, &selected, wal_checkpoint);
         manifest_state.manifest.checkpoint_lsn = new_checkpoint_lsn;
-        // Persist the buffer and
-        // lifecycle replay watermarks alongside `checkpoint_lsn`. Both
-        // are sampled here, inside `apply_gate.write()`, so the values
-        // are exactly consistent with the page roots this checkpoint
-        // commits — there are no in-flight applies that could advance
-        // either watermark past what the manifest will record.
-        //
-        // The atomics are zero on the legacy `MetadbJournalMode::Wal`
-        // path (onyx never publishes), so this is effectively a no-op
-        // there: the manifest field stays 0 and recovery still falls
-        // back to `checkpoint_lsn` semantics.
+        // Persist the buffer and lifecycle replay watermarks alongside
+        // `checkpoint_lsn`. The buffer watermark is the embedder's: it
+        // publishes a frontier and then forces the group open at that moment.
+        // The lifecycle one is this group's: a record applied since the sample
+        // above belongs to a later group and must stay replayable.
         manifest_state.manifest.last_processed_buffer_seq =
             manifest_state.manifest.last_processed_buffer_seq.max(
                 self.buffer_applied_watermark
                     .load(std::sync::atomic::Ordering::Acquire),
             );
         let lifecycle_prune_seq = self
-            .lifecycle_applied_watermark
-            .load(std::sync::atomic::Ordering::Acquire);
+            .lifecycle_replay
+            .lock()
+            .covered_by(bfg, self.lifecycle_applied_watermark());
         manifest_state.manifest.lifecycle_replay_seq = lifecycle_prune_seq;
         // Ring lifecycle journal (device path): stamp the head the ring will
         // advance to when we prune AFTER this commit is durable. Computing the
@@ -2188,6 +2195,7 @@ impl Db {
         // (catalog/free-list heads and page_high_water). Once publication is
         // durable, make that exact generation the cached manifest too.
         manifest_state.manifest = manifest;
+        self.lifecycle_replay.lock().published(lifecycle_prune_seq);
         // The manifest naming the dedup checkpoint's roots is durable: install
         // it NOW, before any later fallible step — dropping the guard
         // un-installed would free pages the published manifest references.
@@ -2304,6 +2312,7 @@ impl Db {
         // inversion), and the woken `take_snapshot` caller does not re-acquire
         // the gate.
         self.finish_pending_snapshots(bfg);
+        self.finish_pending_drop(&manifest_state.manifest);
 
         // End of the narrow `apply_gate.write()` window. Everything
         // below this point (RC meta install, L2P checkpoint install
@@ -2975,7 +2984,7 @@ impl Db {
         if min_lsn == Lsn::MAX { 0 } else { min_lsn }
     }
 
-    /// Drain everything currently safe to physically free (i.e. tagged
+    /// Drain up to `max_pages` currently safe to physically free (i.e. tagged
     /// at an epoch below every active reader pin) and invalidate the
     /// shared page cache for each reclaimed pid.
     ///
@@ -2984,12 +2993,6 @@ impl Db {
     /// with the page's pre-free bytes. Without this step a subsequent
     /// allocator that hands the pid back out for a different page would
     /// hit the stale cached entry instead of fetching the new content.
-    pub(crate) fn reclaim_freed_pages(&self) -> Result<()> {
-        let outcome = self.page_store.try_reclaim()?;
-        self.invalidate_reclaimed_pages(&outcome.reclaimed);
-        Ok(())
-    }
-
     pub(crate) fn reclaim_freed_pages_budget(
         &self,
         max_pages: usize,

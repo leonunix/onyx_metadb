@@ -200,6 +200,72 @@ fn scan_range_unordered_chunked_visits_each_chunk() {
     assert_eq!(got, expected);
 }
 
+/// The restart scan reports exactly what volumes, clones and snapshots reach,
+/// folded or still buffered, and reads a page they share only once.
+#[test]
+fn scan_l2p_reachable_parallel_covers_volumes_and_snapshots() {
+    let (_d, db) = mk_db();
+    let val = |n: u64| {
+        let mut value = L2pValue::ZERO;
+        value.0[..8].copy_from_slice(&n.to_be_bytes());
+        value
+    };
+    let small = db.create_volume().unwrap();
+    db.create_volume().unwrap();
+    db.insert(small, 5, val(1)).unwrap();
+    // 128 LBAs per leaf x 256 leaves per level-1 page: reaches level 2.
+    let lbas: Vec<u64> = (0..6_000).chain((0..400).map(|i| 40_000 + i * 997)).collect();
+    for &lba in &lbas {
+        db.insert(0, lba, val(1_000_000 + lba)).unwrap();
+    }
+    let snapshot = db.take_snapshot(0).unwrap();
+    db.clone_volume(snapshot).unwrap();
+    // Overwritten: only the snapshot and the clone still hold the old values.
+    for lba in (0..6_000).step_by(1_500) {
+        db.insert(0, lba, val(2_000_000 + lba)).unwrap();
+    }
+    db.flush().unwrap();
+    db.insert(0, 7, val(3_000_000)).unwrap();
+
+    let mut want: Vec<u64> = lbas.iter().map(|lba| 1_000_000 + lba).collect();
+    want.extend((0..6_000).step_by(1_500).map(|lba| 2_000_000 + lba));
+    want.extend([1, 3_000_000]);
+    want.sort_unstable();
+    for threads in [1, 2, 7] {
+        let seen = std::sync::Mutex::new(Vec::new());
+        db.scan_l2p_reachable_parallel(threads, |value| {
+            seen.lock().unwrap().push(value.head_pba());
+            Ok(())
+        })
+        .unwrap();
+        let mut seen = seen.into_inner().unwrap();
+        // Shared leaves once; the four rewritten leaves exist twice.
+        assert!(seen.len() <= want.len() + 4 * 128, "{} values", seen.len());
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, want, "threads {threads}");
+    }
+}
+
+/// An error from the visitor stops the scan and is returned.
+#[test]
+fn scan_l2p_reachable_parallel_returns_the_visitor_error() {
+    let (_d, db) = mk_db();
+    for lba in 0u64..2_000 {
+        db.insert(0, lba, v((lba / 1_000) as u8)).unwrap();
+    }
+    db.flush().unwrap();
+    for threads in [1, 4] {
+        let err = db
+            .scan_l2p_reachable_parallel(threads, |value| match value == v(1) {
+                true => Err(MetaDbError::Corruption("stop here".into())),
+                false => Ok(()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("stop here"), "{err}");
+    }
+}
+
 // -------- refcount + dedup integration --------
 
 #[test]

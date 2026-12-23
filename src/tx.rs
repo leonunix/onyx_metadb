@@ -32,6 +32,15 @@ use crate::op::WalOp;
 use crate::paged::L2pValue;
 use crate::types::{Lba, Lsn, Pba, VolumeOrdinal};
 
+/// Blocks whose refcount fell to zero: the head block and the last mapping to
+/// it, which tells how many blocks behind the head belong to it.
+pub type FreedMappings = Vec<(Pba, L2pValue)>;
+
+/// Gets the freed blocks of a long operation one step at a time, in between
+/// steps, with no lock held. Also called when a step freed nothing; an error
+/// ends the operation ([`MetaDbError::Stopped`](crate::MetaDbError::Stopped)).
+pub type OnFreed<'a> = &'a mut dyn FnMut(FreedMappings) -> Result<()>;
+
 /// Per-op outcome returned from the apply phase. Auto-commit wrappers
 /// around `Transaction` use these to surface pre-images through the
 /// existing `Db::insert` / `Db::delete` / … signatures.
@@ -42,8 +51,13 @@ use crate::types::{Lba, Lsn, Pba, VolumeOrdinal};
 /// path leaves them empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    /// L2P put/delete; returns the previous value, if any.
+    /// L2P put; returns the previous value, if any.
     L2pPrev(Option<L2pValue>),
+    /// L2P delete; `freed_pba` as in [`L2pRemap`](Self::L2pRemap).
+    L2pDelete {
+        prev: Option<L2pValue>,
+        freed_pba: Option<Pba>,
+    },
     /// Standalone refcount ops were retired (WAL schema 0xB7), and the hot path
     /// no longer emits implicit refcount deltas from L2P remaps. This variant
     /// stays only because the dispatch plumbing still threads a per-shard rc
@@ -57,21 +71,6 @@ pub enum ApplyOutcome {
     /// means the forward index still matched the expected old value
     /// at apply time and the mutation landed.
     DedupCompare { applied: bool },
-    /// DropSnapshot result: every leaf value that was freed (i.e. whose
-    /// owning `PagedLeaf` page hit rc=0 during apply) and the number of
-    /// pages pushed onto the free list.
-    ///
-    /// Collected during the live apply only. Replay-path applies reuse
-    /// the same arm but the collected vec is discarded — the numbers
-    /// aren't load-bearing for recovery.
-    ///
-    /// `freed_pbas` is retained for lifecycle-log compatibility. DropSnapshot
-    /// is PBA-rc-neutral today, so it never surfaces PBA frees here.
-    DropSnapshot {
-        freed_leaf_values: Vec<L2pValue>,
-        pages_freed: usize,
-        freed_pbas: Vec<Pba>,
-    },
     /// Outcome of `WalOp::L2pRemap` (the onyx-adapter hot path that
     /// fuses L2P put + refcount decref(old) + refcount incref(new) into
     /// a single WAL record).
@@ -90,13 +89,6 @@ pub enum ApplyOutcome {
         prev: Option<L2pValue>,
         freed_pba: Option<Pba>,
     },
-    /// Outcome of the lifecycle `Discard` op — bulk delete across `[start,
-    /// end)` for one volume, with per-(lba, pba) decrefs applied under
-    /// the leaf-rc-suppress rule.
-    ///
-    /// `freed_pbas` lists pbas whose refcount transitioned from `>0`
-    /// to `0` during the apply. Order is undefined.
-    RangeDelete { freed_pbas: Vec<Pba> },
     /// Outcome of [`WalOp::L2pRemapRange`] — one outcome per range op
     /// (mirrors the `outcomes.len() == ops.len()` contract above).
     ///

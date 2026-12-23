@@ -177,6 +177,23 @@ impl Db {
         }
     }
 
+    /// [`Self::compare_delete_dedup`] for many entries in one commit: whether
+    /// each was deleted, in order.
+    pub fn compare_delete_dedup_many(&self, entries: &[(Hash8, DedupValue)]) -> Result<Vec<bool>> {
+        let mut tx = self.begin();
+        for &(hash, old_value) in entries {
+            tx.compare_delete_dedup(hash, old_value);
+        }
+        let (_, outcomes) = tx.commit_with_outcomes()?;
+        Ok(outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                ApplyOutcome::DedupCompare { applied } => applied,
+                _ => unreachable!("compare_delete_dedup produces DedupCompare"),
+            })
+            .collect())
+    }
+
     /// Replace `hash` only when the current value still equals
     /// `old_value` at WAL apply time.
     pub fn compare_put_dedup(
@@ -292,6 +309,38 @@ impl Db {
         Ok(DbDedupIter {
             inner: all.into_iter(),
         })
+    }
+
+    /// Visit every dedup entry on up to `threads` threads, in no order and
+    /// without materialising the index ([`Self::iter_dedup`] does). For a walk
+    /// with no concurrent mutation, i.e. at open.
+    pub fn for_each_dedup_parallel<F>(&self, threads: usize, visit: F) -> Result<()>
+    where
+        F: Fn(Hash8, DedupValue) -> Result<()> + Sync,
+    {
+        self.dedup_index.for_each_parallel(threads, visit)
+    }
+
+    /// Number of steps a lap with [`Self::visit_dedup_lap_step`] takes now.
+    pub fn dedup_lap_steps(&self) -> usize {
+        self.dedup_index.lap_steps()
+    }
+
+    /// One step of a background lap over the dedup index; see
+    /// [`DedupIndex::visit_lap_step`](crate::dedup::DedupIndex::visit_lap_step)
+    /// for what it can miss.
+    pub fn visit_dedup_lap_step(
+        &self,
+        step: usize,
+        visit: impl FnMut(Hash8, DedupValue),
+    ) -> Result<()> {
+        self.dedup_index.visit_lap_step(step, visit)
+    }
+
+    /// Whether the dedup index can take more entries; see
+    /// [`DedupIndex::has_room`](crate::dedup::DedupIndex::has_room).
+    pub fn dedup_index_has_room(&self) -> bool {
+        self.dedup_index.has_room()
     }
 
     /// Resumable, bounded scan over the dedup forward index. Returns up to

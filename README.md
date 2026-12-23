@@ -58,7 +58,7 @@ let db = Db::create(path)?;                  // or Db::open
 let vol = db.create_volume()?;               // returns VolumeOrdinal
 let cloned = db.clone_volume(snap_id)?;      // O(1) snapshot-based clone
 let promoted = db.promote_volume(cloned)?;   // drive clone promotion to completion (lineage independence)
-let report = db.drop_volume(vol)?;           // batched decref + dedup_reverse cleanup
+let report = db.drop_volume(vol)?;           // frees its L2P pages; unmap (range_delete) first
 
 // Atomic batch via Transaction: one WAL record + one fsync
 let mut tx = db.begin();
@@ -92,7 +92,7 @@ db.scan_range_unordered(vol, lba_lo..lba_hi, |lba, v| { /* ... */ Ok(()) })?;
 db.scan_range_unordered_chunked(vol, range, |chunk| { /* ... */ })?;
 
 // Range delete (logical delete + refcount cascade)
-let lsn = db.range_delete(vol, start, end)?;
+let lsn = db.range_delete(vol, start, end)?;           // in atomic chunks of at most 256 Ki LBAs
 
 // Snapshots (L2P only — refcount is cumulative, dedup is global)
 let snap = db.take_snapshot(vol)?;

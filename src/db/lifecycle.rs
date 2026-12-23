@@ -223,7 +223,7 @@ impl DrainRecords {
 /// pages) using the separate `LiveListSegment` codec + the
 /// `page_live_list_*_pid` anchors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeadListKind {
+pub(super) enum DeadListKind {
     Pba,
     Page,
     Live,
@@ -561,29 +561,6 @@ impl Db {
     pub fn lifecycle_applied_watermark(&self) -> u64 {
         self.lifecycle_applied_watermark
             .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Copy the live buffer + lifecycle replay watermarks into a manifest
-    /// about to be committed. [`Db::run_sync_cycle_body`] does this for
-    /// the checkpoint it commits (`flush.rs`); lifecycle ops that commit a
-    /// manifest WITHOUT first driving a forced BFG sync (`take_snapshot` /
-    /// `drop_snapshot` after buffer-backed journal) must do the same, or the manifest
-    /// keeps a stale `lifecycle_replay_seq` and recovery re-replays
-    /// already-folded lifecycle ops (e.g. a `PromotionChunk` incref) on
-    /// top of the durable refcount array, double-counting them.
-    ///
-    /// Callers MUST hold `apply_gate.write()` so no concurrent apply
-    /// advances either watermark past the state this manifest's flushed
-    /// pages actually cover. The not-yet-submitted lifecycle op of the
-    /// caller itself (drop_snapshot's `DropSnapshot`) is submitted AFTER
-    /// this commit, so its seq is correctly excluded here and replayed
-    /// on the next open.
-    pub(super) fn stamp_replay_watermarks(&self, manifest: &mut crate::manifest::Manifest) {
-        use std::sync::atomic::Ordering;
-        manifest.last_processed_buffer_seq = manifest
-            .last_processed_buffer_seq
-            .max(self.buffer_applied_watermark.load(Ordering::Acquire));
-        manifest.lifecycle_replay_seq = self.lifecycle_applied_watermark.load(Ordering::Acquire);
     }
 
     /// Internal helper: pluck `ApplyOutcome::FreePbas` entries out of a
@@ -1021,36 +998,8 @@ impl Db {
         Ok(())
     }
 
-    /// Volume-scoped variant of [`force_compact_l2p_buffers`]: fold only
-    /// `vol_ord`'s L2P shard buffers into its tree. Used by `range_delete`,
-    /// which only reads + mutates a single volume's range and so must not
-    /// pay (and hold `drop_gate.write` / `apply_gate.write` across) the
-    /// fold of EVERY volume's buffer. Folding all volumes there was an
-    /// N-volume inflation of the lifecycle op's pipeline-blocking window
-    /// (`drop_gate.write` parks every `commit_ops` writer for the hold).
-    /// Correctness is identical to the full drain — volumes are
-    /// independent, and range_delete touches only `vol_ord`. No-op when
-    /// the buffer is disabled or the volume is gone.
-    pub(super) fn force_compact_l2p_buffers_for_volume(
-        &self,
-        vol_ord: VolumeOrdinal,
-    ) -> Result<()> {
-        if !self.l2p_buffer_enabled {
-            return Ok(());
-        }
-        let vol = {
-            let map = self.volumes.read();
-            map.get(&vol_ord).cloned()
-        };
-        if let Some(vol) = vol {
-            self.compact_volume_buffers(&vol)?;
-        }
-        Ok(())
-    }
-
     /// Fold every BFG slot of one volume's L2P shard buffers into its
-    /// tree. Shared body of [`force_compact_l2p_buffers`] (all volumes)
-    /// and [`force_compact_l2p_buffers_for_volume`] (one volume). Callers
+    /// tree, for [`force_compact_l2p_buffers`]. Callers
     /// hold `drop_gate.write` (lifecycle ops) or run pre-commit
     /// (recovery / threads-off inline flush), so the slots are quiesced.
     fn compact_volume_buffers(&self, vol: &Arc<Volume>) -> Result<()> {

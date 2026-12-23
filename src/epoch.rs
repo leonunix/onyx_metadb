@@ -82,7 +82,8 @@ impl EpochManager {
     /// Same as [`new`](Self::new) but with an explicit slot count.
     pub fn with_slots(slot_count: usize) -> Self {
         assert!(slot_count > 0, "epoch slot count must be > 0");
-        let slots = (0..slot_count)
+        // One more than the threads get: the slot of `hold`.
+        let slots = (0..=slot_count)
             .map(|_| AtomicU64::new(UNPINNED))
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -102,6 +103,20 @@ impl EpochManager {
         // Release-store so a subsequent reclaimer that loads slots with
         // Acquire sees this pin published before its safety check.
         self.slots[slot_idx].store(epoch, Ordering::Release);
+        Guard {
+            mgr: self,
+            slot_idx,
+        }
+    }
+
+    /// A pin of the operation rather than of the calling thread. Pins do not
+    /// nest (a thread has one slot), so a long operation whose callees pin for
+    /// themselves holds its epoch with this. One holder at a time.
+    pub(crate) fn hold(&self) -> Guard<'_> {
+        let slot_idx = self.slots.len() - 1;
+        let epoch = self.global.load(Ordering::Acquire);
+        let held = self.slots[slot_idx].swap(epoch, Ordering::AcqRel);
+        assert_eq!(held, UNPINNED, "epoch hold taken twice");
         Guard {
             mgr: self,
             slot_idx,
@@ -145,9 +160,9 @@ impl EpochManager {
             }
             let idx = self.next_slot.fetch_add(1, Ordering::Relaxed);
             assert!(
-                idx < self.slots.len(),
+                idx < self.slots.len() - 1,
                 "epoch slot table exhausted (slot_count={}); raise DEFAULT_SLOT_COUNT or audit thread spawn pattern",
-                self.slots.len()
+                self.slots.len() - 1
             );
             s.set(Some((idx, self.id)));
             idx
@@ -187,6 +202,17 @@ mod tests {
     #[test]
     fn empty_manager_min_pin_is_max() {
         let m = EpochManager::new();
+        assert_eq!(m.min_active_pin(), u64::MAX);
+    }
+
+    #[test]
+    fn hold_survives_a_pin_of_the_same_thread() {
+        let m = EpochManager::new();
+        let held = m.hold();
+        m.advance();
+        drop(m.pin());
+        assert_eq!(m.min_active_pin(), 1);
+        drop(held);
         assert_eq!(m.min_active_pin(), u64::MAX);
     }
 

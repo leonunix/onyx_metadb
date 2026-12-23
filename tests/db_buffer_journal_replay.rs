@@ -60,12 +60,9 @@ fn replay_recovers_create_volume_without_flush() {
     assert_eq!(db.get(ord, 7).unwrap(), Some(lv(101)));
 }
 
-/// `drop_volume`'s lifecycle record carries the frozen page list.
-/// Crashing after the record is fsync'd but before the next manifest
-/// commit must replay the cascade and leave the volume removed from
-/// the manifest on reopen.
+/// `drop_volume` returns with the drop durable, without a journal record.
 #[test]
-fn replay_recovers_drop_volume_without_flush() {
+fn drop_volume_survives_a_reopen_without_flush() {
     let dir = TempDir::new().unwrap();
     let watermark_after_drop;
     let surviving_ord;
@@ -80,8 +77,6 @@ fn replay_recovers_drop_volume_without_flush() {
         db.flush().unwrap(); // baseline manifest with both volumes
         let _ = db.drop_volume(v2).unwrap();
         watermark_after_drop = db.lifecycle_applied_watermark();
-        // Skip the second flush so the drop survives only via the
-        // lifecycle journal.
         drop(db);
     }
     let db = Db::open_with_config(buffer_cfg(&dir)).unwrap();
@@ -136,10 +131,9 @@ fn replay_recovers_clone_volume_without_flush() {
     assert_eq!(db.manifest().lifecycle_replay_seq, post_clone_watermark);
 }
 
-/// `drop_snapshot`'s lifecycle record drives the page-decref cascade
-/// + pba_decrefs list. Reopen must run the same cascade.
+/// `drop_snapshot` returns with the drop durable, without a journal record.
 #[test]
-fn replay_recovers_drop_snapshot_without_flush() {
+fn drop_snapshot_survives_a_reopen_without_flush() {
     let dir = TempDir::new().unwrap();
     let post_drop_watermark;
     {
@@ -150,15 +144,12 @@ fn replay_recovers_drop_snapshot_without_flush() {
         }
         db.flush().unwrap();
         let snap = db.take_snapshot(ord).unwrap();
-        // Mutate so drop_snapshot has work to do (shared pages to
-        // decref + pba decrefs to apply).
+        // Mutate so the snapshot has pages of its own.
         for lba in 0..16u64 {
             db.insert(ord, lba, lv(7000 + lba)).unwrap();
         }
         db.drop_snapshot(snap).unwrap();
         post_drop_watermark = db.lifecycle_applied_watermark();
-        // No final flush — drop_snapshot survives only via the
-        // lifecycle journal.
         drop(db);
     }
     let db = Db::open_with_config(buffer_cfg(&dir)).unwrap();

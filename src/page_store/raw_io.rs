@@ -50,42 +50,6 @@ pub(super) fn coalesce_sealed_runs(
     runs
 }
 
-pub(super) fn take_contiguous_free_run(
-    free_list: &mut Vec<PageId>,
-    count: usize,
-) -> Option<PageId> {
-    if count == 0 || free_list.len() < count {
-        return None;
-    }
-
-    let mut run_end = free_list.len();
-    while run_end >= count {
-        let mut run_start = run_end - 1;
-        while run_start > 0 && free_list[run_start - 1].checked_add(1) == Some(free_list[run_start])
-        {
-            run_start -= 1;
-        }
-
-        if run_end - run_start >= count {
-            let take_start = run_end - count;
-            let start = free_list[take_start];
-            if take_start == free_list.len() - count {
-                free_list.truncate(take_start);
-            } else {
-                free_list.drain(take_start..run_end);
-            }
-            return Some(start);
-        }
-
-        if run_start == 0 {
-            break;
-        }
-        run_end = run_start;
-    }
-
-    None
-}
-
 pub(super) fn read_page_raw(file: &File, page_id: PageId) -> Result<Page> {
     let mut page = Page::zeroed();
     file.read_exact_at(page.bytes_mut(), page_id * PAGE_SIZE as u64)?;

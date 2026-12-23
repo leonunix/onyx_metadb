@@ -106,6 +106,7 @@ pub(super) fn refresh_manifest_entries(
                 .load(std::sync::atomic::Ordering::Acquire),
             parent_vol_ord: *vol.parent_vol_ord.read(),
             branched_at_lsn: vol.branched_at_lsn,
+            source_snapshot: vol.source_snapshot,
             promotion_cursor: *vol.promotion_cursor.read(),
             page_dead_list_head_pid: vol
                 .page_dead_list_head_pid

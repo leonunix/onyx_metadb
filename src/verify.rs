@@ -198,8 +198,8 @@ pub fn verify_page_store(
     // structural reachability walk (`collect_live_pages`) still runs to flag
     // live/free conflicts, live pages that didn't pass the scan, and orphans
     // (pages reachable from no live root). The page-rc-INDEPENDENT shadows
-    // (`check_birth_shadow` / `check_page_deadlist_shadow` /
-    // `check_clone_livelist_shadow`) are the structural-soundness oracles now.
+    // (`check_birth_shadow`, and `check_exclusive_pages` /
+    // `check_clone_livelist` in `db/drop.rs`) are the structural-soundness oracles now.
     match collect_live_pages(page_store, manifest) {
         Ok(live) => {
             report.live_pages = live.refs.len();
@@ -692,9 +692,9 @@ fn check_page_deadlist(
 
 /// Set of every L2P page reachable from `roots` (roots + all descendants),
 /// reusing [`walk_paged_tree`]. Membership only — no multiplicity. Exposed
-/// `pub(crate)` so the BFG clone-drop livelist shadow
-/// (`Db::check_clone_livelist_shadow`) can build its independent
-/// C-exclusive reachability oracle from the same walk verify uses.
+/// `pub(crate)` so the debug checks of a drop (`Db::check_exclusive_pages`,
+/// `Db::check_clone_livelist`) can build their independent reachability
+/// oracle from the same walk verify uses.
 pub(crate) fn reachable_l2p_pages(
     page_store: &Arc<PageStore>,
     roots: &[PageId],
@@ -1060,7 +1060,9 @@ fn walk_dead_list_chain(
         }
         if cur == head_pid {
             reached_head = true;
-            if seg.prev_seg_pid != NULL_PAGE {
+            // The lineage GC cuts the oldest segments off the PBA chain (the
+            // `strict` one) and leaves the link to them as it is.
+            if !strict && seg.prev_seg_pid != NULL_PAGE {
                 return Err(MetaDbError::Corruption(format!(
                     "dead-list head segment at {cur} has non-NULL prev_seg_pid={}",
                     seg.prev_seg_pid

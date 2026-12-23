@@ -48,7 +48,7 @@ impl PageStore {
     /// Whether `pid` is currently on the free list.
     pub(crate) fn is_on_free_list(&self, pid: PageId) -> bool {
         let inner = self.inner.lock();
-        (FIRST_DATA_PAGE..inner.high_water).contains(&pid) && free_bitmap_bit(&inner, pid)
+        (FIRST_DATA_PAGE..inner.high_water).contains(&pid) && inner.free.contains(pid)
     }
 
     /// Atomically snapshot `(high_water, free_bitmap)` under `inner`. The
@@ -57,12 +57,13 @@ impl PageStore {
     /// `Vec<PageId>` on every manifest commit.
     pub fn snapshot_free_bitmap_and_high_water(&self) -> (u64, Vec<u8>) {
         let inner = self.inner.lock();
-        (inner.high_water, inner.free_bitmap.clone())
+        (inner.high_water, inner.free.bitmap().to_vec())
     }
 
     /// The bitmap to PERSIST with a manifest: the free list plus every page
-    /// awaiting reclaim plus `superseded` (the pids the manifest being written
-    /// stops referencing, freed only after it is durable). None of them is
+    /// awaiting reclaim plus every parked page plus `superseded` (the pids the
+    /// manifest being written stops referencing, freed only after it is
+    /// durable). None of them is
     /// referenced by that manifest, and after a restart no reader survives to
     /// pin them, so a reopen from it may reuse them all. Without them a crash
     /// leaked every deferred page and the whole last checkpoint's superseded
@@ -75,9 +76,13 @@ impl PageStore {
         &self,
         superseded: &[PageId],
     ) -> (u64, Vec<u8>) {
+        // Held across all three copies: a page moves from parked to deferred
+        // under this lock, so it is in one of them.
+        let parked = self.parked.lock();
         let deferred: Vec<PageId> = self.deferred_free.lock().keys().copied().collect();
         let inner = self.inner.lock();
-        let mut bitmap = inner.free_bitmap.clone();
+        let mut bitmap = inner.free.bitmap().to_vec();
+        parked.mark_in_free_bitmap(&mut bitmap);
         for &pid in deferred.iter().chain(superseded) {
             if (FIRST_DATA_PAGE..inner.high_water).contains(&pid) {
                 let bit = (pid - FIRST_DATA_PAGE) as usize;
@@ -92,14 +97,10 @@ impl PageStore {
     /// free-list bitmap (see `db::lifecycle::open`); it is the no-scan
     /// counterpart to [`rebuild_free_list_bounded`](Self::rebuild_free_list_bounded).
     pub fn install_free_list(&self, high_water: u64, free_list: Vec<PageId>) {
-        let free_list_len = free_list.len();
-        let free_bitmap = build_free_bitmap(high_water, &free_list);
-        let mut inner = self.inner.lock();
-        inner.high_water = high_water;
-        inner.free_list = free_list;
-        inner.free_bitmap = free_bitmap;
+        let free = FreePages::new(high_water, free_list);
         self.high_water_pages.store(high_water, Ordering::Relaxed);
-        self.free_list_pages.store(free_list_len, Ordering::Relaxed);
+        self.free_list_pages.store(free.len(), Ordering::Relaxed);
+        *self.inner.lock() = Inner { high_water, free };
     }
 
     /// Fixed capacity in pages for a device-backed store (`Some`), or `None`

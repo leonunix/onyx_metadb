@@ -331,13 +331,14 @@ fn run_worker(inner: Arc<Inner>) {
         };
         match (inner.sync_work)(bfg) {
             Ok(()) => {
-                inner.state.mark_synced(bfg);
+                // Before the waiters wake up, so they see the finished cycle.
                 inner.metrics.record_checkpoint_sync_phase(
                     bfg,
                     crate::metrics::FlushKind::Forced,
                     crate::metrics::CheckpointSyncPhase::Idle,
                     None,
                 );
+                inner.state.mark_synced(bfg);
                 // Pipeline mode: the quiesce worker does not block-promote, so
                 // the sync worker pulls the next frozen generation itself and
                 // self-notifies to fold it back-to-back. Legacy mode leaves

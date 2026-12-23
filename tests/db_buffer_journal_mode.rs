@@ -178,8 +178,7 @@ fn buffer_mode_lifecycle_ops_grow_lifecycle_journal_only() {
     );
     assert_eq!(db.metrics_snapshot().wal_records, 0);
 
-    // Insert something so take_snapshot has data to capture and so
-    // drop_snapshot has a real cascade.
+    // Insert something so take_snapshot has data to capture.
     db.insert(v1, 7, v(11)).unwrap();
     let snap_id = db.take_snapshot(v1).unwrap();
     // `take_snapshot` is manifest-only today (no WAL, no lifecycle
@@ -196,16 +195,11 @@ fn buffer_mode_lifecycle_ops_grow_lifecycle_journal_only() {
     let v2 = db.clone_volume(snap_id).unwrap();
     assert_eq!(db.lifecycle_applied_watermark(), pre_clone + 1);
 
-    // drop_snapshot — `take_snapshot` was the v1 baseline so this
-    // cascade has real page-decref work for apply to drive.
-    let pre_drop_snap = db.lifecycle_applied_watermark();
-    db.drop_snapshot(snap_id).unwrap();
-    assert_eq!(db.lifecycle_applied_watermark(), pre_drop_snap + 1);
-
-    // drop_volume on the clone (parent v1 still has a live PBA ref).
-    let pre_drop_vol = db.lifecycle_applied_watermark();
-    db.drop_volume(v2).unwrap();
-    assert_eq!(db.lifecycle_applied_watermark(), pre_drop_vol + 1);
+    // Drops are published by a sync cycle's manifest and journal nothing.
+    let pre_drops = db.lifecycle_applied_watermark();
+    db.drop_snapshot(snap_id).unwrap().unwrap();
+    db.drop_volume(v2).unwrap().unwrap();
+    assert_eq!(db.lifecycle_applied_watermark(), pre_drops);
 
     assert_eq!(
         db.metrics_snapshot().wal_records,

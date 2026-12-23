@@ -83,10 +83,12 @@ impl QuiesceNotifier {
     }
 
     /// Park up to `timeout` waiting for a force-roll notification.
-    /// Returns the requested generation, or `None` when the timeout elapsed.
-    fn wait_with_timeout(&self, timeout: Duration) -> Option<Bfg> {
+    /// Returns the requested generation, or `None` when the timeout elapsed or
+    /// `shutdown` is set. That one is read under the lock, or the wake of
+    /// [`Self::wake_all_for_shutdown`] could come just before the wait.
+    fn wait_with_timeout(&self, timeout: Duration, shutdown: &AtomicBool) -> Option<Bfg> {
         let mut target = self.force_target.lock();
-        if target.is_some() {
+        if target.is_some() || shutdown.load(Ordering::Acquire) {
             return target.take();
         }
         let _ = self.cv.wait_for(&mut target, timeout);
@@ -191,7 +193,10 @@ fn run_worker(inner: Arc<Inner>) {
         // deadline, so a stream of delayed callers cannot starve the timer.
         let forced_target = inner
             .notifier
-            .wait_with_timeout(deadline.saturating_duration_since(Instant::now()));
+            .wait_with_timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                &inner.shutdown,
+            );
         if inner.shutdown.load(Ordering::Acquire) {
             break;
         }

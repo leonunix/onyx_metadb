@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 use std::sync::{Arc, OnceLock};
 
 use crate::cache::PageCache;
@@ -418,6 +418,255 @@ impl ReadView {
         Ok(())
     }
 
+    /// Base LBA of the first leaf ending at or after `from`. Index pages only;
+    /// the leaf may hold no mapping (deletes leave empty leaves behind).
+    pub(crate) fn next_leaf_base(&self, from: u64) -> Result<Option<u64>> {
+        self.next_leaf_base_inner(self.root, self.root_level, 0, from)
+    }
+
+    fn next_leaf_base_inner(
+        &self,
+        pid: PageId,
+        level: u8,
+        base_lba: u64,
+        from: u64,
+    ) -> Result<Option<u64>> {
+        if subtree_end(base_lba, level) < from {
+            return Ok(None);
+        }
+        if level == 0 {
+            return Ok(Some(base_lba));
+        }
+        let children = self.with_page_at_level(pid, level, "read_view::next_leaf_base", |page| {
+            Ok(index_child_slots(page))
+        })?;
+        for (slot, child) in children {
+            let child_base = base_lba + slot as u64 * slot_span_for_level(level);
+            if let Some(found) = self.next_leaf_base_inner(child, level - 1, child_base, from)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Load every page a walk of `range` touches into the shared cache, each
+    /// level in batches, so the walk itself reads nothing.
+    pub(crate) fn warm_range(&self, range: &impl RangeBounds<u64>) -> Result<()> {
+        const CONTEXT: &str = "read_view::warm_range";
+        let mut level = self.root_level;
+        let mut nodes = vec![(0u64, self.root)];
+        while level > 0 {
+            let mut children = Vec::new();
+            for batch in nodes.chunks(INDEX_FANOUT) {
+                let pages = self.pages_at_level(batch.iter().map(|&(_, pid)| pid), level, CONTEXT)?;
+                for (&(base_lba, _), page) in batch.iter().zip(&pages) {
+                    children.extend(index_child_slots(page).into_iter().filter_map(
+                        |(slot, child)| {
+                            let base = base_lba + slot as u64 * slot_span_for_level(level);
+                            range_overlaps(range, base, subtree_end(base, level - 1))
+                                .then_some((base, child))
+                        },
+                    ));
+                }
+            }
+            nodes = children;
+            level -= 1;
+        }
+        for batch in nodes.chunks(INDEX_FANOUT) {
+            self.pages_at_level(batch.iter().map(|&(_, pid)| pid), 0, CONTEXT)?;
+        }
+        Ok(())
+    }
+
+    /// Every leaf-parent page: a level-1 index page, or the root leaf of a
+    /// one-leaf tree, without those entirely below `from`. The work list of a
+    /// parallel full scan, see [`Self::visit_leaf_parent`]. Each index level is
+    /// read in batches.
+    pub(crate) fn leaf_parents(&self, from: u64) -> Result<Vec<PageId>> {
+        let mut nodes = vec![(0, self.root)];
+        for level in (2..=self.root_level).rev() {
+            let mut children = Vec::new();
+            for batch in nodes.chunks(INDEX_FANOUT) {
+                let pids = batch.iter().map(|&(_, pid)| pid);
+                let pages = self.pages_at_level(pids, level, "read_view::leaf_parents")?;
+                for (&(base, _), page) in batch.iter().zip(&pages) {
+                    children.extend(index_child_slots(page).into_iter().map(|(slot, child)| {
+                        (base + slot as u64 * slot_span_for_level(level), child)
+                    }));
+                }
+            }
+            nodes = children;
+            nodes.retain(|&(base, _)| subtree_end(base, level - 1) >= from);
+        }
+        Ok(nodes.into_iter().map(|(_, pid)| pid).collect())
+    }
+
+    /// Visit every value under one [`Self::leaf_parents`] entry, except those
+    /// under pages `wanted` rejects (asked once per page). The up to 256 leaves
+    /// are read as one batch, so a scan's queue depth does not depend on its
+    /// thread count.
+    pub(crate) fn visit_leaf_parent(
+        &self,
+        pid: PageId,
+        wanted: impl Fn(PageId) -> bool,
+        mut f: impl FnMut(L2pValue) -> Result<()>,
+    ) -> Result<()> {
+        const CONTEXT: &str = "read_view::visit_leaf_parent";
+        if !wanted(pid) {
+            return Ok(());
+        }
+        let leaves: Vec<PageId> = if self.root_level == 0 {
+            vec![pid]
+        } else {
+            let index = self.pages_at_level([pid], 1, CONTEXT)?;
+            index_child_slots(&index[0])
+                .into_iter()
+                .map(|(_, leaf)| leaf)
+                .filter(|&leaf| wanted(leaf))
+                .collect()
+        };
+        for leaf in self.pages_at_level(leaves, 0, CONTEXT)? {
+            for i in 0..LEAF_ENTRY_COUNT {
+                if let Some(value) = leaf_value_at(&leaf, i)? {
+                    f(value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit every mapping of `range` that no tree in `others` maps at the same
+    /// LBA to the same value, in LBA order. Subtrees shared with one of them
+    /// are skipped unread, so comparing a snapshot with what was taken or
+    /// written since costs what they do not share. Each level is read in
+    /// batches.
+    pub(crate) fn for_each_not_in(
+        &self,
+        range: &Range<u64>,
+        others: &[PinView],
+        mut f: impl FnMut(u64, L2pValue) -> Result<()>,
+    ) -> Result<()> {
+        const CONTEXT: &str = "read_view::for_each_not_in";
+        let mut nodes = vec![ComparedNode {
+            base: 0,
+            pid: self.root,
+            others: others
+                .iter()
+                .map(|other| other.view.leftmost_node(self.root_level))
+                .collect::<Result<_>>()?,
+        }];
+        for level in (0..=self.root_level).rev() {
+            nodes.retain(|node| {
+                range_overlaps(range, node.base, subtree_end(node.base, level))
+                    && !others
+                        .iter()
+                        .zip(&node.others)
+                        .any(|(other, &pid)| pid == node.pid && other.from <= node.base)
+            });
+            let mut children = Vec::new();
+            for batch in nodes.chunks(INDEX_FANOUT) {
+                let pages = self.pages_at_level(batch.iter().map(|node| node.pid), level, CONTEXT)?;
+                let mut other_pages = Vec::with_capacity(others.len());
+                for (i, other) in others.iter().enumerate() {
+                    let present = batch.iter().map(|node| node.others[i]);
+                    let present = present.filter(|&pid| pid != NULL_PAGE);
+                    other_pages.push(other.view.pages_at_level(present, level, CONTEXT)?.into_iter());
+                }
+                for (node, page) in batch.iter().zip(&pages) {
+                    let counterparts: Vec<Option<Arc<Page>>> = other_pages
+                        .iter_mut()
+                        .zip(&node.others)
+                        .map(|(pages, &pid)| (pid != NULL_PAGE).then(|| pages.next()).flatten())
+                        .collect();
+                    if level > 0 {
+                        for (slot, pid) in index_child_slots(page) {
+                            let base = node.base + slot as u64 * slot_span_for_level(level);
+                            let others = others
+                                .iter()
+                                .zip(&counterparts)
+                                .map(|(other, page)| match page {
+                                    Some(page) => index_child_at(page, slot),
+                                    // A shorter tree joins in at its root.
+                                    None if base == 0 && other.view.root_level == level - 1 => {
+                                        other.view.root
+                                    }
+                                    None => NULL_PAGE,
+                                })
+                                .collect();
+                            children.push(ComparedNode { base, pid, others });
+                        }
+                        continue;
+                    }
+                    'values: for slot in 0..LEAF_ENTRY_COUNT {
+                        let lba = node.base + slot as u64;
+                        let Some(value) = leaf_value_at(page, slot)? else {
+                            continue;
+                        };
+                        if !range.contains(&lba) {
+                            continue;
+                        }
+                        for (other, leaf) in others.iter().zip(&counterparts) {
+                            if let Some(leaf) = leaf
+                                && other.from <= lba
+                                && leaf_value_at(leaf, slot)? == Some(value)
+                            {
+                                continue 'values;
+                            }
+                        }
+                        f(lba, value)?;
+                    }
+                }
+            }
+            nodes = children;
+        }
+        Ok(())
+    }
+
+    /// The page at `level` that covers LBA 0; `NULL_PAGE` if there is none or
+    /// the tree is not that high.
+    fn leftmost_node(&self, level: u8) -> Result<PageId> {
+        let mut pid = self.root;
+        for above in (level + 1..=self.root_level).rev() {
+            if pid == NULL_PAGE {
+                break;
+            }
+            pid = self.with_page_at_level(pid, above, "read_view::leftmost_node", |page| {
+                Ok(index_child_at(page, 0))
+            })?;
+        }
+        Ok(if level > self.root_level { NULL_PAGE } else { pid })
+    }
+
+    /// Batched [`Self::with_page_at_level`]: overlay first (an unflushed page
+    /// is nowhere else), the rest through the shared cache in one request.
+    fn pages_at_level(
+        &self,
+        pids: impl IntoIterator<Item = PageId>,
+        expected_level: u8,
+        context: &'static str,
+    ) -> Result<Vec<Arc<Page>>> {
+        let pids: Vec<PageId> = pids.into_iter().collect();
+        let mut pages: Vec<Option<Arc<Page>>> =
+            pids.iter().map(|&pid| self.overlay.get(pid).cloned()).collect();
+        let missing: Vec<PageId> = pids
+            .iter()
+            .zip(&pages)
+            .filter_map(|(&pid, page)| page.is_none().then_some(pid))
+            .collect();
+        let mut loaded = self.page_cache.get_many(&missing)?.into_iter();
+        for page in pages.iter_mut().filter(|page| page.is_none()) {
+            *page = loaded.next();
+        }
+        pids.iter()
+            .zip(pages)
+            .map(|(&pid, page)| {
+                let page = page.expect("get_many returns one page per id");
+                expect_page_level(&page, pid, expected_level, context)?;
+                Ok(page)
+            })
+            .collect()
+    }
+
     fn with_page<T>(&self, pid: PageId, f: impl FnOnce(&Page) -> Result<T>) -> Result<T> {
         if let Some(arc) = self.overlay.get(pid) {
             return f(arc.as_ref());
@@ -443,6 +692,33 @@ impl ReadView {
         let page = page_cache.get(root)?;
         page_level(page.as_ref())
     }
+
+    /// View of a root whose whole tree is on disk, such as a snapshot's.
+    pub(crate) fn of_durable_root(root: PageId, page_cache: &Arc<PageCache>) -> Result<Self> {
+        let level = Self::read_root_level(page_cache, root)?;
+        Ok(Self::new(root, level, ReadOverlay::default(), page_cache.clone()))
+    }
+}
+
+/// A tree [`ReadView::for_each_not_in`] compares with; its mappings below
+/// `from` do not count.
+pub(crate) struct PinView {
+    pub(crate) view: Arc<ReadView>,
+    pub(crate) from: u64,
+}
+
+impl PinView {
+    pub(crate) fn maps(&self, lba: u64, value: &L2pValue) -> Result<bool> {
+        Ok(self.from <= lba && self.view.get(lba)?.as_ref() == Some(value))
+    }
+}
+
+/// A page to visit and, per compared tree, the page in the same place
+/// (`NULL_PAGE`: none).
+struct ComparedNode {
+    base: u64,
+    pid: PageId,
+    others: Vec<PageId>,
 }
 
 fn expect_page_level(
@@ -458,6 +734,13 @@ fn expect_page_level(
         )));
     }
     Ok(())
+}
+
+fn index_child_slots(page: &Page) -> Vec<(usize, PageId)> {
+    (0..INDEX_FANOUT)
+        .map(|slot| (slot, index_child_at(page, slot)))
+        .filter(|&(_, child)| child != NULL_PAGE)
+        .collect()
 }
 
 fn slot_span_for_level(level: u8) -> u64 {
@@ -548,6 +831,69 @@ mod tests {
         assert!(view.get(99).unwrap().is_none());
     }
 
+    /// Trees of different heights that share, differ in and lack leaves.
+    #[test]
+    fn for_each_not_in_reports_only_unshared_values() {
+        let (_d, ps, pc) = fresh();
+        // The view of a tree after flush, and the tree with that view kept
+        // intact by a snapshot of every LSN so far.
+        let snapshot = |mut tree: PagedL2p, lsn: u64| {
+            tree.flush().unwrap();
+            let view = Arc::new(empty_view(&tree, pc.clone()));
+            let mut next =
+                PagedL2p::open_with_cache(ps.clone(), pc.clone(), tree.root(), lsn + 1).unwrap();
+            next.set_snapshot_wms((1..=lsn).collect());
+            (view, next)
+        };
+        // One leaf only.
+        let mut tree = open_tree(&ps, &pc);
+        for lba in 0..4 {
+            tree.insert_at_lsn(lba, val(1), 1).unwrap();
+        }
+        let (low, mut tree) = snapshot(tree, 1);
+        // Three levels: LBA 0 unchanged, 1 rewritten, 2 deleted.
+        tree.insert_at_lsn(1, val(2), 2).unwrap();
+        tree.delete_at_lsn(2, 2).unwrap();
+        for lba in [200, 40_000, 40_001, 9_000_000] {
+            tree.insert_at_lsn(lba, val(3), 2).unwrap();
+        }
+        let (high, mut tree) = snapshot(tree, 2);
+        assert!(high.root_level > low.root_level + 1);
+        tree.insert_at_lsn(40_001, val(4), 3).unwrap();
+        let (newest, _tree) = snapshot(tree, 3);
+
+        let diff = |a: &ReadView, others: &[(&Arc<ReadView>, u64)], range: Range<u64>| {
+            let others: Vec<PinView> = others
+                .iter()
+                .map(|&(view, from)| PinView {
+                    view: view.clone(),
+                    from,
+                })
+                .collect();
+            let mut out = Vec::new();
+            a.for_each_not_in(&range, &others, |lba, value| {
+                out.push((lba, value.0[7]));
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        let all = 0..u64::MAX;
+        assert_eq!(diff(&low, &[(&high, 0)], all.clone()), [(1, 1), (2, 1)]);
+        assert_eq!(
+            diff(&high, &[(&low, 0)], all.clone()),
+            [(1, 2), (200, 3), (40_000, 3), (40_001, 3), (9_000_000, 3)]
+        );
+        assert_eq!(diff(&high, &[(&newest, 0)], all.clone()), [(40_001, 3)]);
+        assert_eq!(diff(&high, &[(&newest, 0), (&low, 0)], 0..40_001), []);
+        assert_eq!(
+            diff(&high, &[(&newest, 200)], 0..201),
+            [(0, 1), (1, 2), (3, 1)],
+            "the other tree does not count below LBA 200"
+        );
+        assert_eq!(diff(&high, &[], 3..201), [(3, 1), (200, 3)]);
+    }
+
     #[test]
     fn view_sees_flushed_writes_via_cache() {
         let (_d, ps, pc) = fresh();
@@ -605,5 +951,50 @@ mod tests {
             view.multi_get(&[8, 9, 10, 11]).unwrap(),
             vec![Some(val(0x08)), Some(val(0x09)), None, Some(val(0x0b))]
         );
+    }
+
+    #[test]
+    fn next_leaf_base_skips_unmapped_space() {
+        let (_d, ps, pc) = fresh();
+        let mut tree = open_tree(&ps, &pc);
+        for lba in [5, 130, 1 << 20, (1 << 38) + 3] {
+            tree.insert_at_lsn(lba, val(1), 1).unwrap();
+        }
+        tree.flush().unwrap();
+        let view = empty_view(&tree, pc);
+        for (from, want) in [
+            (0, Some(0)),
+            (127, Some(0)),
+            (128, Some(128)),
+            (256, Some(1 << 20)),
+            ((1 << 20) + 128, Some(1 << 38)),
+            ((1 << 38) + 128, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(view.next_leaf_base(from).unwrap(), want, "from {from}");
+        }
+    }
+
+    #[test]
+    fn a_warmed_range_walk_reads_nothing_and_nothing_else_is_warmed() {
+        let (_d, ps, pc) = fresh();
+        let mut tree = open_tree(&ps, &pc);
+        for lba in (0..200_000).step_by(100) {
+            tree.insert_at_lsn(lba, val(1), 1).unwrap();
+        }
+        tree.flush().unwrap();
+        let cold = Arc::new(PageCache::new(ps.clone(), DEFAULT_PAGE_CACHE_BYTES));
+        let view = empty_view(&tree, cold.clone());
+        view.warm_range(&(50_000..60_000)).unwrap();
+        let warmed = cold.stats().misses;
+        // The root, two leaf parents and the leaves of 10,000 LBAs.
+        assert!(warmed <= 1 + 2 + 10_000 / 128 + 2, "{warmed}");
+        let mut found = 0;
+        view.for_each_range(50_000..60_000, |_, _| {
+            found += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((found, cold.stats().misses), (100, warmed));
     }
 }

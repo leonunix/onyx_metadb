@@ -102,6 +102,9 @@ const _: () = {
 /// power of two makes the `page_idx & (N - 1)` mask cheap.
 const BUCKET_LOCK_SHARDS: usize = 8192;
 
+/// Data pages a full walk reads per request.
+const WALK_BATCH_PAGES: usize = 256;
+
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct CuckooPutEntry {
@@ -1066,15 +1069,76 @@ impl CuckooHash {
     where
         F: FnMut(Hash8, DedupValue) -> Result<()>,
     {
-        let page_count = { self.inner.lock().page_table.len() };
-        for page_idx in 0..page_count {
-            let Some(page) = self.load_data_page_for_read(page_idx)? else {
-                continue;
+        (0..self.walk_batches()).try_for_each(|batch| self.visit_batch(batch, &mut visit))
+    }
+
+    /// [`Self::for_each`] on up to `threads` threads, `visit` called
+    /// concurrently and in no order. For the walks a restart waits on: read one
+    /// page at a time, the 2.3 M pages of a 64 M-bucket table took 3 minutes on
+    /// nvme-box.
+    pub(crate) fn for_each_parallel<F>(&self, threads: usize, visit: F) -> Result<()>
+    where
+        F: Fn(Hash8, DedupValue) -> Result<()> + Sync,
+    {
+        crate::par::for_each_index(threads, self.walk_batches(), |batch| {
+            self.visit_batch(batch, &mut |hash, value| visit(hash, value))
+        })
+    }
+
+    /// Number of batches a full walk of the page table takes.
+    pub(crate) fn walk_batches(&self) -> usize {
+        self.page_count().div_ceil(WALK_BATCH_PAGES)
+    }
+
+    /// Visit the live pairs of walk batch `batch` ([`WALK_BATCH_PAGES`]
+    /// consecutive table entries), read as one request. The pages' shard locks
+    /// are held across the read, as [`Self::load_data_page_for_read`] does for
+    /// one page: the batch covers distinct locks, taken in ascending order, and
+    /// nothing else ever holds two of them.
+    fn visit_batch(
+        &self,
+        batch: usize,
+        visit: &mut impl FnMut(Hash8, DedupValue) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_batch_read_by(batch, |pids| self.page_cache.get_many(pids), visit)
+    }
+
+    /// [`Self::visit_batch`] past the page cache, for the background laps: the
+    /// index is larger than what they may push out of it.
+    pub(crate) fn visit_batch_uncached(
+        &self,
+        batch: usize,
+        visit: &mut impl FnMut(Hash8, DedupValue) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_batch_read_by(batch, |pids| self.page_cache.get_many_bypass(pids), visit)
+    }
+
+    fn visit_batch_read_by<P: std::borrow::Borrow<Page>>(
+        &self,
+        batch: usize,
+        read_pages: impl Fn(&[PageId]) -> Result<Vec<P>>,
+        visit: &mut impl FnMut(Hash8, DedupValue) -> Result<()>,
+    ) -> Result<()> {
+        const { assert!(BUCKET_LOCK_SHARDS % WALK_BATCH_PAGES == 0) };
+        let start = batch * WALK_BATCH_PAGES;
+        let pages = {
+            let _shards: Vec<_> = (start..start + WALK_BATCH_PAGES)
+                .map(|idx| self.bucket_locks[idx & (BUCKET_LOCK_SHARDS - 1)].lock())
+                .collect();
+            let pids: Vec<PageId> = {
+                let inner = self.inner.lock();
+                let table = &inner.page_table;
+                let end = (start + WALK_BATCH_PAGES).min(table.len());
+                table.get(start..end).unwrap_or(&[]).iter().copied().filter(|&pid| pid != 0).collect()
             };
-            let bitmap = read_bitmap(&page);
+            read_pages(&pids)?
+        };
+        for page in &pages {
+            let page = page.borrow();
+            let bitmap = read_bitmap(page);
             for slot in 0..SLOTS_PER_PAGE {
                 if bitmap & (1u128 << slot) != 0 {
-                    let (h, v) = read_slot(&page, slot);
+                    let (h, v) = read_slot(page, slot);
                     visit(h, v)?;
                 }
             }

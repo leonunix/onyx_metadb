@@ -105,13 +105,6 @@ fn drop_volume_lifecycle_survives_reopen_without_flush() {
 
 #[test]
 fn drop_snapshot_lifecycle_survives_reopen_without_flush() {
-    // Drop path commits manifest (with refreshed volume roots, snapshot
-    // still present) before WAL submit + apply; apply is idempotent via
-    // `page.generation >= lsn`; Db::open replays the DropSnapshot and
-    // removes the snapshot entry in the replay closure before
-    // `reclaim_orphan_pages` runs. Together these close the
-    // crash-without-flush window that previously forced
-    // `db_volume_proptest.rs::Op::Reopen` to pre-flush.
     let dir = TempDir::new().unwrap();
     {
         let db = Db::create(dir.path()).unwrap();

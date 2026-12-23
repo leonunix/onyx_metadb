@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::lifecycle_log::MemJournalDevice;
+use crate::page::PageType;
 use crate::page_store::MemDevice;
 use tempfile::TempDir;
 

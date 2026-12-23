@@ -337,8 +337,7 @@ impl PageBuf {
 
     /// Mutable page access. Loads the page if not cached and marks it
     /// dirty. **Does not stamp `page.generation`** — that field is
-    /// reserved for WAL-apply idempotency markers
-    /// ([`apply_drop_snapshot_pages`](crate::db)); tree-internal cow
+    /// reserved for WAL-apply idempotency markers; tree-internal cow
     /// scratches should never overwrite it, or the gen-based
     /// `>= lsn` guard in those apply paths would spuriously fire.
     /// The `_generation` argument is kept for API continuity and to

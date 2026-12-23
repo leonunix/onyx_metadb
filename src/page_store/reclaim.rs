@@ -88,13 +88,36 @@ impl PageStore {
         Ok(())
     }
 
+    /// Hold `pages` back until [`Self::free_parked`], and let every manifest
+    /// written from now on record them free. The caller guarantees that none of
+    /// those manifests references them.
+    pub(crate) fn park(&self, pages: &PageSet) {
+        self.parked.lock().union_with(pages);
+    }
+
+    /// `pages` are about to be referenced by a manifest.
+    pub(crate) fn unpark(&self, pages: &PageSet) {
+        self.parked.lock().subtract(pages);
+    }
+
+    /// [`Self::free_many`] for parked pages. On error none of them is freed and
+    /// none stays parked: they leak, also across a restart.
+    pub(crate) fn free_parked(&self, page_ids: &[PageId], generation: Lsn) -> Result<()> {
+        let mut parked = self.parked.lock();
+        let freed = self.free_many(page_ids, generation);
+        for &pid in page_ids {
+            parked.remove(pid);
+        }
+        freed
+    }
+
     /// Idempotent version of [`free`]. If `page_id` is already pending
     /// reclaim, or is already on disk as a `Free` / zero page, no work
     /// is queued and `Ok(false)` is returned. Otherwise the deferred
     /// entry is recorded and `Ok(true)` is returned.
     ///
-    /// Used by WAL-replay paths (e.g. `DropSnapshot`) that may re-run
-    /// against pages a crashed predecessor already freed. Cross-process
+    /// For paths that may re-run against pages a crashed predecessor already
+    /// freed. Cross-process
     /// correctness comes from [`open`] rebuilding `free_list` by scanning
     /// Free-typed pages, so each Free page ends up on the list exactly
     /// once regardless of how many times this was called before the
@@ -281,51 +304,30 @@ impl PageStore {
 
         let mut inner = self.inner.lock();
         for &pid in &reclaimed {
-            if free_bitmap_bit(&inner, pid) {
+            if inner.free.contains(pid) {
                 return Err(MetaDbError::Corruption(format!(
                     "page_store: reclaimed page {pid} is already on the free list",
                 )));
             }
         }
-        inner.free_list.extend(reclaimed.iter().copied());
         for &pid in &reclaimed {
-            set_free_bitmap_bit(&mut inner, pid, true);
+            inner.free.push(pid);
         }
         self.free_list_pages
-            .store(inner.free_list.len(), Ordering::Relaxed);
+            .store(inner.free.len(), Ordering::Relaxed);
         self.truncate_free_tail_locked(&mut inner)?;
         self.free_list_pages
-            .store(inner.free_list.len(), Ordering::Relaxed);
+            .store(inner.free.len(), Ordering::Relaxed);
         self.high_water_pages
             .store(inner.high_water, Ordering::Relaxed);
         Ok(reclaimed)
     }
 
     fn truncate_free_tail_locked(&self, inner: &mut Inner) -> Result<()> {
-        if inner.high_water <= FIRST_DATA_PAGE || inner.free_list.is_empty() {
-            return Ok(());
-        }
-        let tail_page = inner.high_water - 1;
-        if !free_bitmap_bit(inner, tail_page) {
-            return Ok(());
-        }
-
-        let original_high_water = inner.high_water;
-        while inner.high_water > FIRST_DATA_PAGE && free_bitmap_bit(inner, inner.high_water - 1) {
-            let pid = inner.high_water - 1;
-            set_free_bitmap_bit(inner, pid, false);
-            inner.high_water -= 1;
-        }
-
-        // Tail truncation is rare under random COW churn. Only when it
-        // actually occurs do we scan the unordered stack to discard ids that
-        // are now outside the new logical high-water mark.
-        inner.free_list.retain(|pid| *pid < inner.high_water);
-
-        resize_free_bitmap(inner);
-
-        if inner.high_water < original_high_water {
-            self.device.truncate_to(inner.high_water)?;
+        let high_water = inner.free.cut_tail(inner.high_water);
+        if high_water < inner.high_water {
+            inner.high_water = high_water;
+            self.device.truncate_to(high_water)?;
         }
         Ok(())
     }

@@ -30,26 +30,6 @@ fn sample_ops() -> Vec<LifecycleOp> {
             start_lba: 512,
             count: 64,
         },
-        // free-set: cover both `free_pages` presence-byte arms across the two ops
-        // (Some = the flip's frozen authoritative set; None = legacy page-rc
-        // cascade). Kept at exactly two ops so the replay-seq tests that
-        // hardcode `sample_ops().len()` stay valid.
-        LifecycleOp::DropSnapshot {
-            id: 100,
-            pages: vec![10, 11, 12, 13],
-            pba_decrefs: vec![1000, 2000],
-            free_pages: Some(vec![11, 13]),
-            // Snapshot-inheritor merge re-anchor (crash-recovery completeness).
-            merge: Some((
-                crate::lifecycle_log::DropMergeTarget::Snapshot { id: 99 },
-                4242,
-            )),
-        },
-        LifecycleOp::DropVolume {
-            ord: 8,
-            pages: vec![40, 41, 42],
-            free_pages: None,
-        },
     ]
 }
 
@@ -143,7 +123,7 @@ fn replay_skips_records_at_or_below_from_seq() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(seen_seqs, vec![4, 5, 6, 7, 8]);
+    assert_eq!(seen_seqs, (4..=ops.len() as u64).collect::<Vec<_>>());
 }
 
 #[test]

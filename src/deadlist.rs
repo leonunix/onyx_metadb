@@ -374,8 +374,7 @@ where
 /// `prev_seg_pid` links and return every page id owned by the chain
 /// (each segment contributes its full `seg_page_count` consecutive
 /// pids starting at the segment's first page). Returns empty if the
-/// chain is empty. Used by `drop_volume` to feed `LifecycleOp::DropVolume.pages`
-/// and by `metadb-verify` for chain auditing.
+/// chain is empty. Used by `metadb-verify` for chain auditing.
 pub fn walk_chain_pages<F>(tail_pid: PageId, read_page: F) -> Result<Vec<PageId>>
 where
     F: Fn(PageId) -> Result<Page>,
@@ -424,9 +423,9 @@ where
 /// may have reclaimed an even-older segment but left the current
 /// head's stale `prev_seg_pid` pointing at the freed page. Without
 /// the boundary, the walk would read a freed/unknown-type page and
-/// fail. Callers without that hazard (`drop_volume`,
-/// `metadb-verify`) keep using [`walk_chain_pages`] which walks
-/// until `prev_seg_pid == NULL_PAGE`.
+/// fail. Callers without that hazard (`metadb-verify`)
+/// keep using [`walk_chain_pages`] which walks until
+/// `prev_seg_pid == NULL_PAGE`.
 pub fn walk_chain_segments<F>(
     tail_pid: PageId,
     head_pid: PageId,

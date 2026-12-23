@@ -52,11 +52,7 @@ fn create_drop_flush_reopen_sees_only_bootstrap() {
 // `tests/db_buffer_journal_replay.rs::replay_recovers_create_volume_without_flush`.
 
 #[test]
-fn create_drop_reopen_wal_replay() {
-    // lifecycle journal cutover: drop_volume is durable via the lifecycle journal even
-    // without an explicit flush. Reopen folds the DropVolume record
-    // back in, leaving only the bootstrap volume — the same outcome
-    // the WAL path used to deliver.
+fn a_dropped_volume_stays_dropped_without_a_flush() {
     let dir = TempDir::new().unwrap();
     {
         let db = Db::create(dir.path()).unwrap();

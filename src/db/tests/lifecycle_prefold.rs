@@ -7,9 +7,10 @@
 //! waits for `drop_gate.read()` therefore closes a ring: op -> sync cycle ->
 //! prefold worker -> op. The worker must skip the fold instead.
 //!
-//! The window is pinned, not raced: the test holds the dedup checkpoint lock,
-//! which the running cycle takes before it requests the prefold, until the op
-//! has rolled its BFG to Quiescing.
+//! The window is pinned, not raced: the test keeps the op from taking
+//! `drop_gate` until the other cycle runs, and holds the dedup checkpoint lock,
+//! which that cycle takes before it requests the prefold, until the op has
+//! rolled its BFG to Quiescing.
 //!
 //! A regression hangs, so every wait has a deadline that panics.
 
@@ -49,6 +50,16 @@ fn lifecycle_op_finishes_during_a_running_cycle<S: Send + 'static>(
     db.insert(vol, 1, v(1)).unwrap();
     let state = setup(&db);
     db.insert(vol, 2, v(2)).unwrap();
+
+    // Sync cycles run without `drop_gate`, so a drop gets through its planning.
+    let gate = db.drop_gate.read();
+    let op = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || op(&db, state))
+    };
+    wait_for("the op to wait for drop_gate", || {
+        db.drop_gate.try_read().is_none()
+    });
     let before = db.metrics_snapshot();
 
     let cycle_pin = db.dedup_index.ckpt_lock();
@@ -60,11 +71,7 @@ fn lifecycle_op_finishes_during_a_running_cycle<S: Send + 'static>(
     wait_for("the first cycle to start", || {
         db.bfg.snapshot().syncing_bfg == Some(running)
     });
-
-    let op = {
-        let db = Arc::clone(&db);
-        thread::spawn(move || op(&db, state))
-    };
+    drop(gate);
     wait_for("the op to roll its own BFG", || {
         db.bfg.snapshot().quiescing_bfg == Some(running + 1)
     });

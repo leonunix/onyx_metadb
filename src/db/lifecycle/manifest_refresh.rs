@@ -126,6 +126,7 @@ pub(in crate::db::lifecycle) fn refresh_manifest_from_checkpoints(
             dead_list_tail_pid,
             parent_vol_ord: *volume.parent_vol_ord.read(),
             branched_at_lsn: volume.branched_at_lsn,
+            source_snapshot: volume.source_snapshot,
             promotion_cursor: *volume.promotion_cursor.read(),
             page_dead_list_head_pid,
             page_dead_list_tail_pid,

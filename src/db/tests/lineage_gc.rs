@@ -226,6 +226,9 @@ fn lineage_gc_advances_one_segment_at_a_time() {
     let (head_mid, tail_mid) = dead_list_anchors(&db, 0);
     assert_eq!(head_mid, tail_after_second_flush);
     assert_eq!(tail_mid, tail_after_second_flush);
+    // The new head still names the segment that is gone.
+    let report = db.verify(Default::default()).unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
 
     // Cycle 2: reclaim the now-only segment.
     let advanced_second = db.test_run_lineage_gc_cycle().unwrap();

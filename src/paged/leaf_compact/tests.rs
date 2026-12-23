@@ -506,15 +506,14 @@ fn compact_in_place_zeros_old_dict_tail() {
 
 #[test]
 fn fixed_offsets_compile_time_invariants() {
-    // Sanity for v5 layout constants. Header: 16 B bitmap + 1 B
+    // Sanity for v6 layout constants. Header: 16 B bitmap + 1 B
     // unit_count + 1 B version + 8 B base_seq + 8 B base_birth_lsn
     // + 8 B base_pba = 42 B. Per-slot record: 7 B (unit_idx +
-    // offset + u32 seq_delta). Unit-dict entry: 24 B (28 B from
-    // v4 - 4 B because base_pba is now a u32 delta against the
-    // leaf base instead of an inline u64). MAX_UNITS_PER_LEAF
-    // restores to 128 = LEAF_ENTRY_COUNT so the pathological
-    // 128-distinct-unit case fits the 4032 B payload with 22 B
-    // headroom (same headroom v4 had at its old N = 110).
+    // offset + u32 seq_delta). Unit-dict entry: 24 B (u40 pba and
+    // birth deltas, u16 block count). MAX_UNITS_PER_LEAF = 128 =
+    // LEAF_ENTRY_COUNT so the pathological 128-distinct-unit case
+    // fits the 4032 B payload with 22 B headroom.
+    assert_eq!(COMPACT_VERSION, 6);
     assert_eq!(COMPACT_HEADER_BYTES, 42);
     assert_eq!(COMPACT_BASE_SEQ_OFFSET, 18);
     assert_eq!(COMPACT_BASE_BIRTH_OFFSET, 26);
@@ -530,4 +529,45 @@ fn fixed_offsets_compile_time_invariants() {
     assert_eq!(compact_size(8), 1130);
     assert_eq!(compact_size(MAX_UNITS_PER_LEAF), 4010);
     assert!(compact_size(MAX_UNITS_PER_LEAF) <= crate::page::PAGE_PAYLOAD_SIZE);
+}
+
+/// Every field of a unit record at its extremes, so a byte overlap between
+/// neighbouring fields (or a truncated delta) cannot round trip.
+#[test]
+fn unit_record_round_trips_every_field_at_its_extremes() {
+    let base_pba = 7u64;
+    let base_birth = 11u64;
+    for &(pba_delta, birth) in &[
+        (0, 0),
+        (0, base_birth),
+        (PBA_DELTA_NO_RECORD - 1, base_birth + BIRTH_DELTA_NO_RECORD - 1),
+        (u32::MAX as u64, base_birth + u32::MAX as u64),
+        (1 << 32, base_birth + (1 << 32)),
+    ] {
+        for &fill in &[0u32, u32::MAX, 0xA5A5_5A5A] {
+            for &blocks in &[0u32, 1, 0x1234, u16::MAX as u32] {
+                let unit = UnitMeta {
+                    base_pba: base_pba + pba_delta,
+                    unit_compressed_size: fill,
+                    unit_original_size: blocks * BLOCK_SIZE_4K,
+                    slot_offset: fill as u16,
+                    crc32: !fill,
+                    compression: fill as u8,
+                    flags: !(fill as u8),
+                    birth_lsn: birth,
+                };
+                let mut rec = [0u8; COMPACT_UNIT_BYTES];
+                unit.write_to(&mut rec);
+                assert!(matches!(
+                    unit.try_write_pba_delta(base_pba, true, &mut rec),
+                    WritePbaOutcome::Written
+                ));
+                assert!(matches!(
+                    unit.try_write_birth_delta(base_birth, &mut rec),
+                    WriteBirthOutcome::Written
+                ));
+                assert_eq!(UnitMeta::read_from(&rec, base_birth, base_pba), unit);
+            }
+        }
+    }
 }
