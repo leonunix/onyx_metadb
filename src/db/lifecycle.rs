@@ -909,7 +909,14 @@ impl Db {
         // Lifecycle writers need exclusive drop_gate access. Holding the read
         // side across the speculative fold prevents a snapshot/clone boundary
         // from appearing after the eligibility checks below.
-        let _drop_guard = self.drop_gate.read();
+        //
+        // Never wait for it: the sync cycle waits for this fold, and a
+        // lifecycle op holds the write side while it waits for a sync cycle,
+        // so blocking here deadlocks all three. Skipping is always safe — the
+        // successor's own cycle folds whatever was not folded early.
+        let Some(_drop_guard) = self.drop_gate.try_read() else {
+            return Ok(false);
+        };
         let state = self.bfg.snapshot();
         if state.quiescing_bfg != Some(bfg)
             || state.syncing_bfg != bfg.checked_sub(1)

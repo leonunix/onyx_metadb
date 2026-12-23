@@ -77,9 +77,10 @@ impl Db {
     /// reclaim then freed it → premature free surfacing as a later
     /// `drop_snapshot`/`drop_volume` shadow or reopen `got Free`. Excluding
     /// commits (they take `drop_gate.read`) for the snapshot's capture+sync
-    /// closes the window. Deadlock-free: the bg sync/quiesce worker the force
-    /// drives never acquires `drop_gate`, so holding it across
-    /// `wait_until_synced` cannot block the thread we wait on. (Reproducers:
+    /// closes the window. Deadlock-free: no thread the force waits on ever
+    /// blocks on `drop_gate`. The sync/quiesce workers never take it, and the
+    /// L2P prefold worker, which a sync cycle waits for, only `try_read`s it
+    /// (`src/db/tests/lifecycle_prefold.rs`). (Reproducers for the window:
     /// `tests/concurrent_snapshot_clone_warm_unguarded.rs`.)
     pub fn take_snapshot(&self, vol_ord: VolumeOrdinal) -> Result<SnapshotId> {
         // Validate the volume up front so an unknown ordinal short-circuits
@@ -88,9 +89,9 @@ impl Db {
 
         // Exclude concurrent `commit_ops` (they take `drop_gate.read`) for the
         // entire capture + forced-sync window so no COW can retire a page the
-        // snapshot roots we capture still reference. The bg sync worker does
-        // NOT take `drop_gate`, so holding write across the force/wait below is
-        // deadlock-free. Mirrors `drop_snapshot`.
+        // snapshot roots we capture still reference. Nothing the force/wait
+        // below depends on blocks on `drop_gate`, so holding write across it
+        // is deadlock-free (see above). Mirrors `drop_snapshot`.
         let _drop_guard = self.drop_gate.write();
 
         // A prior forced sync failed non-recoverably and poisoned the subsystem

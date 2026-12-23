@@ -260,6 +260,7 @@ mod dead_list;
 mod device;
 mod free_pbas;
 mod indexes;
+mod lifecycle_prefold;
 mod lineage_gc;
 mod promotion;
 mod range_delete_stress;
