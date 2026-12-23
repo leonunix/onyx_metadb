@@ -200,6 +200,9 @@ pub struct Db {
     /// and `drop_volume`, so the set of trees a drop is planned against stays
     /// fixed while no gate is held. Outermost lock, before `drop_gate`.
     lifecycle_op_lock: Mutex<()>,
+    /// Held for one step of giving up what a snapshot holds: two of them at once
+    /// could do the same one twice.
+    snapshot_release_lock: Mutex<()>,
     /// Without BFG threads the callers of `flush_with_gate` run the sync cycles
     /// themselves, one at a time. Taken before the open BFG is rolled; the
     /// holder waits for commits in flight and `apply_gate`, never `drop_gate`.

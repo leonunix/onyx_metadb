@@ -1,7 +1,9 @@
 use super::*;
+use lanes::SnapPins;
 
 mod lanes;
 pub(crate) mod outcomes;
+mod range_op;
 mod rc_async;
 
 pub(crate) use outcomes::DeferredOutcomeAggregator;
@@ -928,6 +930,7 @@ impl Db {
                 self.refcount_routing(),
                 &self.metrics,
                 self.rc_authoritative_reclaim,
+                self.snap_pins(vol_ord).as_ref(),
             )?;
             // Direct apply is only reached when `plan_is_l2p_direct_eligible`
             // (no rc-enqueued shards). Under rc-authoritative every
@@ -1257,7 +1260,7 @@ impl Db {
         // guard sequence below identical to commit_ops.
         let _drop_guard = self.drop_gate.read();
         let _bfg_guard = self.bfg.enter();
-        let slot = self.reserve_apply_slot(true)?;
+        let slot = self.reserve_apply_slot(Some(DispatchFootprint::global()))?;
         let lsn = slot.lsn();
         _bfg_guard.record_lsn(lsn);
         self.mark_wal_durable_and_wait_for_dispatch(lsn)?;
@@ -1271,15 +1274,18 @@ impl Db {
     }
 
     /// Reserve one LSN outside the commit pipeline. The returned slot owns the
-    /// obligation to complete it; see [`ApplySlot`]. `dispatch` registers a
-    /// Global footprint, for callers that race live commits.
-    pub(super) fn reserve_apply_slot(&self, dispatch: bool) -> Result<ApplySlot<'_>> {
+    /// obligation to complete it; see [`ApplySlot`]. `footprint` is registered
+    /// for dispatch, for callers that race live commits.
+    pub(super) fn reserve_apply_slot(
+        &self,
+        footprint: Option<DispatchFootprint>,
+    ) -> Result<ApplySlot<'_>> {
         if let Some(err) = self.commit_poison_error() {
             return Err(err);
         }
         let lsn = self.lsn_alloc.reserve(|lsn| {
-            if dispatch {
-                self.register_dispatch_intent(lsn, DispatchFootprint::global());
+            if let Some(footprint) = footprint {
+                self.register_dispatch_intent(lsn, footprint);
             }
         })?;
         Ok(ApplySlot {
@@ -1308,14 +1314,14 @@ impl Db {
         lifecycle_op: &crate::lifecycle_log::LifecycleOp,
         bfg: crate::types::Bfg,
     ) -> Result<ApplySlot<'_>> {
-        self.append_and_reserve(lifecycle_op, bfg, false)
+        self.append_and_reserve(lifecycle_op, bfg, None)
     }
 
     fn append_and_reserve(
         &self,
         lifecycle_op: &crate::lifecycle_log::LifecycleOp,
         bfg: crate::types::Bfg,
-        dispatch: bool,
+        footprint: Option<DispatchFootprint>,
     ) -> Result<ApplySlot<'_>> {
         if let Some(err) = self.commit_poison_error() {
             return Err(err);
@@ -1332,7 +1338,7 @@ impl Db {
             .and_then(|()| journal.append(&body))
             .and_then(|seq| {
                 self.lifecycle_replay.lock().appended(seq, bfg);
-                let mut slot = self.reserve_apply_slot(dispatch)?;
+                let mut slot = self.reserve_apply_slot(footprint)?;
                 slot.journal_seq = Some(seq);
                 Ok(slot)
             });
@@ -1361,7 +1367,7 @@ impl Db {
         lifecycle_op: &crate::lifecycle_log::LifecycleOp,
         bfg: crate::types::Bfg,
     ) -> Result<ApplySlot<'_>> {
-        let slot = self.append_and_reserve(lifecycle_op, bfg, true)?;
+        let slot = self.append_and_reserve(lifecycle_op, bfg, Some(DispatchFootprint::global()))?;
         self.mark_wal_durable_and_wait_for_dispatch(slot.lsn())?;
         self.wait_lower_rc_async(slot.lsn())?;
         Ok(slot)
@@ -1450,13 +1456,23 @@ impl Db {
         batch_requires_serial_apply(ops, &|vol| self.snap_info_for_vol(vol))
     }
 
-    fn batch_uses_serial_apply(&self, ops: &[WalOp]) -> bool {
-        // B2: laned `apply_l2p_bucket` is buffer-aware (see
-        // `apply_l2p_bucket_buffer`); the buffer path no longer forces
-        // serial. Snapshot-bearing volumes still need serial via the
-        // unchanged `batch_requires_serial_apply` rule (snap-pin walk
-        // lives in `apply_l2p_remap`).
+    pub(super) fn batch_uses_serial_apply(&self, ops: &[WalOp]) -> bool {
+        // The lane path decides itself what a snapshot counts, but only where
+        // it writes to the L2P buffer, and for authoritative refcounts: the
+        // dead-list needs the birth LSN of every mapping.
+        if self.l2p_buffer_enabled && self.rc_authoritative_reclaim {
+            return batch_contains_lifecycle_op(ops);
+        }
         self.batch_requires_serial_apply(ops)
+    }
+
+    /// What the lane path needs to know of the snapshots of `vol`, if any.
+    fn snap_pins(&self, vol: VolumeOrdinal) -> Option<SnapPins> {
+        let infos = self.snap_info_for_vol(vol);
+        (!infos.is_empty()).then(|| SnapPins {
+            infos: infos.into(),
+            page_cache: self.page_cache.clone(),
+        })
     }
 
     pub(super) fn poison_commit_waiters(&self, err: &MetaDbError) {
@@ -1710,8 +1726,9 @@ impl Drop for ApplySlot<'_> {
 /// Lifecycle ops are serial, and so is every L2P op of a volume with snapshot
 /// pins: deciding whether a snapshot still counts the replaced mapping takes the
 /// walk in `apply_l2p_remap` / `apply_l2p_remap_range` / `stage_delete_rc`,
-/// which the lane path's leaf-run primitives do not do. (Guards alone do not
-/// force serial: `apply_l2p_bucket` checks them inline.)
+/// which the lane path's leaf-run primitives do not do; its buffered variant
+/// does ([`Db::batch_uses_serial_apply`]). (Guards alone do not force serial:
+/// `apply_l2p_bucket` checks them inline.)
 fn batch_requires_serial_apply(
     ops: &[WalOp],
     snap_info_for_vol: &dyn Fn(VolumeOrdinal) -> Vec<SnapInfo>,

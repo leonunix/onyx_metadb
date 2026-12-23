@@ -182,7 +182,7 @@ impl Db {
     /// The caller holds `drop_gate`. Returns the PBAs a delta brought to zero.
     pub(super) fn stage_rc_deltas_gated(&self, deltas: &[(Pba, i64)]) -> Result<Vec<Pba>> {
         let bfg_guard = self.bfg.enter();
-        let slot = self.reserve_apply_slot(true)?;
+        let slot = self.reserve_apply_slot(Some(DispatchFootprint::global()))?;
         let lsn = slot.lsn();
         bfg_guard.record_lsn(lsn);
         self.mark_wal_durable_and_wait_for_dispatch(lsn)?;

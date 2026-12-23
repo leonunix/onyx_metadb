@@ -9,7 +9,7 @@ pub(super) use dedup::{apply_dedup_delete_with_rc, apply_dedup_put_with_rc, appl
 pub(super) use l2p::{
     apply_l2p_range_delete, apply_l2p_remap, apply_l2p_remap_range, drain_live_events,
     drain_live_events_into, drain_page_deaths_into, rc_counts, record_dead, scan_l2p_range, seq_guard_rejects,
-    snapshot_pins, snapshot_wms_of, stage_delete_rc, stage_l2p_range_delete, stage_remap_rc, stamp_birth_lsn,
+    shard_snapshot_pins, snapshot_wms_of, stage_delete_rc, stage_remap_rc, stamp_birth_lsn,
 };
 pub(super) use promotion::{apply_promotion_chunk, apply_promotion_complete};
 pub(super) use volume::{apply_create_volume, build_clone_volume_shards};

@@ -22,7 +22,8 @@ pub(super) struct ChunksDone {
 /// What a step that did something reports.
 pub(super) struct StepDone {
     pub(super) lsn: Lsn,
-    pub(super) gates_held: Duration,
+    /// It kept the commits waiting for longer than it should.
+    pub(super) too_long: bool,
 }
 
 #[derive(Default)]
@@ -70,12 +71,12 @@ impl Db {
             };
             cursor = next.saturating_add(chunk_lbas).min(end);
             let stepped = self.with_journal_room(|| step(next, cursor))?;
-            if let Some(StepDone { lsn, gates_held }) = stepped {
+            if let Some(StepDone { lsn, too_long }) = stepped {
                 done.count += 1;
                 done.last_lsn = Some(lsn);
                 // Snapshots make each LBA dearer (the pin probe walks their
                 // trees); keep the commit stall bounded, not the chunk size.
-                if gates_held > GATE_BUDGET {
+                if too_long {
                     chunk_lbas = (chunk_lbas / 2).max(MIN_CHUNK_LBAS);
                 }
             }
@@ -132,7 +133,7 @@ impl Db {
         slot.finish()?;
         Ok(Some(StepDone {
             lsn,
-            gates_held: gated.elapsed(),
+            too_long: gated.elapsed() > GATE_BUDGET,
         }))
     }
 }

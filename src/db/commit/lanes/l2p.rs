@@ -1,16 +1,39 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+/// The snapshots that count mappings of a volume, for the lane path to leave
+/// out of its refcount actions what one of them holds.
+#[derive(Clone)]
+pub(in crate::db::commit) struct SnapPins {
+    pub(in crate::db::commit) infos: Arc<[SnapInfo]>,
+    pub(in crate::db::commit) page_cache: Arc<PageCache>,
+}
+
+/// A mapping, and whether a snapshot of the volume has the same one: then the
+/// block is counted for the snapshot, and the volume neither adds to the count
+/// when it installs the mapping nor takes from it when it gives it up.
+#[derive(Clone, Copy)]
+struct Counted {
+    value: L2pValue,
+    pinned: bool,
+}
+
+impl Counted {
+    fn unpinned(value: L2pValue) -> Self {
+        Self { value, pinned: false }
+    }
+
+    fn counts(&self) -> bool {
+        !self.pinned && super::apply::rc_counts(&self.value)
+    }
+}
+
 /// rc-authoritative install (lane path): push incref(new head_pba) +
-/// decref(old head_pba) as paired `RcApplyAction`s. The lane path only runs
-/// for snapshot-free volumes — snapshot-bearing volumes route to the serial
-/// `apply_l2p_remap`, which performs the snap-pin decref suppression — so the
-/// decref is unconditional here. Net-collapsed per-pba in
+/// decref(old head_pba) as paired `RcApplyAction`s, each only if the mapping
+/// [counts](Counted::counts). Net-collapsed per-pba in
 /// `apply_refcount_bucket_to_tree`; the decref carries
 /// `remap_freed_candidate` so a net `rc==0` surfaces `freed_pba` (consumed by
-/// onyx's writer cleanup → retire → GcRunner `rc==0` reclaim). A `prev` with
-/// the FLAG_ZERO placeholder bit is not a real mapping → no decref (mirrors
-/// `record_dead`).
+/// onyx's writer cleanup → retire → GcRunner `rc==0` reclaim).
 ///
 /// `surface`: whether the outcome can carry a freed pba — `true` for
 /// `L2pRemap`/`L2pRemapRange` (the `apply_ops_laned` merger writes `freed_pba`
@@ -22,21 +45,23 @@ use std::sync::atomic::Ordering;
 fn push_rc_install(
     rc_actions: &mut Vec<RcApplyAction>,
     op_idx: usize,
-    new_value: L2pValue,
-    prev: Option<L2pValue>,
+    new: Counted,
+    prev: Option<Counted>,
     range_op: bool,
     surface: bool,
 ) {
-    rc_actions.push(RcApplyAction {
-        op_idx,
-        pba: new_value.head_pba(),
-        delta: 1,
-        standalone_refcount: false,
-        remap_freed_candidate: false,
-        range_op,
-        freed_value: new_value,
-    });
-    if let Some(old) = prev.filter(|p| p.0[27] & 0x02 == 0) {
+    if new.counts() {
+        rc_actions.push(RcApplyAction {
+            op_idx,
+            pba: new.value.head_pba(),
+            delta: 1,
+            standalone_refcount: false,
+            remap_freed_candidate: false,
+            range_op,
+            freed_value: new.value,
+        });
+    }
+    if let Some(old) = prev.filter(Counted::counts).map(|old| old.value) {
         rc_actions.push(RcApplyAction {
             op_idx,
             pba: old.head_pba(),
@@ -52,8 +77,8 @@ fn push_rc_install(
 /// rc-authoritative delete (lane path): decref(old head_pba) only — a delete
 /// installs no new reference.
 #[inline]
-fn push_rc_delete(rc_actions: &mut Vec<RcApplyAction>, op_idx: usize, prev: Option<L2pValue>) {
-    if let Some(old) = prev.filter(|p| p.0[27] & 0x02 == 0) {
+fn push_rc_delete(rc_actions: &mut Vec<RcApplyAction>, op_idx: usize, prev: Option<Counted>) {
+    if let Some(old) = prev.filter(Counted::counts).map(|old| old.value) {
         rc_actions.push(RcApplyAction {
             op_idx,
             pba: old.head_pba(),
@@ -95,6 +120,9 @@ impl Db {
         // dispatcher. Empty for non-clones and on replay. Only read by the
         // tree-mode clone arm of `cow_for_write`; the buffered path returns early.
         clone_cow_pinners: Vec<Lsn>,
+        // The volume's snapshots, if any; for buffered shards only
+        // (`batch_uses_serial_apply`).
+        snap_pins: Option<SnapPins>,
     ) -> Result<L2pBucketApplyResult> {
         let mut outcomes = Vec::with_capacity(indices.len());
         let mut rc_actions = Vec::new();
@@ -111,8 +139,10 @@ impl Db {
                 refcount_routing,
                 metrics,
                 rc_authoritative,
+                snap_pins.as_ref(),
             );
         }
+        debug_assert!(snap_pins.is_none() || !rc_authoritative);
         let tree_lock_started = std::time::Instant::now();
         let mut tree = shard.tree.write();
         // BFG: arm the birth-authoritative non-clone
@@ -294,8 +324,8 @@ impl Db {
                         push_rc_install(
                             &mut rc_actions,
                             b.op_idx,
-                            new_value,
-                            prev,
+                            Counted::unpinned(new_value),
+                            prev.map(Counted::unpinned),
                             b.range_offset.is_some(),
                             true,
                         );
@@ -361,7 +391,14 @@ impl Db {
                         }
                         let prev = tree.insert_at_lsn_deferred_finish(*lba, *value, lsn)?;
                         if rc_authoritative {
-                            push_rc_install(&mut rc_actions, idx, *value, prev, false, false);
+                            push_rc_install(
+                                &mut rc_actions,
+                                idx,
+                                Counted::unpinned(*value),
+                                prev.map(Counted::unpinned),
+                                false,
+                                false,
+                            );
                         } else {
                             super::apply::record_dead(&volume, prev, lsn);
                         }
@@ -374,7 +411,7 @@ impl Db {
                         // inline (paired with the increfs at install).                         // (flag off): no rc movement; the deleted PBA's reclaim
                         // rode the now-removed reverify scan.
                         if rc_authoritative {
-                            push_rc_delete(&mut rc_actions, idx, prev);
+                            push_rc_delete(&mut rc_actions, idx, prev.map(Counted::unpinned));
                         }
                         l2p_delete_count += 1;
                         ApplyOutcome::L2pDelete {
@@ -429,7 +466,14 @@ impl Db {
                         // (guarded dedup-hit included — its L2P-pointer edge is
                         // independent of the DedupPut membership edge).
                         if rc_authoritative {
-                            push_rc_install(&mut rc_actions, idx, *new_value, prev, false, true);
+                            push_rc_install(
+                                &mut rc_actions,
+                                idx,
+                                Counted::unpinned(*new_value),
+                                prev.map(Counted::unpinned),
+                                false,
+                                true,
+                            );
                         } else {
                             super::apply::record_dead(&volume, prev, lsn);
                         }
@@ -571,6 +615,7 @@ impl Db {
         metrics: &MetaMetrics,
         // See `apply_l2p_bucket`: rc-authoritative emits +1 per applied install.
         rc_authoritative: bool,
+        snap_pins: Option<&SnapPins>,
     ) -> Result<L2pBucketApplyResult> {
         use super::l2p_buffer::BufferLookup;
         let shard = &volume.shards[sid];
@@ -675,6 +720,15 @@ impl Db {
                 }
             }
 
+            // As `apply_l2p_remap` does. A mapping born after a snapshot cannot
+            // be in it, so later overwrites need not look there.
+            let snap_pins = snap_pins.filter(|_| rc_authoritative);
+            if snap_pins.is_some() {
+                for value in flat.iter_mut().filter_map(|op| op.value.as_mut()) {
+                    *value = super::apply::stamp_birth_lsn(*value, lsn);
+                }
+            }
+
             // Read the three visible BFG slots once each, then load one fresh
             // read-view for every miss. Loading the view after the buffer scan
             // preserves publish-before-clear against the concurrent compactor.
@@ -691,6 +745,31 @@ impl Db {
             }
             if !absent.is_empty() {
                 load_view().multi_get_into(&lbas, &absent, &mut initial_values)?;
+            }
+
+            let counted = |value: Option<L2pValue>| value.map(Counted::unpinned);
+            let mut current: Vec<_> = initial_values.into_iter().map(counted).collect();
+            let mut incoming: Vec<_> = flat.iter().map(|op| counted(op.value)).collect();
+            if let Some(snap_pins) = snap_pins {
+                let mut mappings = Vec::with_capacity(2 * flat.len());
+                let mut pinned = Vec::with_capacity(2 * flat.len());
+                for side in [&mut current, &mut incoming] {
+                    for (op, mapping) in flat.iter().zip(side) {
+                        if let Some(mapping) = mapping {
+                            mappings.push((op.lba, mapping.value));
+                            pinned.push(&mut mapping.pinned);
+                        }
+                    }
+                }
+                let pins = super::apply::shard_snapshot_pins(
+                    &snap_pins.page_cache,
+                    &snap_pins.infos,
+                    sid,
+                    &mappings,
+                )?;
+                for (pinned, pin) in pinned.into_iter().zip(pins) {
+                    *pinned = pin;
+                }
             }
 
             // Guard PBAs are immutable for this bucket's apply window (their
@@ -728,7 +807,7 @@ impl Db {
                 }
             }
 
-            let mut latest: std::collections::HashMap<Lba, Option<L2pValue>> =
+            let mut latest: std::collections::HashMap<Lba, Option<Counted>> =
                 std::collections::HashMap::new();
             for (flat_idx, op) in flat.iter().copied().enumerate() {
                 if !guard_passed[flat_idx] {
@@ -743,10 +822,9 @@ impl Db {
                     ));
                     continue;
                 }
-                let cur = latest
-                    .get(&op.lba)
-                    .copied()
-                    .unwrap_or(initial_values[flat_idx]);
+                let old = latest.get(&op.lba).copied().unwrap_or(current[flat_idx]);
+                let cur = old.map(|old| old.value);
+                let new = incoming[flat_idx];
                 let seq_rejected = op.value.is_some_and(|value| {
                     !matches!(op.kind, FlatKind::Delete)
                         && super::apply::seq_guard_rejects(value.seq(), cur.as_ref())
@@ -759,10 +837,10 @@ impl Db {
                         if seq_rejected {
                             continue;
                         }
-                        let value = op.value.expect("put carries a value");
-                        latest.insert(op.lba, Some(value));
+                        let new = new.expect("put carries a value");
+                        latest.insert(op.lba, Some(new));
                         if rc_authoritative {
-                            push_rc_install(&mut rc_actions, op.op_idx, value, cur, false, false);
+                            push_rc_install(&mut rc_actions, op.op_idx, new, old, false, false);
                         } else {
                             super::apply::record_dead(&volume, cur, lsn);
                         }
@@ -778,7 +856,7 @@ impl Db {
                         ));
                         latest.insert(op.lba, None);
                         if rc_authoritative {
-                            push_rc_delete(&mut rc_actions, op.op_idx, cur);
+                            push_rc_delete(&mut rc_actions, op.op_idx, old);
                         }
                     }
                     FlatKind::Remap { .. } => {
@@ -794,10 +872,10 @@ impl Db {
                         if seq_rejected {
                             continue;
                         }
-                        let value = op.value.expect("remap carries a value");
-                        latest.insert(op.lba, Some(value));
+                        let new = new.expect("remap carries a value");
+                        latest.insert(op.lba, Some(new));
                         if rc_authoritative {
-                            push_rc_install(&mut rc_actions, op.op_idx, value, cur, false, true);
+                            push_rc_install(&mut rc_actions, op.op_idx, new, old, false, true);
                         } else {
                             super::apply::record_dead(&volume, cur, lsn);
                         }
@@ -811,11 +889,11 @@ impl Db {
                         if seq_rejected {
                             continue;
                         }
-                        let value = op.value.expect("range remap carries a value");
+                        let new = new.expect("range remap carries a value");
                         applied[offset as usize] = true;
-                        latest.insert(op.lba, Some(value));
+                        latest.insert(op.lba, Some(new));
                         if rc_authoritative {
-                            push_rc_install(&mut rc_actions, op.op_idx, value, cur, true, true);
+                            push_rc_install(&mut rc_actions, op.op_idx, new, old, true, true);
                         } else {
                             super::apply::record_dead(&volume, cur, lsn);
                         }
@@ -823,7 +901,10 @@ impl Db {
                 }
             }
 
-            let mut mutations: Vec<_> = latest.into_iter().collect();
+            let mut mutations: Vec<_> = latest
+                .into_iter()
+                .map(|(lba, mapping)| (lba, mapping.map(|mapping| mapping.value)))
+                .collect();
             mutations.sort_by_key(|(lba, _)| *lba);
             shard.l2p_buffer.apply_batch_at_bfg(bfg, &mutations, lsn);
             for (op_idx, (applied, prevs)) in range_partials {

@@ -105,7 +105,7 @@ fn range_end_exclusive(range: &OwnedRange) -> Option<u64> {
     }
 }
 
-fn l2p_shards_for_range(shards: &[L2pShard], range: &OwnedRange) -> Vec<usize> {
+pub(super) fn l2p_shards_for_range(shards: &[L2pShard], range: &OwnedRange) -> Vec<usize> {
     if shards.len() <= 1 {
         return (0..shards.len()).collect();
     }
@@ -136,6 +136,50 @@ fn l2p_shards_for_range(shards: &[L2pShard], range: &OwnedRange) -> Vec<usize> {
         }
     }
     out.sort_unstable();
+    out
+}
+
+/// Shard `sid`'s L2P-buffer state over `range` for one who may see BFG
+/// `open_bfg` and older; see [`Db::l2p_buffer_overlay`].
+pub(super) fn l2p_buffer_overlay(
+    volume: &Volume,
+    sid: usize,
+    range: &OwnedRange,
+    open_bfg: crate::types::Bfg,
+) -> std::collections::HashMap<Lba, Option<L2pValue>> {
+    let mut out = std::collections::HashMap::new();
+    let shard = &volume.shards[sid];
+    if !shard.use_buffer {
+        return out;
+    }
+    let start = range_start_inclusive(range);
+    match range_end_exclusive(range) {
+        Some(end) if end <= start => {}
+        Some(end) if end - start <= OVERLAY_PROBE_MAX_LBAS => {
+            // Whole leaves route to one shard: keep the leaves `sid` owns.
+            let mut lbas = Vec::new();
+            let mut lba = start;
+            while lba < end {
+                let stop = (((lba >> crate::paged::format::LEAF_SHIFT) + 1)
+                    << crate::paged::format::LEAF_SHIFT)
+                    .min(end);
+                if shard_for_key_l2p(&volume.shards, lba) == sid {
+                    lbas.extend(lba..stop);
+                }
+                lba = stop;
+            }
+            if !lbas.is_empty() {
+                shard
+                    .l2p_buffer
+                    .collect_for_open_bfg(open_bfg, &lbas, &mut out);
+            }
+        }
+        _ => shard.l2p_buffer.collect_matching_for_open_bfg(
+            open_bfg,
+            |lba| range.contains(&lba),
+            &mut out,
+        ),
+    }
     out
 }
 
@@ -175,41 +219,7 @@ impl Db {
         sid: usize,
         range: &OwnedRange,
     ) -> std::collections::HashMap<Lba, Option<L2pValue>> {
-        let mut out = std::collections::HashMap::new();
-        let shard = &volume.shards[sid];
-        if !shard.use_buffer {
-            return out;
-        }
-        let open_bfg = self.bfg.open_bfg();
-        let start = range_start_inclusive(range);
-        match range_end_exclusive(range) {
-            Some(end) if end <= start => {}
-            Some(end) if end - start <= OVERLAY_PROBE_MAX_LBAS => {
-                // Whole leaves route to one shard: keep the leaves `sid` owns.
-                let mut lbas = Vec::new();
-                let mut lba = start;
-                while lba < end {
-                    let stop = (((lba >> crate::paged::format::LEAF_SHIFT) + 1)
-                        << crate::paged::format::LEAF_SHIFT)
-                        .min(end);
-                    if shard_for_key_l2p(&volume.shards, lba) == sid {
-                        lbas.extend(lba..stop);
-                    }
-                    lba = stop;
-                }
-                if !lbas.is_empty() {
-                    shard
-                        .l2p_buffer
-                        .collect_for_open_bfg(open_bfg, &lbas, &mut out);
-                }
-            }
-            _ => shard.l2p_buffer.collect_matching_for_open_bfg(
-                open_bfg,
-                |lba| range.contains(&lba),
-                &mut out,
-            ),
-        }
-        out
+        l2p_buffer_overlay(volume, sid, range, self.bfg.open_bfg())
     }
 
     fn multi_get_ordered(
@@ -753,8 +763,8 @@ impl Db {
     /// nothing was mapped.
     ///
     /// Runs in chunks of at most [`CHUNK_LBAS`](chunked::CHUNK_LBAS) LBAs. Each chunk
-    /// is one `Discard` record and one atomic step under the write gates; the
-    /// gates are released in between so commits proceed. A range that fits one
+    /// is one `Discard` record and one atomic step in line with the commits
+    /// ([`laned_range_op`](Self::laned_range_op)). A range that fits one
     /// chunk is therefore atomic; a longer one is not: a crash or an error in
     /// the middle leaves the chunks before it deleted, and calling again with
     /// the same range finishes the job. A mapping committed to the range while
@@ -847,11 +857,12 @@ impl Db {
             // Ungated pass: reads the pages the gated one needs, and finds the
             // chunks that hold no mapping without stopping anyone.
             let range = OwnedRange::new(start..end);
-            if self.collect_range_current(&volume, &range, true)?.is_empty() {
+            let mapped = self.collect_range_current(&volume, &range, true)?.len();
+            if mapped == 0 {
                 return Ok(None);
             }
             let mut freed = FreedMappings::new();
-            let done = self.range_delete_chunk(vol_ord, start, end, &mut freed)?;
+            let done = self.range_delete_chunk(vol_ord, start, end, mapped, &mut freed)?;
             on_freed(freed)?;
             // Tombstones live in the L2P buffer until their BFG folds.
             let backlog: usize = volume
@@ -866,74 +877,57 @@ impl Db {
         })
     }
 
-    /// One atomic step of [`range_delete`](Self::range_delete).
+    /// One atomic step of [`range_delete`](Self::range_delete). `mapped` is how
+    /// many mappings there were a moment ago.
     fn range_delete_chunk(
         &self,
         vol_ord: VolumeOrdinal,
         start: Lba,
         end: Lba,
+        mapped: usize,
         freed: &mut FreedMappings,
     ) -> Result<Option<StepDone>> {
         let mut times = StepTimes::default();
-        let mut captured_len = 0;
-        let done = self.lifecycle_step(
-            &mut times,
-            || {
-                let volume = self.volume(vol_ord)?;
-                let range = OwnedRange::new(start..end);
-                let captured = self.collect_range_current(&volume, &range, false)?;
-                captured_len = captured.len();
-                if captured.is_empty() {
-                    return Ok(None);
-                }
-                let op = crate::lifecycle_log::LifecycleOp::Discard {
-                    vol_ord,
-                    start_lba: start,
-                    count: u32::try_from(end - start).expect("chunk is far below u32::MAX LBAs"),
-                };
-                let snap_infos = self.snap_info_for_vol(vol_ord);
-                let pinned = if self.l2p_buffer_enabled && self.rc_authoritative_reclaim {
-                    snapshot_pins(&volume, &self.page_cache, &snap_infos, &captured)?
-                } else {
-                    Vec::new()
-                };
-                Ok(Some((op, (volume, captured, snap_infos, pinned))))
-            },
-            |lsn, bfg, (volume, captured, snap_infos, pinned)| {
-                *freed = if self.l2p_buffer_enabled {
-                    stage_l2p_range_delete(
-                        &volume,
-                        &self.refcount_shards,
-                        lsn,
-                        bfg,
-                        &captured,
-                        &pinned,
-                        self.rc_authoritative_reclaim,
-                    )?
-                } else {
-                    apply_l2p_range_delete(
+        let op = crate::lifecycle_log::LifecycleOp::Discard {
+            vol_ord,
+            start_lba: start,
+            count: u32::try_from(end - start).expect("chunk is far below u32::MAX LBAs"),
+        };
+        let done = if self.l2p_buffer_enabled {
+            self.laned_range_op(&mut times, vol_ord, start..end, op, || Ok(true), freed)?
+        } else {
+            self.lifecycle_step(
+                &mut times,
+                || {
+                    let volume = self.volume(vol_ord)?;
+                    let range = OwnedRange::new(start..end);
+                    let captured = self.collect_range_current(&volume, &range, false)?;
+                    Ok((!captured.is_empty()).then_some((op, captured)))
+                },
+                |lsn, bfg, captured| {
+                    *freed = apply_l2p_range_delete(
                         &self.volumes.read(),
                         &self.refcount_shards,
                         lsn,
                         bfg,
                         vol_ord,
                         &captured,
-                        &snap_infos,
+                        &self.snap_info_for_vol(vol_ord),
                         self.rc_authoritative_reclaim,
-                    )?
-                };
-                Ok(())
-            },
-        );
+                    )?;
+                    Ok(())
+                },
+            )?
+        };
         let metrics = &self.metrics;
         metrics.record_range_delete_drop_gate_wait(times.drop_gate_wait);
         metrics.record_range_delete_apply_gate_wait(times.apply_gate_wait);
-        metrics.record_range_delete_scan(times.plan, captured_len);
-        if captured_len > 0 {
+        metrics.record_range_delete_scan(times.plan, mapped);
+        if done.is_some() {
             metrics.record_range_delete_wal(times.journal);
             metrics.record_range_delete_apply_wait(times.turn_wait);
             metrics.record_range_delete_apply(times.apply);
         }
-        done
+        Ok(done)
     }
 }

@@ -5,6 +5,8 @@ mod l2p;
 mod refcount;
 mod replay;
 
+pub(super) use l2p::SnapPins;
+
 /// Hash a PBA to a refcount shard index. Mirrors the routing math used
 /// by `shard_for_key` in `apply.rs` and by the dedup apply lane's
 /// inlined `rc_shard_for` closure. The planner and the apply lanes
@@ -358,6 +360,7 @@ impl Db {
             Arc::new(self.refcount_shards.iter().map(|s| s.rc.clone()).collect());
         let rc_authoritative = self.rc_authoritative_reclaim;
         let refcount_routing = self.refcount_routing();
+        let mut snap_pins: HashMap<VolumeOrdinal, Option<SnapPins>> = HashMap::new();
         for ((vol_ord, sid), indices) in l2p_sorted {
             let volume = volumes
                 .get(&vol_ord)
@@ -375,6 +378,10 @@ impl Db {
             // SAME `volumes` snapshot this lane operates on (empty for non-clones).
             let clone_cow_pinners =
                 crate::db::volume::clone_cow_pinners_from(volumes, vol_ord, snapshot_wms.clone());
+            let snap_pins = snap_pins
+                .entry(vol_ord)
+                .or_insert_with(|| self.snap_pins(vol_ord))
+                .clone();
             let (tx, rx) = crossbeam_channel::bounded(1);
             let pending = volume.shards[sid].apply_lane.enqueue_pending(lsn);
             let work: ApplyWork = Box::new(move || {
@@ -397,6 +404,7 @@ impl Db {
                         rc_authoritative,
                         snapshot_wms,
                         clone_cow_pinners,
+                        snap_pins,
                     )
                 }))
                 .unwrap_or_else(|_| {

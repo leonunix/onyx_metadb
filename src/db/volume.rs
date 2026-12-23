@@ -556,6 +556,15 @@ impl Db {
         }
     }
 
+    /// Commits dispatched from now on no longer find mappings below `lba` pinned
+    /// by snapshot `id` of volume `vol`. The manifest follows.
+    pub(super) fn unpin_below(&self, vol: VolumeOrdinal, id: SnapshotId, lba: Lba) {
+        let mut cache = self.snap_info_cache.lock();
+        for info in cache.get_mut(&vol).into_iter().flatten().filter(|info| info.id == id) {
+            info.released_below = info.released_below.max(lba);
+        }
+    }
+
     /// Bulk-rebuild the cache from the current manifest. Used at open /
     /// recovery and after batched lifecycle replay.
     pub(super) fn recompute_all_snap_infos(&self) {

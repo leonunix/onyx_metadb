@@ -61,6 +61,12 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   `apply_gate.write()` 排干所有 apply，保证采样的 `last_applied_lsn` 和 tree 状态
   对齐。**bump 必须在 drop read gate 之前**，否则 flush 可能采到"tree 含 op N + 
   checkpoint_lsn = N-1"的组合，recovery double-apply（refcount incref 非幂等）。
+- **TRIM（`Discard`）和删快照（`ReleaseSnapshot`）不停提交**（`db/commit/range_op.rs`）：只持读门，和 commit 一样
+  按 footprint 排进 L2P / refcount lane，各 shard 在自己的 lane 上算出要释放的映射。快照的 `released_below`
+  在 `complete_retained_dispatch` **之前**写进 `snap_info_cache`，之后的 commit 才不会漏减引用；写 manifest 要先放掉
+  `apply_gate`（sync cycle 持 `manifest_state` 等读者），但在放 BFG guard 之前。树模式仍走 `lifecycle_step`（写门）。
+- **带快照的卷也走 lane**：`apply_l2p_bucket_buffer` 用 `shard_snapshot_pins` 判断快照是否还持有新旧映射；只有树模式、
+  非权威 refcount 和 replay 才退回串行。
 - **dedup_index 写路径 = BFG 分槽 staging + checkpoint 排空**（`dedup/staging.rs`、
   `dedup/index.rs`）：apply 只把 mutation 合进本 commit BFG 的 staging 槽（读路径先查
   staging），sync cycle 只排空本 BFG 的槽，在私有页副本上跑 COW txn（`CuckooTxn`），新页 +

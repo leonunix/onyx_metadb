@@ -118,6 +118,45 @@ fn a_clone_gives_up_only_what_it_wrote_itself() {
     assert_counts(&db, "after the clone's writes");
 }
 
+/// One batch writes an LBA more than once, and puts back what a snapshot has.
+#[test]
+fn a_batch_counts_each_mapping_a_snapshot_has_once() {
+    let (_f, db) = Fixture::new(false, 64);
+    let vol = db.create_volume().unwrap();
+    // With a birth LSN, a mapping put back is the same one.
+    let [first, second, third, fourth] = [10, 11, 12, 13].map(|pba| value(pba, 1).with_birth_lsn(1));
+    let mut tx = db.begin();
+    for (lba, value) in (0..).zip([first, second, third, fourth]) {
+        tx.l2p_remap(vol, lba, value, None);
+    }
+    tx.commit_with_outcomes().unwrap();
+    db.take_snapshot(vol).unwrap();
+    assert!(!db.batch_uses_serial_apply(&[WalOp::L2pDelete { vol_ord: vol, lba: 0 }]));
+
+    let mut tx = db.begin();
+    // Away from the snapshot's mapping and back.
+    tx.l2p_remap(vol, 0, value(20, 2), None);
+    tx.l2p_remap(vol, 0, first, None);
+    // Back, and away again.
+    tx.delete(vol, 1);
+    tx.insert(vol, 1, second);
+    tx.l2p_remap(vol, 1, value(21, 2), None);
+    // The mapping the volume has anyway.
+    tx.l2p_remap(vol, 2, third, None);
+    tx.l2p_remap(vol, 3, value(23, 2), None);
+    tx.l2p_remap(vol, 3, value(24, 2), None);
+    tx.commit_with_outcomes().unwrap();
+    let held = [(10, 1), (11, 1), (12, 1), (13, 1)];
+    let own = [(21, 1), (24, 1)];
+    assert_eq!(stored_counts(&db), BTreeMap::from_iter(held.into_iter().chain(own)));
+    assert_counts(&db, "after the batch");
+
+    let mut freed = db.drop_snapshot(db.snapshots()[0].id).unwrap().unwrap().freed_pbas;
+    freed.sort_unstable();
+    assert_eq!(freed, [11, 13]);
+    assert_counts(&db, "after dropping the snapshot");
+}
+
 #[test]
 fn dropping_a_snapshot_frees_what_only_it_held() {
     let (_f, db) = Fixture::new(false, 64);
@@ -400,7 +439,20 @@ fn counts_match_the_mappings_through_random_operations() {
 /// once, and crashes in the middle of it.
 #[test]
 fn counts_survive_crashes_under_concurrent_operations() {
+    crashes_under_concurrent_operations(false);
+}
+
+/// Commits return before their refcounts are applied.
+#[test]
+fn counts_survive_crashes_with_refcounts_behind_the_commits() {
+    crashes_under_concurrent_operations(true);
+}
+
+fn crashes_under_concurrent_operations(rc_async: bool) {
     let (f, db) = Fixture::new(true, 256);
+    db.set_rc_freed_sink(Arc::new(|_| {}));
+    db.set_rc_async_override(Some(rc_async));
+    db.latch_rc_async_switch();
     let vol = db.create_volume().unwrap();
     let stop = AtomicBool::new(false);
     let running = || !stop.load(Ordering::Relaxed);
@@ -429,11 +481,14 @@ fn counts_survive_crashes_under_concurrent_operations() {
             }
         });
         scope.spawn(|| {
+            let mut rng = StdRng::seed_from_u64(3);
             while running() {
                 if db.snapshots().len() < 3 {
                     db.take_snapshot(vol).unwrap();
                 } else {
-                    db.drop_snapshot(db.snapshots()[1].id).unwrap().unwrap();
+                    // Only the newest can share with the head alone.
+                    let dropped = db.snapshots()[rng.gen_range(1..3)].id;
+                    db.drop_snapshot(dropped).unwrap().unwrap();
                 }
             }
         });
@@ -454,5 +509,64 @@ fn counts_survive_crashes_under_concurrent_operations() {
         stop.store(true, Ordering::Relaxed);
         checked.unwrap();
     });
+    db.flush().unwrap();
+    assert_eq!(db.rc_async_stats().commits > 0, rc_async);
     assert_counts(&db, "at the end");
+}
+
+/// Neither waits for the commits under way, nor do they for it.
+#[test]
+fn discards_and_releases_need_no_exclusive_gate() {
+    let (_f, db) = Fixture::new(false, 64);
+    let vol = db.create_volume().unwrap();
+    write(&db, vol, &[(0, 10), (1, 11), (2, 12), (3, 13)], 1);
+    let snapshot = db.take_snapshot(vol).unwrap();
+    write(&db, vol, &[(0, 20)], 2);
+    let freed = Arc::new(Mutex::new(Vec::new()));
+    {
+        let _commit = (db.drop_gate.read(), db.apply_gate.read());
+        let (db, freed) = (db.clone(), freed.clone());
+        let (done, finished) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            db.range_delete(vol, 1, 3).unwrap();
+            db.release_snapshot(snapshot, &mut |batch| {
+                freed.lock().extend(batch.into_iter().map(|(pba, _)| pba));
+                Ok(())
+            })
+            .unwrap();
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(30)).expect("waits for a gate");
+    }
+    freed.lock().sort_unstable();
+    assert_eq!(*freed.lock(), [10, 11, 12]);
+    assert_eq!(stored_counts(&db), BTreeMap::from([(13, 1), (20, 1)]));
+    assert_counts(&db, "after both");
+}
+
+#[test]
+fn a_snapshot_dropped_twice_at_once_is_released_once() {
+    for seed in 0..20 {
+        let (_f, db) = Fixture::new(false, 64);
+        let vol = db.create_volume().unwrap();
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut mappings = || -> Vec<(Lba, Pba)> {
+            (0..60).map(|_| (random_lba(&mut rng), rng.gen_range(0..BLOCKS))).collect()
+        };
+        write(&db, vol, &mappings(), 1);
+        let snapshot = db.take_snapshot(vol).unwrap();
+        write(&db, vol, &mappings(), 2);
+        let start = std::sync::Barrier::new(2);
+        let dropped: usize = std::thread::scope(|scope| {
+            let drops = [(); 2].map(|()| {
+                scope.spawn(|| {
+                    start.wait();
+                    usize::from(db.drop_snapshot(snapshot).unwrap().is_some())
+                })
+            });
+            drops.into_iter().map(|drop| drop.join().unwrap()).sum()
+        });
+        assert_eq!(dropped, 1);
+        assert_counts(&db, "after dropping it twice");
+    }
 }

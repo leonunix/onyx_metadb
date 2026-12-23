@@ -161,6 +161,7 @@ impl Db {
                         Vec::new(),
                         // clone COW-kill clone COW-kill pinners: same replay rationale — empty.
                         Vec::new(),
+                        None,
                     );
                     let _ = tx.send(result);
                 }),
@@ -371,6 +372,7 @@ impl Db {
                 Vec::new(),
                 // clone COW-kill clone COW-kill pinners: empty on replay (same rationale).
                 Vec::new(),
+                None,
             )?;
             for (idx, outcome) in result.outcomes {
                 merge_l2p_outcome(&mut outcomes, idx, outcome);

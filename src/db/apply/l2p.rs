@@ -727,80 +727,37 @@ pub(in crate::db) fn scan_l2p_range(
     Ok(acc)
 }
 
-/// For each of `captured`, does a snapshot of its volume map the LBA to the same
-/// value ([`any_snap_pins`] for many)? Reads the snapshots' trees, which are
-/// durable, without the live tree and its lock: a fold can hold that for as
-/// long as it has leaves to read, and the caller has stopped all commits.
-pub(in crate::db) fn snapshot_pins(
-    volume: &Volume,
+/// For each of `mappings`, all of L2P shard `sid`: does a snapshot of the volume
+/// map the LBA to the same value ([`any_snap_pins`] for many)? Reads the
+/// snapshots' trees, which are durable, without the live tree and its lock: a
+/// fold can hold that for as long as it has leaves to read.
+pub(in crate::db) fn shard_snapshot_pins(
     page_cache: &Arc<PageCache>,
     snap_infos: &[SnapInfo],
-    captured: &[(Lba, L2pValue)],
+    sid: usize,
+    mappings: &[(Lba, L2pValue)],
 ) -> Result<Vec<bool>> {
-    let mut pinned = vec![false; captured.len()];
+    let mut pinned = vec![false; mappings.len()];
     for snap in snap_infos {
-        let mut shard_buckets: Vec<Vec<usize>> = vec![Vec::new(); volume.shards.len()];
-        for (idx, (lba, value)) in captured.iter().enumerate() {
-            let may_pin = value.birth_lsn() <= snap.created_lsn && *lba >= snap.released_below;
-            if may_pin && !pinned[idx] {
-                shard_buckets[shard_for_key_l2p(&volume.shards, *lba)].push(idx);
-            }
+        let candidates: Vec<usize> = (0..mappings.len())
+            .filter(|&idx| {
+                let (lba, value) = &mappings[idx];
+                !pinned[idx]
+                    && value.birth_lsn() <= snap.created_lsn
+                    && *lba >= snap.released_below
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
         }
-        for (sid, bucket) in shard_buckets.iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            let root = snap.l2p_shard_roots[sid];
-            let level = crate::paged::ReadView::read_root_level(page_cache, root)?;
-            let overlay = crate::paged::ReadOverlay::default();
-            let view = crate::paged::ReadView::new(root, level, overlay, page_cache.clone());
-            let lbas: Vec<Lba> = bucket.iter().map(|&idx| captured[idx].0).collect();
-            for (&idx, found) in bucket.iter().zip(view.multi_get(&lbas)?) {
-                pinned[idx] = found == Some(captured[idx].1);
-            }
+        let root = snap.l2p_shard_roots[sid];
+        let view = crate::paged::ReadView::of_durable_root(root, page_cache)?;
+        let lbas: Vec<Lba> = candidates.iter().map(|&idx| mappings[idx].0).collect();
+        for (&idx, found) in candidates.iter().zip(view.multi_get(&lbas)?) {
+            pinned[idx] = found == Some(mappings[idx].1);
         }
     }
     Ok(pinned)
-}
-
-/// Stage one live `Discard` of `captured` into BFG `bfg`: a tombstone per LBA
-/// in the L2P buffer and, when rc is authoritative, a decref for each value
-/// that is not `pinned` by a snapshot, as [`apply_l2p_range_delete`] does.
-///
-/// The trees are not touched. A cycle that is still folding or has not yet
-/// sampled an older BFG captures whatever is in the trees, so a delete made
-/// there directly could reach that BFG's manifest without its decrefs, which
-/// belong to `bfg`; a crash after it would leak every freed block. Tombstone
-/// and decref in the same slot are published by the same manifest.
-pub(in crate::db) fn stage_l2p_range_delete(
-    volume: &Volume,
-    refcount_shards: &[Shard],
-    lsn: Lsn,
-    bfg: crate::types::Bfg,
-    captured: &[(Lba, L2pValue)],
-    pinned: &[bool],
-    rc_authoritative: bool,
-) -> Result<FreedMappings> {
-    let mut freed = FreedMappings::new();
-    let mut shard_buckets: Vec<Vec<(Lba, Option<L2pValue>)>> =
-        vec![Vec::new(); volume.shards.len()];
-    for &(lba, _) in captured {
-        shard_buckets[shard_for_key_l2p(&volume.shards, lba)].push((lba, None));
-    }
-    for (shard, tombstones) in volume.shards.iter().zip(&shard_buckets) {
-        if !tombstones.is_empty() {
-            shard.l2p_buffer.apply_batch_at_bfg(bfg, tombstones, lsn);
-        }
-    }
-    if rc_authoritative {
-        for (&(_, value), &pinned) in captured.iter().zip(pinned) {
-            if !pinned {
-                let pba = stage_delete_decref(refcount_shards, bfg, value, lsn)?;
-                freed.extend(pba.map(|pba| (pba, value)));
-            }
-        }
-    }
-    Ok(freed)
 }
 
 /// Apply one [`LifecycleOp::Discard`] straight to the trees (replay, or a Db

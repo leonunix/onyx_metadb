@@ -88,34 +88,39 @@ impl Db {
         };
         let mut staged = 0;
         self.for_each_chunk(snapshot.released_below, Lba::MAX, next_mapped, |start, end| {
-            // Ungated pass: reads the pages the gated one needs.
-            self.mappings_only_in_snapshot(&volume, id, start..end)?;
+            // Reads the pages the step needs before that keeps anyone waiting.
+            staged += self.mappings_only_in_snapshot(&volume, id, start..end)?.len();
+            let op = LifecycleOp::ReleaseSnapshot { id, start, end };
+            let due = || {
+                refuse_if_cloned()?;
+                let manifest = &self.manifest_state.lock().manifest;
+                Ok(manifest.find_snapshot(id).is_some_and(|s| s.released_below < end))
+            };
+            let mut times = StepTimes::default();
             let mut freed = FreedMappings::new();
-            let done = self.lifecycle_step(
-                &mut StepTimes::default(),
-                || {
-                    refuse_if_cloned()?;
-                    let released_below = self
-                        .manifest_state
-                        .lock()
-                        .manifest
-                        .find_snapshot(id)
-                        .map_or(Lba::MAX, |s| s.released_below);
-                    if released_below >= end {
-                        return Ok(None);
-                    }
-                    let released = self.mappings_only_in_snapshot(&volume, id, start..end)?;
-                    Ok(Some((LifecycleOp::ReleaseSnapshot { id, start, end }, released)))
-                },
-                |lsn, bfg, released| {
-                    staged += released.len();
-                    stage_snapshot_release(&self.refcount_shards, bfg, lsn, released, &mut freed)?;
-                    let manifest = &mut self.manifest_state.lock().manifest;
-                    manifest.release_snapshot_below(id, end)?;
-                    self.recompute_snap_info(manifest, volume.ord);
-                    Ok(())
-                },
-            )?;
+            let done = if self.l2p_buffer_enabled {
+                let _one_at_a_time = self.snapshot_release_lock.lock();
+                self.laned_range_op(&mut times, volume.ord, start..end, op, due, &mut freed)?
+            } else {
+                self.lifecycle_step(
+                    &mut times,
+                    || {
+                        if !due()? {
+                            return Ok(None);
+                        }
+                        let released = self.mappings_only_in_snapshot(&volume, id, start..end)?;
+                        Ok(Some((op, released)))
+                    },
+                    |lsn, bfg, released| {
+                        let shards = &self.refcount_shards;
+                        stage_snapshot_release(shards, bfg, lsn, released, &mut freed)?;
+                        let manifest = &mut self.manifest_state.lock().manifest;
+                        manifest.release_snapshot_below(id, end)?;
+                        self.recompute_snap_info(manifest, volume.ord);
+                        Ok(())
+                    },
+                )?
+            };
             on_freed(freed)?;
             if staged > MAX_STAGED_DECREFS {
                 staged = 0;
@@ -150,43 +155,61 @@ pub(in crate::db) fn mappings_only_in_snapshot(
     range: &Range<Lba>,
     buffered: impl Fn(usize) -> HashMap<Lba, Option<L2pValue>>,
 ) -> Result<Vec<L2pValue>> {
-    let snapshot = snapshots
-        .iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| MetaDbError::Corruption(format!("release of unknown snapshot {id}")))?;
     let pins = SnapInfo::of_volume(snapshots, volume.ord, volume.source_snapshot());
     let mut only_here = Vec::new();
     for (sid, shard) in volume.shards.iter().enumerate() {
         // Before the view, so an entry that folds meanwhile is in one of them.
         let buffered = buffered(sid);
         let (head, _active_read) = acquire_l2p_read_view(shard);
-        let mut others = vec![PinView { view: head, from: 0 }];
-        for pin in pins.iter().filter(|pin| pin.id != id) {
-            others.push(PinView {
-                view: Arc::new(ReadView::of_durable_root(pin.l2p_shard_roots[sid], page_cache)?),
-                from: pin.released_below,
-            });
-        }
-        let view = ReadView::of_durable_root(snapshot.l2p_shard_roots[sid], page_cache)?;
-        view.for_each_not_in(range, &others, |lba, value| {
-            if !buffered.contains_key(&lba) && rc_counts(&value) {
-                only_here.push(value);
-            }
-            Ok(())
-        })?;
-        // Where the buffer holds the head's mapping, its tree does not count.
-        'buffered: for (&lba, current) in &buffered {
-            let Some(value) = view.get(lba)? else { continue };
-            if *current == Some(value) || !rc_counts(&value) {
-                continue;
-            }
-            for snapshot in &others[1..] {
-                if snapshot.maps(lba, &value)? {
-                    continue 'buffered;
-                }
-            }
+        let of_shard =
+            shard_mappings_only_in_snapshot(&pins, id, sid, page_cache, range, head, &buffered)?;
+        only_here.extend(of_shard);
+    }
+    Ok(only_here)
+}
+
+/// [`mappings_only_in_snapshot`] for L2P shard `sid`, whose tree is `head`.
+pub(in crate::db) fn shard_mappings_only_in_snapshot(
+    pins: &[SnapInfo],
+    id: SnapshotId,
+    sid: usize,
+    page_cache: &Arc<PageCache>,
+    range: &Range<Lba>,
+    head: Arc<ReadView>,
+    buffered: &HashMap<Lba, Option<L2pValue>>,
+) -> Result<Vec<L2pValue>> {
+    let view_of = |pin: &SnapInfo| ReadView::of_durable_root(pin.l2p_shard_roots[sid], page_cache);
+    let snapshot = pins
+        .iter()
+        .find(|pin| pin.id == id)
+        .ok_or_else(|| MetaDbError::Corruption(format!("release of unknown snapshot {id}")))?;
+    let mut others = vec![PinView { view: head, from: 0 }];
+    for pin in pins.iter().filter(|pin| pin.id != id) {
+        others.push(PinView {
+            view: Arc::new(view_of(pin)?),
+            from: pin.released_below,
+        });
+    }
+    let view = view_of(snapshot)?;
+    let mut only_here = Vec::new();
+    view.for_each_not_in(range, &others, |lba, value| {
+        if !buffered.contains_key(&lba) && rc_counts(&value) {
             only_here.push(value);
         }
+        Ok(())
+    })?;
+    // Where the buffer holds the head's mapping, its tree does not count.
+    'buffered: for (&lba, current) in buffered {
+        let Some(value) = view.get(lba)? else { continue };
+        if *current == Some(value) || !rc_counts(&value) {
+            continue;
+        }
+        for snapshot in &others[1..] {
+            if snapshot.maps(lba, &value)? {
+                continue 'buffered;
+            }
+        }
+        only_here.push(value);
     }
     Ok(only_here)
 }
