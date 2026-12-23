@@ -47,7 +47,7 @@ pub struct ReadOverlay {
 
 impl Default for ReadOverlay {
     fn default() -> Self {
-        Self::from_shards(Self::empty_shards())
+        Self::empty_shared()
     }
 }
 
