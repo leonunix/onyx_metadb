@@ -650,6 +650,9 @@ impl Db {
             &dedup_lock,
             &dedup_slots,
             self.bfg.slot_max_lsn(bfg),
+            self.ckpt_pool
+                .as_ref()
+                .filter(|_| crate::ckpt_pool::checkpoint_pool_enabled()),
         );
         let dedup_drain_elapsed = dedup_drain_started.elapsed();
         trace.dedup_drain_us = micros(dedup_drain_elapsed);

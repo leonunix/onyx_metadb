@@ -20,8 +20,14 @@ fn begin_grow(idx: &DedupIndex, buckets: u64, s1: u64, s2: u64) -> Result<()> {
 /// Drain `bfg`'s slot the way the sync cycle does: prepare, write the fresh
 /// pages, "publish", install, free what was superseded.
 fn checkpoint(idx: &DedupIndex, bfg: Bfg) -> usize {
+    checkpoint_on(idx, bfg, None)
+}
+
+fn checkpoint_on(idx: &DedupIndex, bfg: Bfg, pool: Option<&CheckpointPool>) -> usize {
     let guard = idx.ckpt_lock();
-    let ckpt = idx.prepare_checkpoint(&guard, &[slot_of(bfg)], 1).unwrap();
+    let ckpt = idx
+        .prepare_checkpoint(&guard, &[slot_of(bfg)], 1, pool)
+        .unwrap();
     let n = ckpt.drained_entries();
     let mut sealed = Vec::new();
     ckpt.append_sealed_pages(&mut sealed);
@@ -530,6 +536,39 @@ fn checkpoint_drains_only_its_slot() {
     assert_eq!(idx.recount().unwrap(), 2);
 }
 
+/// The checkpoint reads its table pages on the pool or on the calling thread;
+/// both end with the same table.
+#[test]
+fn a_pooled_checkpoint_equals_a_serial_one() {
+    let table = |pool: Option<&CheckpointPool>| {
+        let dir = TempDir::new().unwrap();
+        let page_store = Arc::new(PageStore::create(dir.path().join("pages")).unwrap());
+        let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
+        let idx = DedupIndex::create(page_store, page_cache, 2048, 16, 1, 2, 4).unwrap();
+        let hash = |i: u64| -> Hash8 { i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes() };
+        for i in 0..3000u64 {
+            idx.stage_put(1, hash(i), dv(i as u8), 100 + i).unwrap();
+        }
+        assert_eq!(checkpoint_on(&idx, 1, pool), 3000);
+        for i in 0..3000u64 {
+            if i % 3 == 0 {
+                idx.stage_delete(2, &hash(i), 5000 + i).unwrap();
+            } else if i % 3 == 1 {
+                idx.stage_put(2, hash(i), dv(i as u8 ^ 0xff), 5000 + i)
+                    .unwrap();
+            }
+        }
+        checkpoint_on(&idx, 2, pool);
+        let mut got = idx.iter().unwrap();
+        got.sort_by_key(|(hash, _)| *hash);
+        got
+    };
+    let serial = table(None);
+    let pool = CheckpointPool::new(4).expect("pool builds in tests");
+    assert_eq!(serial.len(), 2000);
+    assert_eq!(table(Some(&pool)), serial);
+}
+
 #[test]
 fn staged_iter_includes_undrained_entries() {
     let (_d, idx) = make_index();
@@ -555,7 +594,7 @@ fn checkpoint_never_rewrites_a_published_page() {
         idx.stage_put(2, h(i), dv(i.wrapping_add(1)), 200 + i as u64).unwrap();
     }
     let guard = idx.ckpt_lock();
-    let ckpt = idx.prepare_checkpoint(&guard, &[slot_of(2)], 2).unwrap();
+    let ckpt = idx.prepare_checkpoint(&guard, &[slot_of(2)], 2, None).unwrap();
     let mut sealed = Vec::new();
     ckpt.append_sealed_pages(&mut sealed);
     assert!(!sealed.is_empty());
@@ -583,7 +622,7 @@ fn unpublished_checkpoint_leaves_the_durable_table_unchanged() {
         idx.stage_put(2, h(2), dv(2), 200).unwrap();
         idx.stage_delete(2, &h(1), 201).unwrap();
         let guard = idx.ckpt_lock();
-        let ckpt = idx.prepare_checkpoint(&guard, &[slot_of(2)], 2).unwrap();
+        let ckpt = idx.prepare_checkpoint(&guard, &[slot_of(2)], 2, None).unwrap();
         let mut sealed = Vec::new();
         ckpt.append_sealed_pages(&mut sealed);
         idx.page_store.write_sealed_page_runs(sealed).unwrap();

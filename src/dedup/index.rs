@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::cache::PageCache;
+use crate::ckpt_pool::CheckpointPool;
 use crate::dedup_types::{DedupValue, Hash8};
 use crate::error::{MetaDbError, Result};
 use crate::metrics::DedupPutStageTimings;
@@ -510,6 +511,7 @@ impl DedupIndex {
         _guard: &CkptGuard<'_>,
         slots: &[usize],
         generation: Lsn,
+        pool: Option<&CheckpointPool>,
     ) -> Result<DedupCheckpoint> {
         // Apply in LSN order: deterministic, and on a saturated table the
         // earlier promotes win the free slots, as they did when applied.
@@ -522,13 +524,14 @@ impl DedupIndex {
 
         let mut new_txn = new.txn();
         let mut old_txn = old.as_ref().map(|old| old.txn());
-        new_txn.prefetch(drained.iter().map(|(hash, _)| *hash))?;
+        new_txn.prefetch(drained.iter().map(|(hash, _)| *hash), pool)?;
         if let Some(txn) = old_txn.as_mut() {
             txn.prefetch(
                 drained
                     .iter()
                     .filter(|(_, m)| matches!(m, StagedMutation::Delete { .. }))
                     .map(|(hash, _)| *hash),
+                pool,
             )?;
         }
         // Deletes first: they free slots the puts may need.
@@ -1064,7 +1067,7 @@ impl DedupIndex {
         let mut txn = new.txn();
         for _ in 0..max_pages {
             let entries = old.page_entries(pi)?;
-            txn.prefetch(entries.iter().map(|(hash, _)| *hash))?;
+            txn.prefetch(entries.iter().map(|(hash, _)| *hash), None)?;
             for (hash, value) in entries {
                 match txn.put_if_absent(hash, value)? {
                     PutIfAbsentOutcome::Inserted => acc.inserted += 1,

@@ -61,6 +61,7 @@ use parking_lot::Mutex;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::cache::PageCache;
+use crate::ckpt_pool::CheckpointPool;
 use crate::dedup_types::{DEDUP_VALUE_SIZE, DedupValue, HASH_SIZE, Hash8};
 use crate::error::{MetaDbError, Result};
 #[cfg(test)]
@@ -232,6 +233,10 @@ impl TableCheckpoint {
     }
 }
 
+/// Pages one [`CuckooTxn::prefetch`] batch reads: 4 MiB, one device request of
+/// onyx's metadata volume. Tiny in tests, so that their tables span several.
+const PREFETCH_BATCH_PAGES: usize = if cfg!(test) { 4 } else { 1024 };
+
 /// Private working copy of one data page inside a txn.
 struct TxnPage {
     old_pid: PageId,
@@ -257,9 +262,17 @@ impl<'a> CuckooTxn<'a> {
         }
     }
 
-    /// Load every candidate page of `hashes` in one cache batch so the
-    /// mutations below do not fault pages in one at a time.
-    pub(crate) fn prefetch(&mut self, hashes: impl Iterator<Item = Hash8>) -> Result<()> {
+    /// Load every candidate page of `hashes` in batches so the mutations below
+    /// do not fault pages in one at a time. With a `pool` the batches are read
+    /// side by side: the pages are scattered over the whole table and mostly
+    /// cold, and one batch after the other left the disks idle (onyx mixed load
+    /// 2026-12-23: 95 % of the checkpoint's dedup step was this wait, 4 of
+    /// every 10 s of a checkpoint).
+    pub(crate) fn prefetch(
+        &mut self,
+        hashes: impl Iterator<Item = Hash8>,
+        pool: Option<&CheckpointPool>,
+    ) -> Result<()> {
         let mut want: Vec<usize> = Vec::new();
         for hash in hashes {
             let (b1, b2) = self.table.candidate_buckets(&hash);
@@ -277,23 +290,40 @@ impl<'a> CuckooTxn<'a> {
         };
         let existing: Vec<(usize, PageId)> =
             resolved.iter().copied().filter(|&(_, pid)| pid != 0).collect();
-        for chunk in existing.chunks(4096) {
+        let page_cache = &self.table.page_cache;
+        let load = |chunk: &[(usize, PageId)]| -> Result<Vec<(usize, TxnPage)>> {
             let pids: Vec<PageId> = chunk.iter().map(|&(_, pid)| pid).collect();
-            let pages = self.table.page_cache.get_many(&pids)?;
-            for (&(idx, pid), page) in chunk.iter().zip(pages) {
-                let page = (*page).clone();
-                let bitmap = read_bitmap(&page);
-                self.pages.insert(
-                    idx,
-                    TxnPage {
-                        old_pid: pid,
+            let pages = page_cache.get_many(&pids)?;
+            Ok(chunk
+                .iter()
+                .zip(pages)
+                .map(|(&(idx, old_pid), page)| {
+                    let page = (*page).clone();
+                    let bitmap = read_bitmap(&page);
+                    let page = TxnPage {
+                        old_pid,
                         page,
                         bitmap,
                         dirty: false,
-                    },
-                );
-            }
-        }
+                    };
+                    (idx, page)
+                })
+                .collect())
+        };
+        let loaded: Vec<Vec<(usize, TxnPage)>> = match pool {
+            Some(pool) if existing.len() > PREFETCH_BATCH_PAGES => pool.install(|| {
+                use rayon::prelude::*;
+                existing
+                    .par_chunks(PREFETCH_BATCH_PAGES)
+                    .map(load)
+                    .collect::<Result<_>>()
+            })?,
+            _ => existing
+                .chunks(PREFETCH_BATCH_PAGES)
+                .map(load)
+                .collect::<Result<_>>()?,
+        };
+        self.pages.extend(loaded.into_iter().flatten());
         for (idx, pid) in resolved {
             if pid == 0 {
                 self.pages.entry(idx).or_insert_with(|| TxnPage {
@@ -951,7 +981,7 @@ impl CuckooHash {
         _timings: &mut DedupPutStageTimings,
     ) -> Result<Vec<Hash8>> {
         self.eager(lsn, |txn| {
-            txn.prefetch(entries.iter().map(|e| e.hash))?;
+            txn.prefetch(entries.iter().map(|e| e.hash), None)?;
             let mut last: HashMap<Hash8, DedupValue> = HashMap::new();
             let mut order = Vec::new();
             for entry in entries {
@@ -998,7 +1028,7 @@ impl CuckooHash {
         lsn: Lsn,
     ) -> Result<MigratePageStats> {
         self.eager(lsn, |txn| {
-            txn.prefetch(entries.iter().map(|e| e.hash))?;
+            txn.prefetch(entries.iter().map(|e| e.hash), None)?;
             let mut stats = MigratePageStats::default();
             for entry in entries {
                 match txn.put_if_absent(entry.hash, entry.value)? {
