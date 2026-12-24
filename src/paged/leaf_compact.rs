@@ -1420,6 +1420,37 @@ pub(crate) fn payload_decode_at_checked(
             "compact leaf slot {slot} out of range"
         )));
     }
+    check_version(payload)?;
+    if !payload_bit_set(payload, slot) {
+        return Ok(None);
+    }
+    let (unit_idx, entry) = read_entry_checked(payload, slot, checked_unit_count(payload)?)?;
+    Ok(Some(compose(&read_unit(payload, unit_idx), &entry)))
+}
+
+/// One value for each unit that a set slot refers to, however many slots do:
+/// for a walk that asks which blocks are in use, not which LBA maps where.
+pub(crate) fn payload_for_each_unit(
+    payload: &[u8],
+    mut f: impl FnMut([u8; LEAF_VALUE_SIZE]) -> Result<()>,
+) -> Result<()> {
+    const { assert!(MAX_UNITS_PER_LEAF <= u128::BITS as usize) };
+    check_version(payload)?;
+    let unit_count = checked_unit_count(payload)?;
+    let mut seen = 0u128;
+    for slot in (0..LEAF_ENTRY_COUNT).filter(|&slot| payload_bit_set(payload, slot)) {
+        // An entry starts with its unit index.
+        if seen.checked_shr(payload[entry_offset(slot)].into()).unwrap_or(0) & 1 == 1 {
+            continue;
+        }
+        let (unit_idx, entry) = read_entry_checked(payload, slot, unit_count)?;
+        seen |= 1 << unit_idx;
+        f(compose(&read_unit(payload, unit_idx), &entry))?;
+    }
+    Ok(())
+}
+
+fn check_version(payload: &[u8]) -> Result<()> {
     if payload.len() < COMPACT_UNIT_DICT_OFFSET {
         return Err(MetaDbError::Corruption(format!(
             "compact leaf payload too short: {}",
@@ -1432,9 +1463,10 @@ pub(crate) fn payload_decode_at_checked(
             "compact leaf version {version} != {COMPACT_VERSION}"
         )));
     }
-    if !payload_bit_set(payload, slot) {
-        return Ok(None);
-    }
+    Ok(())
+}
+
+fn checked_unit_count(payload: &[u8]) -> Result<usize> {
     let unit_count = read_unit_count(payload) as usize;
     let cap = max_units_per_payload(payload.len()).min(MAX_UNITS_PER_LEAF);
     if unit_count > cap {
@@ -1442,15 +1474,21 @@ pub(crate) fn payload_decode_at_checked(
             "compact leaf unit_count {unit_count} exceeds payload capacity {cap}"
         )));
     }
+    Ok(unit_count)
+}
+
+fn read_entry_checked(
+    payload: &[u8],
+    slot: usize,
+    unit_count: usize,
+) -> Result<(usize, EntryDelta)> {
     let (unit_idx, entry) = read_entry(payload, slot);
     if unit_idx as usize >= unit_count {
         return Err(MetaDbError::Corruption(format!(
-            "compact leaf slot {slot} references unit {} but dict has {unit_count}",
-            unit_idx
+            "compact leaf slot {slot} references unit {unit_idx} but dict has {unit_count}"
         )));
     }
-    let unit = read_unit(payload, unit_idx as usize);
-    Ok(Some(compose(&unit, &entry)))
+    Ok((unit_idx as usize, entry))
 }
 
 // =====================================================================

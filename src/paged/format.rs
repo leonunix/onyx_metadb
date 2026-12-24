@@ -326,6 +326,12 @@ pub fn leaf_value_at(page: &Page, i: usize) -> Result<Option<L2pValue>> {
     leaf_compact::payload_decode_at_checked(page.payload(), i).map(|v| v.map(L2pValue))
 }
 
+/// Visit one value for each unit the leaf maps, see
+/// [`leaf_compact::payload_for_each_unit`].
+pub fn leaf_for_each_unit(page: &Page, mut f: impl FnMut(L2pValue) -> Result<()>) -> Result<()> {
+    leaf_compact::payload_for_each_unit(page.payload(), |v| f(L2pValue(v)))
+}
+
 /// Zero the per-slot entry record at slot `i`. Does not touch the
 /// bitmap or the unit dictionary. Called from `leaf_clear` so a CRC
 /// over the page doesn't capture stale entry bytes.

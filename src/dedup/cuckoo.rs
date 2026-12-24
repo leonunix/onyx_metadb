@@ -1125,7 +1125,7 @@ impl CuckooHash {
     /// are held across the read, as [`Self::load_data_page_for_read`] does for
     /// one page: the batch covers distinct locks, taken in ascending order, and
     /// nothing else ever holds two of them.
-    fn visit_batch(
+    pub(crate) fn visit_batch(
         &self,
         batch: usize,
         visit: &mut impl FnMut(Hash8, DedupValue) -> Result<()>,

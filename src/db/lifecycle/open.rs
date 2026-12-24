@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::snapshot_release::{mappings_only_in_snapshot, stage_snapshot_release};
 use super::*;
 use crate::lifecycle_log::{JournalDevice, LifecycleWriter, RingJournal};
+use crate::page_set::PageSet;
 use crate::page_store::PageDevice;
 
 /// Selects the physical backing for a `Db`'s persistent metadata. The
@@ -24,6 +25,9 @@ enum MetaBacking {
 
 /// Threads of the index-page warmup at open, at most one per L2P shard.
 const WARMUP_THREADS: usize = 16;
+
+/// Threads that list the pages of the refcount shards at open.
+const PROTECT_THREADS: usize = 16;
 
 impl MetaBacking {
     fn is_device(&self) -> bool {
@@ -253,7 +257,7 @@ impl Db {
                 )?)
             }
             MetaBacking::Device { journal_device, .. } => {
-                LifecycleWriter::Ring(RingJournal::open(journal_device.clone(), 0, 1)?)
+                LifecycleWriter::Ring(RingJournal::open(journal_device.clone(), 0, 0, 1)?)
             }
         }));
 
@@ -771,19 +775,19 @@ impl Db {
         // Must run BEFORE lifecycle replay, which allocates pages (`cow_for_write`
         // during L2pPut apply).
         if backing.is_device() {
-            let mut protected_pages: HashSet<PageId> =
-                crate::manifest::catalog_chain_pids_all_slots(&page_store)
-                    .into_iter()
-                    .collect();
-            for &meta_pid in manifest.refcount_shard_roots.iter() {
-                if meta_pid == crate::types::NULL_PAGE {
-                    continue;
+            let protected_pages = Mutex::new(PageSet::default());
+            let protect = |pids: Vec<PageId>| protected_pages.lock().extend(pids);
+            protect(crate::manifest::catalog_chain_pids_all_slots(&page_store));
+            let rc_roots = &manifest.refcount_shard_roots;
+            crate::par::for_each_index(PROTECT_THREADS, rc_roots.len(), |shard| {
+                if rc_roots[shard] != crate::types::NULL_PAGE {
+                    protect(crate::refcount::PagedRefcountArray::referenced_page_ids(
+                        &page_store,
+                        rc_roots[shard],
+                    )?);
                 }
-                protected_pages.extend(crate::refcount::PagedRefcountArray::referenced_page_ids(
-                    &page_store,
-                    meta_pid,
-                )?);
-            }
+                Ok(())
+            })?;
             // v27: protect every page each shard's un-condensed delta-run segment
             // directory occupies + references (framing + segment data pages) so
             // the device free-list rebuild never reissues a live segment page.
@@ -791,13 +795,11 @@ impl Db {
                 if head == crate::types::NULL_PAGE {
                     continue;
                 }
-                protected_pages.extend(crate::refcount::segment_dir::collect_live_pages(
-                    &page_store,
-                    head,
-                )?);
+                protect(crate::refcount::segment_dir::collect_live_pages(&page_store, head)?);
             }
-            protected_pages.extend(dedup_index.referenced_page_ids());
-            let protected_max = protected_pages.iter().copied().max().unwrap_or(0);
+            protect(dedup_index.referenced_page_ids());
+            let protected_pages = protected_pages.into_inner();
+            let protected_max = protected_pages.iter().last().unwrap_or(0);
             let frontier = manifest
                 .page_high_water
                 .max(protected_max.saturating_add(1));
@@ -821,7 +823,7 @@ impl Db {
                 free_list.extend(scanned);
                 free_list.sort_unstable();
                 free_list.dedup();
-                free_list.retain(|pid| !protected_pages.contains(pid));
+                free_list.retain(|&pid| !protected_pages.contains(pid));
                 let free_list_len = free_list.len();
                 page_store.install_free_list(frontier, free_list);
                 tracing::info!(
@@ -910,7 +912,8 @@ impl Db {
         // durable_seq, not just their min (`checkpoint_lsn`, the replay floor).
         // Captured before the post-replay refresh below rewrites them.
         let durable_frontier = manifest.max_durable_seq();
-        let mut lifecycle_max_seq = manifest.lifecycle_replay_seq;
+        let lifecycle_durable_seq = manifest.lifecycle_replay_seq;
+        let mut lifecycle_max_seq = lifecycle_durable_seq;
         let mut lifecycle_replayed_anything = false;
         // File: replay only when the segment directory exists (a fresh DB opened
         // with no lifecycle ops yet has none). Device: the journal ring always
@@ -978,6 +981,7 @@ impl Db {
                     LifecycleWriter::Ring(RingJournal::open(
                         journal_device.clone(),
                         manifest.journal_ring_head,
+                        lifecycle_durable_seq,
                         next_seq,
                     )?)
                 }
@@ -1503,7 +1507,7 @@ fn load_persisted_free_list(
     free_list_head: PageId,
     page_high_water: u64,
     frontier: u64,
-    protected_pages: &HashSet<PageId>,
+    protected_pages: &PageSet,
 ) -> Result<Vec<PageId>> {
     let bitmap = crate::manifest::catalog::read_free_list_run(page_store, free_list_head)?;
     let mut free: Vec<PageId> =
@@ -1514,7 +1518,7 @@ fn load_persisted_free_list(
     }
     // Reconcile: an owned page must never be reusable even if an older bitmap
     // still carries its bit.
-    free.retain(|pid| *pid < frontier && !protected_pages.contains(pid));
+    free.retain(|&pid| pid < frontier && !protected_pages.contains(pid));
     Ok(free)
 }
 

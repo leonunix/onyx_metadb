@@ -699,10 +699,12 @@ impl Db {
         Ok(())
     }
 
-    /// Every L2P value the database still holds, whether a volume reaches it or
-    /// only a snapshot does, for the walk that decides a restart: onyx rebuilds
-    /// its allocator from it, so a value left out is a block handed out twice.
+    /// Every unit the database still maps, whether a volume reaches it or only a
+    /// snapshot does, for the walk that decides a restart: onyx rebuilds its
+    /// allocator from it, so a unit left out is a block handed out twice.
     ///
+    /// A leaf names each of its units once, with the value of one of the LBAs
+    /// that map to it: with 8 LBAs to a unit the rest is most of the work.
     /// `f` is called from up to `threads` threads, in no order, and may see
     /// values that are stale by the time it runs (a buffered overwrite and the
     /// folded mapping it replaces are both reported): a superset, never less.
@@ -728,7 +730,9 @@ impl Db {
         let walk = |view: &crate::paged::ReadView, from: Lba| {
             let parents = view.leaf_parents(from)?;
             crate::par::for_each_index(threads, parents.len(), |i| {
-                view.visit_leaf_parent(parents[i], |pid| seen.insert(pid), &f)
+                view.visit_leaf_parent(parents[i], |pid| seen.insert(pid), |leaf| {
+                    crate::paged::format::leaf_for_each_unit(leaf, &f)
+                })
             })
         };
         for volume in self.volumes.read().values().cloned().collect::<Vec<_>>() {

@@ -27,7 +27,6 @@ impl PageSet {
         self.len == 0
     }
 
-    #[cfg(test)]
     pub(crate) fn contains(&self, pid: PageId) -> bool {
         let (chunk, word, mask) = locate(pid);
         matches!(self.chunks.get(chunk), Some(Some(words)) if words[word] & mask != 0)

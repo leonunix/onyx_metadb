@@ -85,6 +85,19 @@ fn l0_capacity_for(cuckoo_bucket_count: u64) -> usize {
     (cuckoo_bucket_count as usize).saturating_mul(ENTRIES_PER_BUCKET)
 }
 
+/// Put the fingerprint of every entry of `table` into `sketch`.
+fn add_table_to_l0(sketch: &FpSketch, table: &CuckooHash, threads: usize) -> Result<()> {
+    crate::par::for_each_index(threads, table.walk_batches(), |batch| {
+        let mut fps = Vec::new();
+        table.visit_batch(batch, &mut |hash, _| {
+            fps.push(fp_of(&hash));
+            Ok(())
+        })?;
+        sketch.insert_many(&fps);
+        Ok(())
+    })
+}
+
 /// The swappable core of the dedup index: the L0 fingerprint filter plus the
 /// active cuckoo table (`new`) and, during an online modulus resize, the OLD
 /// (frozen) table being drained into it. Guarded by a single `RwLock` so a
@@ -297,13 +310,8 @@ impl DedupIndex {
 
     fn rebuild_l0_from_l3(&self) -> Result<()> {
         let (sketch, new, old) = self.snapshot();
-        let insert = |hash: Hash8, _value| {
-            sketch.insert(fp_of(&hash));
-            Ok(())
-        };
-        new.for_each_parallel(OPEN_WALK_THREADS, insert)?;
-        if let Some(old) = &old {
-            old.for_each_parallel(OPEN_WALK_THREADS, insert)?;
+        for table in std::iter::once(&new).chain(&old) {
+            add_table_to_l0(&sketch, table, OPEN_WALK_THREADS)?;
         }
         Ok(())
     }
@@ -1001,14 +1009,8 @@ impl DedupIndex {
             return Ok(()); // resize already finished (or never started)
         };
         let sketch = FpSketch::with_capacity(l0_capacity_for(new.bucket_count()));
-        old.for_each(|hash, _| {
-            sketch.insert(fp_of(&hash));
-            Ok(())
-        })?;
-        new.for_each(|hash, _| {
-            sketch.insert(fp_of(&hash));
-            Ok(())
-        })?;
+        add_table_to_l0(&sketch, &old, 1)?;
+        add_table_to_l0(&sketch, &new, 1)?;
         for (hash, m) in self.staging.snapshot_all() {
             if let StagedMutation::Put { .. } = m {
                 sketch.insert(fp_of(&hash));

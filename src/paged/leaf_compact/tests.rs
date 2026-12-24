@@ -256,6 +256,46 @@ fn randomized_round_trip() {
     }
 }
 
+/// Each unit in use is visited once, with a value one of its slots has; a unit
+/// left in the dictionary without a slot is not.
+#[test]
+fn each_unit_a_slot_refers_to_is_visited_once() {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+    for units in [1, 2, 17, 128] {
+        let (mut bm, mut vals) = empty_leaf_input();
+        for slot in 0..LEAF_ENTRY_COUNT {
+            if units == 128 || rng.r#gen::<bool>() {
+                let pba = 100 * (slot % units) as u64;
+                set(&mut bm, &mut vals, slot, bv(pba, 1, 500, 4096 * 8, 8, slot as u16, 1, 0, 0));
+            }
+        }
+        let mut payload = fresh_payload();
+        let encoded = encode(&bm, &vals);
+        payload[..encoded.len()].copy_from_slice(&encoded);
+        for dead in [None, Some(0), Some(units - 1)] {
+            for slot in (0..LEAF_ENTRY_COUNT).filter(|slot| Some(slot % units) == dead) {
+                payload[slot / 8] &= !(1 << (slot % 8));
+            }
+            let mapped: Vec<_> = (0..LEAF_ENTRY_COUNT)
+                .filter_map(|slot| payload_decode_at_checked(&payload, slot).unwrap())
+                .collect();
+            let mut visited = Vec::new();
+            payload_for_each_unit(&payload, |value| {
+                assert!(mapped.contains(&value));
+                visited.push(value[..8].to_vec());
+                Ok(())
+            })
+            .unwrap();
+            let mut want: Vec<_> = mapped.iter().map(|value| value[..8].to_vec()).collect();
+            want.sort();
+            want.dedup();
+            visited.sort();
+            assert_eq!(visited, want, "{units} units, {dead:?} without a slot");
+        }
+    }
+}
+
 // ----- page-level primitive tests -------------------------------
 
 fn fresh_payload() -> Vec<u8> {
@@ -477,7 +517,16 @@ fn checked_decode_rejects_out_of_range_unit_count() {
     write_unit_count(&mut p, too_many_units);
     let err = payload_decode_at_checked(&p, 7).unwrap_err();
     assert!(err.to_string().contains("unit_count"));
+    assert!(payload_for_each_unit(&p, |_| Ok(())).is_err());
     assert!(compact_in_place(&mut p).is_err());
+
+    // An entry that names a unit the dictionary does not have.
+    write_unit_count(&mut p, 1);
+    payload_for_each_unit(&p, |_| Ok(())).unwrap();
+    for beyond in [1, 127, 128, 255] {
+        p[entry_offset(7)] = beyond;
+        assert!(payload_for_each_unit(&p, |_| Ok(())).is_err());
+    }
 }
 
 #[test]

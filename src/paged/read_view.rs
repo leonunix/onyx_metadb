@@ -501,15 +501,15 @@ impl ReadView {
         Ok(nodes.into_iter().map(|(_, pid)| pid).collect())
     }
 
-    /// Visit every value under one [`Self::leaf_parents`] entry, except those
-    /// under pages `wanted` rejects (asked once per page). The up to 256 leaves
-    /// are read as one batch, so a scan's queue depth does not depend on its
-    /// thread count.
+    /// Visit every leaf under one [`Self::leaf_parents`] entry, except those
+    /// `wanted` rejects (asked once per page, `pid` included). The up to 256
+    /// leaves are read as one batch, so a scan's queue depth does not depend on
+    /// its thread count; they do not push the ones in use out of the cache.
     pub(crate) fn visit_leaf_parent(
         &self,
         pid: PageId,
         wanted: impl Fn(PageId) -> bool,
-        mut f: impl FnMut(L2pValue) -> Result<()>,
+        f: impl Fn(&Page) -> Result<()>,
     ) -> Result<()> {
         const CONTEXT: &str = "read_view::visit_leaf_parent";
         if !wanted(pid) {
@@ -525,14 +525,8 @@ impl ReadView {
                 .filter(|&leaf| wanted(leaf))
                 .collect()
         };
-        for leaf in self.pages_at_level(leaves, 0, CONTEXT)? {
-            for i in 0..LEAF_ENTRY_COUNT {
-                if let Some(value) = leaf_value_at(&leaf, i)? {
-                    f(value)?;
-                }
-            }
-        }
-        Ok(())
+        let leaves = self.load_pages(leaves, 0, CONTEXT, PageCache::get_many_for_scan)?;
+        leaves.iter().try_for_each(|leaf| f(leaf))
     }
 
     /// Visit every mapping of `range` that no tree in `others` maps at the same
@@ -645,6 +639,16 @@ impl ReadView {
         expected_level: u8,
         context: &'static str,
     ) -> Result<Vec<Arc<Page>>> {
+        self.load_pages(pids, expected_level, context, PageCache::get_many)
+    }
+
+    fn load_pages(
+        &self,
+        pids: impl IntoIterator<Item = PageId>,
+        expected_level: u8,
+        context: &'static str,
+        load: fn(&PageCache, &[PageId]) -> Result<Vec<Arc<Page>>>,
+    ) -> Result<Vec<Arc<Page>>> {
         let pids: Vec<PageId> = pids.into_iter().collect();
         let mut pages: Vec<Option<Arc<Page>>> =
             pids.iter().map(|&pid| self.overlay.get(pid).cloned()).collect();
@@ -653,7 +657,7 @@ impl ReadView {
             .zip(&pages)
             .filter_map(|(&pid, page)| page.is_none().then_some(pid))
             .collect();
-        let mut loaded = self.page_cache.get_many(&missing)?.into_iter();
+        let mut loaded = load(&self.page_cache, &missing)?.into_iter();
         for page in pages.iter_mut().filter(|page| page.is_none()) {
             *page = loaded.next();
         }

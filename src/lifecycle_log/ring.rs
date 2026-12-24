@@ -54,8 +54,8 @@ pub const BLOCK_SIZE: usize = PAGE_SIZE;
 pub trait JournalDevice: Send + Sync {
     /// Number of 4 KiB blocks in the window.
     fn block_count(&self) -> u64;
-    /// Read block `idx` into `buf` (exactly [`BLOCK_SIZE`] bytes).
-    fn read_block(&self, idx: u64, buf: &mut [u8]) -> Result<()>;
+    /// Read consecutive blocks from `idx` on into `buf` (whole [`BLOCK_SIZE`]s).
+    fn read_blocks(&self, idx: u64, buf: &mut [u8]) -> Result<()>;
     /// Write `buf` (exactly [`BLOCK_SIZE`] bytes) to block `idx`.
     fn write_block(&self, idx: u64, buf: &[u8]) -> Result<()>;
     /// Durability fence — every prior `write_block` is durable on return.
@@ -94,17 +94,17 @@ impl JournalDevice for MemJournalDevice {
         self.block_count
     }
 
-    fn read_block(&self, idx: u64, buf: &mut [u8]) -> Result<()> {
-        debug_assert_eq!(buf.len(), BLOCK_SIZE);
+    fn read_blocks(&self, idx: u64, buf: &mut [u8]) -> Result<()> {
+        debug_assert_eq!(buf.len() % BLOCK_SIZE, 0);
         let off = (idx as usize) * BLOCK_SIZE;
         let blocks = self.blocks.lock();
-        if off + BLOCK_SIZE > blocks.len() {
+        if off + buf.len() > blocks.len() {
             return Err(MetaDbError::InvalidArgument(format!(
                 "ring block {idx} out of range ({} blocks)",
                 self.block_count
             )));
         }
-        buf.copy_from_slice(&blocks[off..off + BLOCK_SIZE]);
+        buf.copy_from_slice(&blocks[off..off + buf.len()]);
         Ok(())
     }
 
@@ -142,17 +142,68 @@ fn parse_header(block: &[u8]) -> (u64, u32, u32) {
     (seq, len, crc)
 }
 
-/// Read `run` blocks starting at `start` (wrapping) into a fresh buffer.
-fn read_run(device: &dyn JournalDevice, block_count: u64, start: u64, run: u64) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; (run as usize) * BLOCK_SIZE];
-    for i in 0..run {
-        let idx = (start + i) % block_count;
-        device.read_block(
-            idx,
-            &mut buf[(i as usize) * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE],
-        )?;
+/// Reads the ring forwards from `head`, ahead of its user: a restart may have to
+/// walk all of it.
+struct ReadAhead<'a> {
+    device: &'a dyn JournalDevice,
+    block_count: u64,
+    head: u64,
+    /// What `buf` holds: blocks from `start` on, counted from `head`.
+    start: u64,
+    buf: Vec<u8>,
+    /// Blocks to read at once when more are needed.
+    ahead: u64,
+}
+
+impl<'a> ReadAhead<'a> {
+    const MAX_AHEAD: u64 = 1024;
+
+    fn new(device: &'a dyn JournalDevice, block_count: u64, head: u64) -> Self {
+        Self {
+            device,
+            block_count,
+            head,
+            start: 0,
+            buf: Vec::new(),
+            ahead: 1,
+        }
     }
-    Ok(buf)
+
+    /// The `count` blocks that start `offset` blocks after `head`. All of them
+    /// must be within one lap.
+    fn blocks(&mut self, offset: u64, count: u64) -> Result<&[u8]> {
+        let held = self.start..self.start + (self.buf.len() / BLOCK_SIZE) as u64;
+        if offset < held.start || offset + count > held.end {
+            let ahead = self.ahead.max(count).min(self.block_count - offset);
+            self.ahead = (self.ahead * 8).min(Self::MAX_AHEAD);
+            if let Err(error) = self.fill(offset, ahead) {
+                if ahead == count {
+                    return Err(error);
+                }
+                // It may be a block that nobody asked for.
+                self.ahead = 1;
+                self.fill(offset, count)?;
+            }
+        }
+        let at = (offset - self.start) as usize * BLOCK_SIZE;
+        Ok(&self.buf[at..at + count as usize * BLOCK_SIZE])
+    }
+
+    fn fill(&mut self, offset: u64, count: u64) -> Result<()> {
+        self.start = offset;
+        self.buf.resize(count as usize * BLOCK_SIZE, 0);
+        let from = (self.head + offset) % self.block_count;
+        let to_ring_end = count.min(self.block_count - from) as usize * BLOCK_SIZE;
+        let (first, wrapped) = self.buf.split_at_mut(to_ring_end);
+        let read = self.device.read_blocks(from, first).and_then(|()| match wrapped.is_empty() {
+            true => Ok(()),
+            false => self.device.read_blocks(0, wrapped),
+        });
+        if read.is_err() {
+            self.buf.clear();
+        }
+        read
+    }
 }
 
 /// Walk records from `head` with `+1` seq contiguity, invoking `on_record` for
@@ -167,17 +218,15 @@ fn scan_from<F>(
 where
     F: FnMut(u64, &[u8]) -> Result<()>,
 {
-    let mut pos = head;
+    let mut ring = ReadAhead::new(device, block_count, head);
     let mut expected: Option<u64> = None;
     let mut max_seq = 0u64;
     let mut walked = 0u64;
-    let mut block = vec![0u8; BLOCK_SIZE];
     loop {
         if walked >= block_count {
             break;
         }
-        device.read_block(pos, &mut block)?;
-        let (seq, len, crc) = parse_header(&block);
+        let (seq, len, crc) = parse_header(ring.blocks(walked, 1)?);
         if seq == 0 {
             break; // never-written block: the tail.
         }
@@ -193,22 +242,16 @@ where
                 break; // stale record from a prior lap: the tail.
             }
         }
-        let run_buf = if run == 1 {
-            block.clone()
-        } else {
-            read_run(device, block_count, pos, run)?
-        };
-        let body = &run_buf[WAL_HEADER_SIZE..WAL_HEADER_SIZE + len as usize];
+        let body = &ring.blocks(walked, run)?[WAL_HEADER_SIZE..WAL_HEADER_SIZE + len as usize];
         if crc32c::crc32c(body) != crc {
             break; // torn write: the tail.
         }
         on_record(seq, body)?;
         max_seq = max_seq.max(seq);
         expected = Some(seq + 1);
-        pos = (pos + run) % block_count;
         walked += run;
     }
-    Ok((pos, max_seq, walked))
+    Ok(((head + walked) % block_count, max_seq, walked))
 }
 
 /// A fixed-ring lifecycle journal over a [`JournalDevice`]. Single-writer,
@@ -231,7 +274,13 @@ impl RingJournal {
     /// (`manifest.journal_ring_head`); `next_seq` is the caller's authoritative
     /// next seq (post-recovery), mirroring [`super::journal::LifecycleJournal::open`].
     /// The tail + live-block count are rediscovered by scanning from `ring_head`.
-    pub fn open(device: Arc<dyn JournalDevice>, ring_head: u64, next_seq: u64) -> Result<Self> {
+    /// `durable_seq` is what the manifest that names `ring_head` covers.
+    pub fn open(
+        device: Arc<dyn JournalDevice>,
+        ring_head: u64,
+        durable_seq: u64,
+        next_seq: u64,
+    ) -> Result<Self> {
         let block_count = device.block_count();
         if block_count == 0 {
             return Err(MetaDbError::InvalidArgument(
@@ -245,6 +294,11 @@ impl RingJournal {
         }
         let (tail, max_seq, used) =
             scan_from(device.as_ref(), block_count, ring_head, |_, _| Ok(()))?;
+        // An empty ring that has wrapped still holds the whole last lap, one
+        // valid record after the other. Counted as live they would refuse every
+        // append until the next checkpoint.
+        let last_lap = used == block_count && max_seq <= durable_seq;
+        let used = if last_lap { 0 } else { used };
         Ok(Self {
             device,
             block_count,
@@ -363,28 +417,20 @@ impl RingJournal {
     /// tail, so this is stable against concurrent appends and identical whether
     /// called before or after the intervening manifest commit.
     fn scan_prune(&self, checkpoint_seq: u64) -> Result<(u64, u64)> {
-        let mut pos = self.head;
-        let mut remaining = self.used;
+        let mut ring = ReadAhead::new(self.device.as_ref(), self.block_count, self.head);
         let mut freed = 0u64;
-        let mut block = vec![0u8; BLOCK_SIZE];
-        loop {
-            if remaining == 0 {
-                break;
-            }
-            self.device.read_block(pos, &mut block)?;
-            let (seq, len, _crc) = parse_header(&block);
+        while freed < self.used {
+            let (seq, len, _crc) = parse_header(ring.blocks(freed, 1)?);
             if seq == 0 || seq > checkpoint_seq {
                 break;
             }
             let run = run_blocks(len as usize);
-            if run > remaining {
+            if run > self.used - freed {
                 break; // defensive: never advance past the tail.
             }
-            pos = (pos + run) % self.block_count;
-            remaining -= run;
             freed += run;
         }
-        Ok((pos, freed))
+        Ok(((self.head + freed) % self.block_count, freed))
     }
 
     /// Next seq the ring will hand out.

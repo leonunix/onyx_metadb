@@ -31,8 +31,15 @@
 //! behind L0, the only loss is that we stop short-circuiting the
 //! all-miss path. Operators detect the transition via
 //! [`FpSketch::is_saturated`] and resize on the next open.
+//!
+//! # Locking
+//!
+//! A bucket is one atomic word, so placing a fingerprint in a vacant slot and
+//! clearing one are compare-and-swaps under the shared lock, side by side with
+//! each other and with lookups. Only a kick chain, which has a fingerprint in
+//! flight between two buckets, takes the lock exclusively.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
@@ -52,6 +59,9 @@ const LOAD_TARGET: f64 = 0.95;
 /// small so accidental `FpSketch::new()` does not allocate megabytes.
 const DEFAULT_CAPACITY: usize = 4 * 1024;
 
+/// Items [`FpSketch::insert_many`] works on side by side.
+const PREFETCH_ITEMS: usize = 16;
+
 const FP_SEED: u64 = 0xFB1E_AA0F_1A91_E700;
 const BUCKET_SEED: u64 = 0xB0CC_EE5E_EDBA_BE00;
 const ALT_SEED: u64 = 0xA175_EEDB_ABEF_AC00;
@@ -64,10 +74,9 @@ pub struct FpSketch {
 struct Inner {
     /// One `u64` per bucket = 4 × 16-bit slots. Slot value `0` is the
     /// vacant sentinel; [`fingerprint_of`] never returns `0`.
-    buckets: Vec<u64>,
-    bucket_count: usize,
+    buckets: Vec<AtomicU64>,
     bucket_mask: u64,
-    occupancy: usize,
+    occupancy: AtomicUsize,
     /// xorshift64 state for tie-breaking which candidate bucket and
     /// which slot to evict during a kick. Inlined to avoid pulling
     /// `rand`'s `small_rng` feature just for this.
@@ -103,10 +112,9 @@ impl FpSketch {
         let bucket_mask = (bucket_count as u64) - 1;
         Self {
             inner: RwLock::new(Inner {
-                buckets: vec![0u64; bucket_count],
-                bucket_count,
+                buckets: vacant_buckets(bucket_count),
                 bucket_mask,
-                occupancy: 0,
+                occupancy: AtomicUsize::new(0),
                 rng_state: 0xC0FF_EEF1_17E7_0C00,
             }),
             saturated: AtomicBool::new(false),
@@ -157,38 +165,73 @@ impl FpSketch {
     /// collisions (callers track multiplicity per item, not per
     /// fingerprint).
     pub fn insert(&self, item: u32) {
-        if self.saturated.load(Ordering::Relaxed) {
+        self.insert_many(&[item]);
+    }
+
+    /// [`Self::insert`] for each of `items`, under one hold of the lock.
+    pub fn insert_many(&self, items: &[u32]) {
+        if self.is_saturated() {
             return;
         }
-        let mut g = self.inner.write();
-        let fp = fingerprint_of(item);
-        let b1 = bucket_for(item, g.bucket_mask);
-        if try_place(&mut g.buckets, b1, fp) {
-            g.occupancy += 1;
+        let mut crowded = Vec::new();
+        {
+            let g = self.inner.read();
+            let mut placed = 0;
+            // Buckets are random reads of a table of gigabytes: ask for those of
+            // a few items at once, so that they arrive side by side.
+            for group in items.chunks(PREFETCH_ITEMS) {
+                let mut spots = [(0, 0, 0u16); PREFETCH_ITEMS];
+                for (spot, &item) in spots.iter_mut().zip(group) {
+                    let fp = fingerprint_of(item);
+                    let b1 = bucket_for(item, g.bucket_mask);
+                    let b2 = alt_bucket(b1, fp, g.bucket_mask);
+                    prefetch(&g.buckets[b1]);
+                    prefetch(&g.buckets[b2]);
+                    *spot = (b1, b2, fp);
+                }
+                for &(b1, b2, fp) in &spots[..group.len()] {
+                    if try_place(&g.buckets[b1], fp) || try_place(&g.buckets[b2], fp) {
+                        placed += 1;
+                    } else {
+                        crowded.push((b1, b2, fp));
+                    }
+                }
+            }
+            g.occupancy.fetch_add(placed, Ordering::Relaxed);
+        }
+        if !crowded.is_empty() {
+            let mut g = self.inner.write();
+            for (b1, b2, fp) in crowded {
+                self.insert_kicking(&mut g, b1, b2, fp);
+            }
+        }
+    }
+
+    /// Place `fp` with both its buckets full (or full a moment ago): move other
+    /// fingerprints to their second bucket until one finds a vacant slot.
+    fn insert_kicking(&self, g: &mut Inner, b1: usize, b2: usize, fp: u16) {
+        if self.is_saturated() {
             return;
         }
-        let b2 = alt_bucket(b1, fp, g.bucket_mask);
-        if try_place(&mut g.buckets, b2, fp) {
-            g.occupancy += 1;
-            return;
-        }
-        // Both candidate buckets full: kick.
         let mut current_b = if xorshift64(&mut g.rng_state) & 1 == 0 {
             b1
         } else {
             b2
         };
+        let mut placed = try_place(&g.buckets[b1], fp) || try_place(&g.buckets[b2], fp);
         let mut current_fp = fp;
         for _ in 0..MAX_KICKS {
-            let slot = (xorshift64(&mut g.rng_state) as usize) % SLOTS_PER_BUCKET;
-            let evicted_fp = read_slot(&g.buckets, current_b, slot);
-            write_slot(&mut g.buckets, current_b, slot, current_fp);
-            current_fp = evicted_fp;
-            current_b = alt_bucket(current_b, current_fp, g.bucket_mask);
-            if try_place(&mut g.buckets, current_b, current_fp) {
-                g.occupancy += 1;
-                return;
+            if placed {
+                break;
             }
+            let slot = (xorshift64(&mut g.rng_state) as usize) % SLOTS_PER_BUCKET;
+            current_fp = swap_slot(g.buckets[current_b].get_mut(), slot, current_fp);
+            current_b = alt_bucket(current_b, current_fp, g.bucket_mask);
+            placed = try_place(&g.buckets[current_b], current_fp);
+        }
+        if placed {
+            *g.occupancy.get_mut() += 1;
+            return;
         }
         // Filter saturated. The last evicted fingerprint has no home
         // in the array; flip the flag and stop. `contains` will return
@@ -208,16 +251,12 @@ impl FpSketch {
         if self.saturated.load(Ordering::Relaxed) {
             return;
         }
-        let mut g = self.inner.write();
+        let g = self.inner.read();
         let fp = fingerprint_of(item);
         let b1 = bucket_for(item, g.bucket_mask);
-        if try_clear(&mut g.buckets, b1, fp) {
-            g.occupancy -= 1;
-            return;
-        }
         let b2 = alt_bucket(b1, fp, g.bucket_mask);
-        if try_clear(&mut g.buckets, b2, fp) {
-            g.occupancy -= 1;
+        if try_clear(&g.buckets[b1], fp) || try_clear(&g.buckets[b2], fp) {
+            g.occupancy.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -226,28 +265,28 @@ impl FpSketch {
     /// a fingerprint each count as one slot, matching the old ref
     /// count). Stops being accurate once the filter is saturated.
     pub fn len(&self) -> usize {
-        self.inner.read().occupancy
+        self.inner.read().occupancy.load(Ordering::Relaxed)
     }
 
     pub fn try_len(&self) -> Option<usize> {
-        self.inner.try_read().map(|inner| inner.occupancy)
+        self.inner.try_read().map(|inner| inner.occupancy.load(Ordering::Relaxed))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.read().occupancy == 0
+        self.len() == 0
     }
 
     /// Approximate in-memory cost. Bucket array dominates; per-bucket
     /// constants (8 B) are exact. Used by the operator-facing status
     /// report.
     pub fn approx_bytes(&self) -> usize {
-        self.inner.read().bucket_count * std::mem::size_of::<u64>()
+        self.bucket_count() * std::mem::size_of::<u64>()
     }
 
     pub fn try_approx_bytes(&self) -> Option<usize> {
         self.inner
             .try_read()
-            .map(|inner| inner.bucket_count * std::mem::size_of::<u64>())
+            .map(|inner| inner.buckets.len() * std::mem::size_of::<u64>())
     }
 
     /// Reset to empty. Used when a fresh database is created or when
@@ -255,9 +294,9 @@ impl FpSketch {
     pub fn clear(&self) {
         let mut g = self.inner.write();
         for b in g.buckets.iter_mut() {
-            *b = 0;
+            *b.get_mut() = 0;
         }
-        g.occupancy = 0;
+        *g.occupancy.get_mut() = 0;
         self.saturated.store(false, Ordering::Relaxed);
     }
 
@@ -270,7 +309,7 @@ impl FpSketch {
 
     /// Bucket count (power of two). Exposed for tests and metrics.
     pub fn bucket_count(&self) -> usize {
-        self.inner.read().bucket_count
+        self.inner.read().buckets.len()
     }
 }
 
@@ -278,6 +317,17 @@ impl Default for FpSketch {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `count` vacant buckets. Zeroed memory straight from the allocator: a filter of
+/// gigabytes gets its pages when they are first used.
+fn vacant_buckets(count: usize) -> Vec<AtomicU64> {
+    const { assert!(align_of::<AtomicU64>() == align_of::<u64>()) };
+    let mut words = std::mem::ManuallyDrop::new(vec![0u64; count]);
+    let (ptr, len, capacity) = (words.as_mut_ptr(), words.len(), words.capacity());
+    // SAFETY: the parts of a Vec that is not used any more; `AtomicU64` has the
+    // size and bit validity of `u64`, and here its alignment too.
+    unsafe { Vec::from_raw_parts(ptr.cast(), len, capacity) }
 }
 
 #[inline]
@@ -301,50 +351,62 @@ fn alt_bucket(b1: usize, fp: u16, mask: u64) -> usize {
     (b1 ^ alt_offset) & (mask as usize)
 }
 
+/// The slot of `bucket` that holds `fp`, `0` for a vacant one.
 #[inline]
-fn read_slot(buckets: &[u64], bucket: usize, slot: usize) -> u16 {
-    let raw = buckets[bucket];
-    ((raw >> (slot as u32 * SLOT_BITS)) & SLOT_MASK) as u16
+fn slot_of(bucket: u64, fp: u16) -> Option<usize> {
+    (0..SLOTS_PER_BUCKET).find(|&slot| (bucket >> (slot as u32 * SLOT_BITS)) as u16 == fp)
 }
 
+/// `bucket` with `fp` in `slot`.
 #[inline]
-fn write_slot(buckets: &mut [u64], bucket: usize, slot: usize, fp: u16) {
+fn with_slot(bucket: u64, slot: usize, fp: u16) -> u64 {
     let shift = slot as u32 * SLOT_BITS;
-    let cleared = buckets[bucket] & !(SLOT_MASK << shift);
-    buckets[bucket] = cleared | ((fp as u64) << shift);
+    (bucket & !(SLOT_MASK << shift)) | ((fp as u64) << shift)
+}
+
+/// Put `fp` in `slot`, and what was there before.
+#[inline]
+fn swap_slot(bucket: &mut u64, slot: usize, fp: u16) -> u16 {
+    let old = (*bucket >> (slot as u32 * SLOT_BITS)) as u16;
+    *bucket = with_slot(*bucket, slot, fp);
+    old
 }
 
 #[inline]
-fn bucket_has_fp(buckets: &[u64], bucket: usize, fp: u16) -> bool {
-    let raw = buckets[bucket];
-    for slot in 0..SLOTS_PER_BUCKET {
-        if ((raw >> (slot as u32 * SLOT_BITS)) & SLOT_MASK) as u16 == fp {
-            return true;
-        }
-    }
-    false
+fn bucket_has_fp(buckets: &[AtomicU64], bucket: usize, fp: u16) -> bool {
+    slot_of(buckets[bucket].load(Ordering::Relaxed), fp).is_some()
+}
+
+/// Replace one `from` in `bucket` by `to`.
+#[inline]
+fn replace_slot(bucket: &AtomicU64, from: u16, to: u16) -> bool {
+    bucket
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+            Some(with_slot(b, slot_of(b, from)?, to))
+        })
+        .is_ok()
 }
 
 #[inline]
-fn try_place(buckets: &mut [u64], bucket: usize, fp: u16) -> bool {
-    for slot in 0..SLOTS_PER_BUCKET {
-        if read_slot(buckets, bucket, slot) == 0 {
-            write_slot(buckets, bucket, slot, fp);
-            return true;
-        }
-    }
-    false
+fn try_place(bucket: &AtomicU64, fp: u16) -> bool {
+    replace_slot(bucket, 0, fp)
 }
 
 #[inline]
-fn try_clear(buckets: &mut [u64], bucket: usize, fp: u16) -> bool {
-    for slot in 0..SLOTS_PER_BUCKET {
-        if read_slot(buckets, bucket, slot) == fp {
-            write_slot(buckets, bucket, slot, 0);
-            return true;
-        }
+fn try_clear(bucket: &AtomicU64, fp: u16) -> bool {
+    replace_slot(bucket, fp, 0)
+}
+
+#[inline]
+fn prefetch(bucket: &AtomicU64) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint and never faults.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>((bucket as *const AtomicU64).cast());
     }
-    false
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bucket;
 }
 
 #[cfg(test)]
@@ -361,6 +423,37 @@ mod tests {
         }
         assert_eq!(s.len(), 0);
         assert!(s.is_empty());
+    }
+
+    /// Threads that insert and remove side by side, at a load where many inserts
+    /// have to kick: nothing that is in the filter is ever missed, and every
+    /// slot is given back in the end.
+    #[test]
+    fn inserts_and_removes_side_by_side_lose_nothing() {
+        const THREADS: u32 = 8;
+        let s = FpSketch::with_capacity(60_000);
+        let slots = (s.bucket_count() * SLOTS_PER_BUCKET) as u32;
+        let stay: Vec<u32> = (0..slots / 2).collect();
+        s.insert_many(&stay);
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let (s, stay) = (&s, &stay);
+                scope.spawn(move || {
+                    let share = slots * 2 / 5 / THREADS;
+                    let mine: Vec<u32> = (0..share).map(|i| slots + t * share + i).collect();
+                    for _ in 0..3 {
+                        mine.chunks(100).for_each(|some| s.insert_many(some));
+                        assert!(mine.iter().chain(stay).all(|&item| s.contains(item)));
+                        mine.iter().for_each(|&item| s.remove(item));
+                    }
+                });
+            }
+        });
+        assert!(!s.is_saturated());
+        assert_eq!(s.len(), stay.len());
+        assert!(s.contains_batch(&stay).into_iter().all(|there| there));
+        stay.iter().for_each(|&item| s.remove(item));
+        assert!(s.inner.read().buckets.iter().all(|b| b.load(Ordering::Relaxed) == 0));
     }
 
     #[test]

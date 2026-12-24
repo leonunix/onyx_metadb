@@ -522,6 +522,25 @@ impl PageCache {
         self.page_store.read_pages(page_ids)
     }
 
+    /// [`Self::get_many`] for a scan that may be far larger than the cache:
+    /// cached pages are used, the others are read and not kept.
+    pub(crate) fn get_many_for_scan(&self, page_ids: &[PageId]) -> Result<Vec<Arc<Page>>> {
+        let cached: Vec<Option<Arc<Page>>> = page_ids
+            .iter()
+            .map(|&page_id| self.shards[self.shard_idx(page_id)].read().get(page_id))
+            .collect();
+        let missing: Vec<PageId> = page_ids
+            .iter()
+            .zip(&cached)
+            .filter_map(|(&page_id, page)| page.is_none().then_some(page_id))
+            .collect();
+        let mut read = self.page_store.read_pages(&missing)?.into_iter();
+        Ok(cached
+            .into_iter()
+            .map(|page| page.unwrap_or_else(|| Arc::new(read.next().expect("one page per id"))))
+            .collect())
+    }
+
     /// Insert or refresh a clean page in the cache.
     pub fn insert(&self, page_id: PageId, page: Arc<Page>) {
         let shard_idx = self.shard_idx(page_id);
@@ -820,6 +839,14 @@ mod tests {
         assert_eq!(cache.stats().current_pages, 0);
         assert_eq!(cache.stats().hits, 0);
         assert_eq!(cache.stats().misses, 0);
+
+        let other = ps.allocate().unwrap();
+        write_page(&ps, other, 4);
+        let kept = cache.get(pid).unwrap();
+        let pages = cache.get_many_for_scan(&[other, pid, other]).unwrap();
+        assert_eq!(pages.iter().map(|p| p.generation()).collect::<Vec<_>>(), [4, 3, 4]);
+        assert!(Arc::ptr_eq(&pages[1], &kept));
+        assert_eq!(cache.stats().current_pages, 1);
     }
 
     // -------- P2: pinned pages ------------------------------------------
