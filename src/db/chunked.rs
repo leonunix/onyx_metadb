@@ -22,8 +22,8 @@ pub(super) struct ChunksDone {
 /// What a step that did something reports.
 pub(super) struct StepDone {
     pub(super) lsn: Lsn,
-    /// It kept the commits waiting for longer than it should.
-    pub(super) too_long: bool,
+    /// How much of the time it may keep commits waiting for it took: 1 is all.
+    pub(super) budget_used: f64,
 }
 
 #[derive(Default)]
@@ -34,6 +34,20 @@ pub(super) struct StepTimes {
     pub(super) journal: Duration,
     pub(super) turn_wait: Duration,
     pub(super) apply: Duration,
+}
+
+/// LBAs for the step after one of `chunk_lbas` that used `budget_used`.
+/// Snapshots make each LBA dearer (the pin probe walks their trees) and so does
+/// load; keep the commit stall bounded, not the chunk size. Neither lasts, and a
+/// small chunk costs as much overhead as a large one, so it grows back.
+fn next_chunk_lbas(chunk_lbas: u64, budget_used: f64) -> u64 {
+    if budget_used > 1.0 {
+        (chunk_lbas / 2).max(MIN_CHUNK_LBAS)
+    } else if budget_used < 0.25 {
+        (chunk_lbas * 2).min(CHUNK_LBAS)
+    } else {
+        chunk_lbas
+    }
 }
 
 impl Db {
@@ -71,14 +85,10 @@ impl Db {
             };
             cursor = next.saturating_add(chunk_lbas).min(end);
             let stepped = self.with_journal_room(|| step(next, cursor))?;
-            if let Some(StepDone { lsn, too_long }) = stepped {
+            if let Some(StepDone { lsn, budget_used }) = stepped {
                 done.count += 1;
                 done.last_lsn = Some(lsn);
-                // Snapshots make each LBA dearer (the pin probe walks their
-                // trees); keep the commit stall bounded, not the chunk size.
-                if too_long {
-                    chunk_lbas = (chunk_lbas / 2).max(MIN_CHUNK_LBAS);
-                }
+                chunk_lbas = next_chunk_lbas(chunk_lbas, budget_used);
             }
         }
         Ok(done)
@@ -133,7 +143,26 @@ impl Db {
         slot.finish()?;
         Ok(Some(StepDone {
             lsn,
-            too_long: gated.elapsed() > GATE_BUDGET,
+            budget_used: gated.elapsed().div_duration_f64(GATE_BUDGET),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_shrink_under_load_and_grow_back() {
+        let mut lbas = CHUNK_LBAS;
+        for _ in 0..20 {
+            lbas = next_chunk_lbas(lbas, 1.5);
+        }
+        assert_eq!(lbas, MIN_CHUNK_LBAS);
+        assert_eq!(next_chunk_lbas(lbas, 0.5), lbas);
+        for _ in 0..20 {
+            lbas = next_chunk_lbas(lbas, 0.1);
+        }
+        assert_eq!(lbas, CHUNK_LBAS);
     }
 }

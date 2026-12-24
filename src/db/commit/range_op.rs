@@ -190,7 +190,7 @@ impl Db {
                 });
             }
         }
-        let too_long = enqueued.elapsed() > LANE_BUDGET;
+        let budget_used = enqueued.elapsed().div_duration_f64(LANE_BUDGET);
         let mut rc_results = Vec::with_capacity(rc_slots.len());
         for (sid, (mut slot, actions)) in rc_slots.into_iter().zip(rc_buckets).enumerate() {
             let rc = rc_shards[sid].rc.clone();
@@ -217,7 +217,7 @@ impl Db {
             let manifest = &mut self.manifest_state.lock().manifest;
             manifest.release_snapshot_below(id, range.end)?;
         }
-        Ok(Some(StepDone { lsn, too_long }))
+        Ok(Some(StepDone { lsn, budget_used }))
     }
 
     /// Work for lane `sid` and where its result arrives. Like every apply it
