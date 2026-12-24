@@ -30,7 +30,7 @@ use parking_lot::{Condvar, Mutex};
 use crate::error::{MetaDbError, Result};
 use crate::types::Lsn;
 
-static RC_ASYNC_ENABLED: AtomicBool = AtomicBool::new(false);
+static RC_ASYNC_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn rc_async_enabled() -> bool {
     RC_ASYNC_ENABLED.load(Ordering::Relaxed)

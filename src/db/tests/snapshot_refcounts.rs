@@ -326,7 +326,12 @@ fn random_operations(seed: u64, threads: bool) {
         let restored_over = restored_over.clone();
         Arc::new(move |batch| restored_over.lock().extend(batch.into_iter().map(|(pba, _)| pba)))
     };
-    db.set_rc_freed_sink(sink.clone());
+    let connect = |db: &Db| {
+        db.set_rc_freed_sink(sink.clone());
+        db.set_rc_async_override(Some(seed % 2 == 0));
+        db.latch_rc_async_switch();
+    };
+    connect(&db);
     let mut volumes = BTreeMap::from([(db.create_volume().unwrap(), BTreeMap::new())]);
     let mut snapshots: BTreeMap<SnapshotId, (VolumeOrdinal, BTreeMap<Lba, Pba>)> = BTreeMap::new();
     let mut last_op = String::new();
@@ -393,6 +398,8 @@ fn random_operations(seed: u64, threads: bool) {
                 let Some(id) = snapshot else { continue };
                 restored_over.lock().clear();
                 db.restore_volume_to_snapshot(id).unwrap();
+                // With rc-async its commits return before they report.
+                db.wait_apply_idle();
                 freed = Some(restored_over.lock().clone());
                 let (vol, map) = snapshots[&id].clone();
                 volumes.insert(vol, map);
@@ -404,7 +411,7 @@ fn random_operations(seed: u64, threads: bool) {
                 db.flush().unwrap();
                 drop(db);
                 db = f.reopen();
-                db.set_rc_freed_sink(sink.clone());
+                connect(&db);
             }
         }
         let when = format!("seed {seed} step {step} op {op} volume {vol}, before it {last_op}");
