@@ -15,15 +15,11 @@
 use std::ops::Range;
 
 use super::apply::rc_counts;
-use super::chunked::StepTimes;
+use super::chunked::{MAX_UNPUBLISHED, StepTimes};
 use super::l2p::acquire_l2p_read_view;
 use super::*;
 use crate::lifecycle_log::LifecycleOp;
 use crate::paged::read_view::{PinView, ReadView};
-
-/// Mappings given up since the last checkpoint above which the next one is not
-/// left to the timer: their deltas wait in RAM for it.
-const MAX_STAGED_DECREFS: usize = 4 << 20;
 
 impl Db {
     /// Clones that still depend on volume `vol_ord`, which therefore cannot be
@@ -122,7 +118,7 @@ impl Db {
                 )?
             };
             on_freed(freed)?;
-            if staged > MAX_STAGED_DECREFS {
+            if staged > MAX_UNPUBLISHED {
                 staged = 0;
                 self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
             }

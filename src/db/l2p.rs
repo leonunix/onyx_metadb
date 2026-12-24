@@ -1,4 +1,4 @@
-use super::chunked::{ChunksDone, StepDone, StepTimes};
+use super::chunked::{ChunksDone, MAX_UNPUBLISHED, StepDone, StepTimes};
 use super::*;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -10,10 +10,6 @@ const RANGE_SHARD_ENUM_LEAF_CAP: u64 = 4096;
 /// Widest range whose LBAs [`Db::l2p_buffer_overlay`] enumerates and probes;
 /// a wider one iterates the buffer slots instead.
 const OVERLAY_PROBE_MAX_LBAS: u64 = 1 << 16;
-
-/// L2P buffer entries of the volume above which `range_delete` checkpoints
-/// before its next step (tens of bytes each).
-const RANGE_DELETE_MAX_BUFFERED: usize = 4 << 20;
 
 /// Runtime arm switch for `multi_get`'s L2P buffer probe. `true` is the
 /// shipped behaviour: one [`L2pBuffer::lookup_indices_into`] per shard batch
@@ -874,7 +870,7 @@ impl Db {
                 .iter()
                 .map(|shard| shard.l2p_buffer.slot_total_len())
                 .sum();
-            if backlog > RANGE_DELETE_MAX_BUFFERED {
+            if backlog > MAX_UNPUBLISHED {
                 self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
             }
             Ok(done)

@@ -13,6 +13,15 @@ pub(super) const CHUNK_LBAS: u64 = 1 << 18;
 const MIN_CHUNK_LBAS: u64 = 1 << 12;
 const GATE_BUDGET: Duration = Duration::from_millis(400);
 
+/// Mappings given up since the last checkpoint above which the steps wait for
+/// the next one. The more it has to publish the longer it takes, and a client's
+/// write buffer gets no space back before it is done: while a volume of 12 TiB
+/// was deleted under load, four times as much made checkpoints of 3-17 s, took up
+/// to a quarter of the writes and stopped them for seconds at a time. With this
+/// many they are as fast as without the deletion, and an idle pool deletes just
+/// as fast.
+pub(super) const MAX_UNPUBLISHED: usize = 1 << 20;
+
 #[derive(Default)]
 pub(super) struct ChunksDone {
     pub(super) count: usize,
