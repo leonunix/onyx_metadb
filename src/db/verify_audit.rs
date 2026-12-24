@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use super::*;
 
 /// Audit this already-open `Db` for structural consistency (orphan pages,
@@ -57,8 +60,9 @@ impl Db {
     /// tree, dedup staging over the cuckoo, pending slots + segments over the
     /// refcount array), so the audit is exact at any quiescent point, not only
     /// right after a checkpoint. Holds `drop_gate.write` (no commit can apply)
-    /// for the duration. Refuses databases with snapshots or clones, whose
-    /// snapshot-pin suppression and promotion edges this rule does not model.
+    /// for the duration, and takes two bytes of memory per block of the pool.
+    /// Refuses databases with snapshots or clones, whose snapshot-pin suppression
+    /// and promotion edges this rule does not model.
     pub fn audit_refcounts(&self, sample_limit: usize) -> Result<RefcountAudit> {
         let _drop_guard = self.drop_gate.write();
         self.wait_apply_idle();
@@ -70,62 +74,175 @@ impl Db {
                 "audit_refcounts does not model snapshots or clones".into(),
             ));
         }
-        let mut claims: HashMap<Pba, u32> = HashMap::new();
-        if self.rc_authoritative_reclaim {
-            let ords: Vec<VolumeOrdinal> = self.volumes.read().keys().copied().collect();
-            for ord in ords {
-                // The consistent scan is a SUPERSET walk (tree, then buffer:
-                // an LBA in both is visited twice, a buffered delete still
-                // shows its tree value). Collect the LBAs, then read each one's
-                // current value through the buffer-aware point lookup.
-                let mut lbas: Vec<Lba> = Vec::new();
-                self.scan_l2p_live_consistent(ord, |lba, _value| {
-                    lbas.push(lba);
-                    Ok(())
-                })?;
-                lbas.sort_unstable();
-                lbas.dedup();
-                for chunk in lbas.chunks(65_536) {
-                    for value in self.multi_get(ord, chunk)?.into_iter().flatten() {
-                        // Zero-flag values carry no PBA reference (`stage_rc_net`).
-                        if value.0[27] & 0x02 == 0 {
-                            *claims.entry(value.head_pba()).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-        for (_hash, value) in self.dedup_index.iter()? {
-            *claims.entry(value.head_pba()).or_insert(0) += 1;
-        }
-        let mut pbas: Vec<Pba> = claims.keys().copied().collect();
+        // Deltas that no page holds yet: read these PBAs one by one.
+        let mut pending: Vec<Pba> = Vec::new();
         for shard in self.refcount_shards.iter() {
-            pbas.extend(shard.rc.iter_live()?.into_iter().map(|(pba, _)| pba));
-            pbas.extend(shard.rc.pending_pbas());
+            pending.extend(shard.rc.pending_pbas());
         }
-        pbas.sort_unstable();
-        pbas.dedup();
-        let mut audit = RefcountAudit::default();
-        for chunk in pbas.chunks(65_536) {
+        pending.sort_unstable();
+        pending.dedup();
+        let mut pending_rc: HashMap<Pba, u32> = HashMap::with_capacity(pending.len());
+        for chunk in pending.chunks(65_536) {
             let rcs = self.multi_get_refcount_consistent(chunk)?;
-            for (&pba, rc) in chunk.iter().zip(rcs) {
-                let want = claims.get(&pba).copied().unwrap_or(0);
-                if rc == 0 && want == 0 {
-                    continue;
+            pending_rc.extend(chunk.iter().copied().zip(rcs));
+        }
+
+        let array_end = self.refcount_shards.iter().map(|shard| shard.rc.pba_end()).max();
+        let pending_end = pending.last().map(|&pba| pba + 1);
+        let end = array_end.max(pending_end).unwrap_or(0);
+        let rcs = Counts::new(end);
+        pending_rc.iter().for_each(|(&pba, &rc)| rcs.add(pba, rc));
+        for shard in self.refcount_shards.iter() {
+            shard.rc.for_each_live_parallel(AUDIT_THREADS, |pba, entry| {
+                if pending_rc.is_empty() || !pending_rc.contains_key(&pba) {
+                    rcs.add(pba, entry.rc);
                 }
-                audit.pbas += 1;
-                match rc.cmp(&want) {
-                    std::cmp::Ordering::Equal => audit.matching += 1,
-                    std::cmp::Ordering::Less => audit.under += 1,
-                    std::cmp::Ordering::Greater => audit.over += 1,
-                }
-                if rc != want && audit.samples.len() < sample_limit {
-                    audit.samples.push((pba, rc, want));
+            })?;
+        }
+
+        let claims = Counts::new(end);
+        if self.rc_authoritative_reclaim {
+            self.count_l2p_claims(&claims)?;
+        }
+        self.dedup_index.for_each_parallel(AUDIT_THREADS, |_hash, value| {
+            claims.add(value.head_pba(), 1);
+            Ok(())
+        })?;
+        Ok(compare(&rcs, &claims, sample_limit))
+    }
+
+    /// Count every live mapping on its head PBA. Zero-flag values carry no PBA
+    /// reference (`stage_rc_net`).
+    fn count_l2p_claims(&self, claims: &Counts) -> Result<()> {
+        let claimed = |value: &L2pValue| (value.0[27] & 0x02 == 0).then(|| value.head_pba());
+        let volumes: Vec<_> = self.volumes.read().values().cloned().collect();
+        for shard in volumes.iter().flat_map(|volume| volume.shards.iter()) {
+            let (view, _active_read) = super::l2p::acquire_l2p_read_view(shard);
+            let parents = view.leaf_parents(0)?;
+            crate::par::for_each_index(AUDIT_THREADS, parents.len(), |i| {
+                view.visit_leaf_parent(parents[i], |_| true, |leaf| {
+                    crate::paged::format::leaf_for_each(leaf, |value| {
+                        claimed(&value).into_iter().for_each(|pba| claims.add(pba, 1));
+                        Ok(())
+                    })
+                })
+            })?;
+            // The tree still has the value a buffered entry replaces.
+            for (lba, entry) in shard.l2p_buffer.merged() {
+                let replaced = view.get(lba)?;
+                replaced.as_ref().and_then(claimed).into_iter().for_each(|pba| claims.take(pba));
+                if !entry.tombstone {
+                    claimed(&entry.value).into_iter().for_each(|pba| claims.add(pba, 1));
                 }
             }
         }
-        Ok(audit)
+        Ok(())
     }
+}
+
+/// Threads of the audit's walks. Each reads in batches.
+const AUDIT_THREADS: usize = 32;
+
+/// A count for every PBA of a pool, however large: a byte each, in chunks made
+/// on first use. What a byte cannot hold, and PBAs from `end` on, are in a map.
+struct Counts {
+    chunks: Vec<OnceLock<Box<[AtomicU8]>>>,
+    rest: Mutex<HashMap<Pba, u32>>,
+}
+
+impl Counts {
+    const CHUNK: u64 = 1 << 20;
+
+    fn new(end: Pba) -> Self {
+        Self {
+            chunks: (0..end.div_ceil(Self::CHUNK)).map(|_| OnceLock::new()).collect(),
+            rest: Mutex::default(),
+        }
+    }
+
+    fn cell(&self, pba: Pba) -> Option<&AtomicU8> {
+        let chunk = self.chunks.get((pba / Self::CHUNK) as usize)?;
+        let cells = chunk.get_or_init(|| (0..Self::CHUNK).map(|_| AtomicU8::new(0)).collect());
+        Some(&cells[(pba % Self::CHUNK) as usize])
+    }
+
+    fn add(&self, pba: Pba, count: u32) {
+        let mut rest = count;
+        if let Some(cell) = self.cell(pba) {
+            let add = |held: u8| Some(held.saturating_add(count.min(255) as u8));
+            let held = cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+            rest = (u32::from(held.expect("never refused")) + count).saturating_sub(255);
+        }
+        if rest > 0 {
+            *self.rest.lock().entry(pba).or_default() += rest;
+        }
+    }
+
+    /// Undo an `add(pba, 1)`. Not side by side with other changes.
+    fn take(&self, pba: Pba) {
+        if let Some(rest) = self.rest.lock().get_mut(&pba).filter(|rest| **rest > 0) {
+            *rest -= 1;
+        } else if let Some(cell) = self.cell(pba) {
+            cell.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// What the bytes of chunk `index` hold; empty for one that was never used.
+    fn chunk(&self, index: usize) -> &[AtomicU8] {
+        self.chunks[index].get().map_or(&[], |cells| cells)
+    }
+}
+
+/// Compare counts made for the same `end`.
+fn compare(rcs: &Counts, claims: &Counts, sample_limit: usize) -> RefcountAudit {
+    let audit = Mutex::new(RefcountAudit::default());
+    let (more_rc, more_claims) = (rcs.rest.lock(), claims.rest.lock());
+    let more = |map: &HashMap<Pba, u32>, pba| map.get(&pba).copied().unwrap_or(0);
+    let note = |audit: &mut RefcountAudit, pba, rc: u32, want: u32| {
+        audit.pbas += 1;
+        match rc.cmp(&want) {
+            std::cmp::Ordering::Equal => audit.matching += 1,
+            std::cmp::Ordering::Less => audit.under += 1,
+            std::cmp::Ordering::Greater => audit.over += 1,
+        }
+        if rc != want && audit.samples.len() < sample_limit {
+            audit.samples.push((pba, rc, want));
+        }
+    };
+    crate::par::for_each_index(AUDIT_THREADS, rcs.chunks.len(), |index| {
+        let (rc, want) = (rcs.chunk(index), claims.chunk(index));
+        let mut found = RefcountAudit::default();
+        for i in 0..rc.len().max(want.len()) {
+            let held = |cells: &[AtomicU8]| {
+                cells.get(i).map_or(0, |cell| u32::from(cell.load(Ordering::Relaxed)))
+            };
+            let (mut rc, mut want) = (held(rc), held(want));
+            let pba = index as Pba * Counts::CHUNK + i as Pba;
+            if rc == 255 || want == 255 {
+                rc += more(&more_rc, pba);
+                want += more(&more_claims, pba);
+            }
+            if rc != 0 || want != 0 {
+                note(&mut found, pba, rc, want);
+            }
+        }
+        let mut audit = audit.lock();
+        audit.pbas += found.pbas;
+        audit.matching += found.matching;
+        audit.under += found.under;
+        audit.over += found.over;
+        let room = sample_limit - audit.samples.len();
+        audit.samples.extend(found.samples.into_iter().take(room));
+        Ok(())
+    })
+    .expect("comparing cannot fail");
+    let mut audit = audit.into_inner();
+    let end = rcs.chunks.len() as Pba * Counts::CHUNK;
+    for (&pba, &want) in more_claims.iter().filter(|&(&pba, &want)| pba >= end && want > 0) {
+        note(&mut audit, pba, 0, want);
+    }
+    audit.samples.sort_unstable();
+    audit
 }
 
 /// Result of [`Db::repair_refcounts`].

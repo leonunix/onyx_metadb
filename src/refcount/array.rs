@@ -1357,6 +1357,46 @@ impl PagedRefcountArray {
         Ok(out)
     }
 
+    /// Visit what [`Self::iter_live`] returns on up to `threads` threads, in no
+    /// order and without materialising it. For a quiescent array.
+    pub(crate) fn for_each_live_parallel(
+        &self,
+        threads: usize,
+        visit: impl Fn(Pba, RcEntry) + Sync,
+    ) -> Result<()> {
+        const BATCH_PAGES: usize = 256;
+        let batches = self.inner.lock().page_table.len().div_ceil(BATCH_PAGES);
+        crate::par::for_each_index(threads, batches, |batch| {
+            let pages: Vec<(usize, PageId, Option<Arc<Page>>)> = {
+                let inner = self.inner.lock();
+                let pids = inner.page_table.iter().copied().enumerate();
+                pids.skip(batch * BATCH_PAGES)
+                    .take(BATCH_PAGES)
+                    .filter(|&(_, pid)| pid != 0)
+                    .map(|(idx, pid)| (idx, pid, inner.staged_overlay.get(&pid).cloned()))
+                    .collect()
+            };
+            let on_disk = pages.iter().filter(|(_, _, staged)| staged.is_none());
+            let on_disk: Vec<PageId> = on_disk.map(|&(_, pid, _)| pid).collect();
+            let mut read = self.page_cache.get_many(&on_disk)?.into_iter();
+            for (page_idx, _, staged) in pages {
+                let page = staged.or_else(|| read.next()).expect("one page per id");
+                for slot in 0..ENTRIES_PER_PAGE {
+                    let entry = read_entry(&page, slot);
+                    if entry.rc > 0 {
+                        visit((page_idx * ENTRIES_PER_PAGE + slot) as Pba, entry);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Every PBA this array holds a count for is below this one.
+    pub(crate) fn pba_end(&self) -> Pba {
+        (self.inner.lock().page_table.len() * ENTRIES_PER_PAGE) as Pba
+    }
+
     /// Number of data pages currently allocated (excludes the meta
     /// page and unwritten holes).
     pub fn allocated_data_pages(&self) -> usize {

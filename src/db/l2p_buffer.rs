@@ -431,16 +431,32 @@ impl L2pBuffer {
     /// the post-drain tree state matches the lookup order
     /// (newest-first across the ring's slots).
     pub fn drain_all_slots(&self) -> HashMap<Lba, BufferEntry> {
-        let mut merged: HashMap<Lba, BufferEntry> = HashMap::new();
-        for slot in &self.slots {
-            let mut slot = slot.lock();
-            let drained = match std::mem::replace(&mut *slot, SlotState::Mutable(HashMap::new())) {
+        self.merge_slots(|slot| {
+            match std::mem::replace(slot, SlotState::Mutable(HashMap::new())) {
                 SlotState::Mutable(entries) => entries,
                 SlotState::Frozen { entries, .. } => {
                     Arc::try_unwrap(entries).unwrap_or_else(|entries| (*entries).clone())
                 }
-            };
-            for (lba, entry) in drained {
+            }
+        })
+    }
+
+    /// What [`Self::drain_all_slots`] would return, left in place. The caller
+    /// keeps commits and folds out.
+    pub(crate) fn merged(&self) -> HashMap<Lba, BufferEntry> {
+        self.merge_slots(|slot| match slot {
+            SlotState::Mutable(entries) => entries.clone(),
+            SlotState::Frozen { entries, .. } => (**entries).clone(),
+        })
+    }
+
+    fn merge_slots(
+        &self,
+        entries_of: impl Fn(&mut SlotState) -> HashMap<Lba, BufferEntry>,
+    ) -> HashMap<Lba, BufferEntry> {
+        let mut merged: HashMap<Lba, BufferEntry> = HashMap::new();
+        for slot in &self.slots {
+            for (lba, entry) in entries_of(&mut slot.lock()) {
                 merged
                     .entry(lba)
                     .and_modify(|existing| {

@@ -398,6 +398,44 @@ fn device_free_list_scan_recovers_pages_freed_after_the_last_bitmap() {
     assert!(db.audit_refcounts(8).unwrap().is_clean());
 }
 
+/// Counts a byte cannot hold, mappings of a block no refcount page covers, and
+/// buffered deletes and overwrites, all exact.
+#[test]
+fn audit_counts_past_a_byte_and_past_the_refcount_pages() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::create_with_config(cfg(dir.path())).unwrap();
+    let map = |range: std::ops::Range<Lba>, pba: Option<Pba>| {
+        let mut tx = db.begin();
+        for lba in range {
+            match pba {
+                Some(pba) => tx.l2p_remap(0, lba, lv(pba), None),
+                None => tx.delete(0, lba),
+            };
+        }
+        tx.commit_with_outcomes().unwrap();
+    };
+    map(0..700, Some(1000));
+    map(700..1000, Some(3_000_000));
+    db.flush().unwrap();
+    assert!(db.audit_refcounts(8).unwrap().is_clean());
+
+    // Still in the buffers: 1000 keeps 600 mappings, 3,000,000 none.
+    map(600..700, Some(2000));
+    map(700..1000, None);
+    let audit = db.audit_refcounts(8).unwrap();
+    assert!(audit.is_clean(), "{audit:?}");
+    assert_eq!(audit.pbas, 2);
+
+    db.flush().unwrap();
+    skew(&db, 1000, -400);
+    skew(&db, 2000, 400);
+    let audit = db.audit_refcounts(8).unwrap();
+    assert_eq!((audit.under, audit.over), (1, 1));
+    assert_eq!(audit.samples, [(1000, 200, 600), (2000, 500, 100)]);
+    assert_eq!(db.repair_refcounts(false, 8).unwrap().repaired, 2);
+    assert!(db.audit_refcounts(8).unwrap().is_clean());
+}
+
 #[test]
 fn audit_refuses_snapshots() {
     let dir = TempDir::new().unwrap();

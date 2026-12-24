@@ -2370,6 +2370,20 @@ impl RcShard {
         self.array.iter_live()
     }
 
+    /// See [`PagedRefcountArray::for_each_live_parallel`].
+    pub(crate) fn for_each_live_parallel(
+        &self,
+        threads: usize,
+        visit: impl Fn(Pba, RcEntry) + Sync,
+    ) -> Result<()> {
+        self.array.for_each_live_parallel(threads, visit)
+    }
+
+    /// See [`PagedRefcountArray::pba_end`].
+    pub(crate) fn pba_end(&self) -> Pba {
+        self.array.pba_end()
+    }
+
     /// Number of data pages currently on disk for this shard.
     pub fn allocated_data_pages(&self) -> usize {
         self.array.allocated_data_pages()
