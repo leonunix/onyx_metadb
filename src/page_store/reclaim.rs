@@ -11,8 +11,8 @@ impl PageStore {
         self.free_many(&page_ids, generation)
     }
 
-    /// Mark `page_id` as free. The physical Free-stamp + hole-punch +
-    /// free-list push is **deferred** until [`try_reclaim`] runs and
+    /// Mark `page_id` as free. The physical Free-stamp + hole-punch (of a
+    /// file) + free-list push is **deferred** until [`try_reclaim`] runs and
     /// observes that no live reader could still walk the page (see
     /// [`crate::epoch`] for the safety proof). The on-disk bytes stay
     /// the page's old (still-valid) content during the deferred window,
@@ -129,9 +129,14 @@ impl PageStore {
             )));
         }
         self.check_in_range(page_id)?;
+        if self.is_on_free_list(page_id) {
+            return Ok(false);
+        }
         // Disk Free / zero check: a crash + replay path may already have
         // physically freed this pid in an earlier attempt.
-        if let Ok(existing) = self.device.read_page_unchecked(page_id) {
+        if self.device.needs_free_stamps()
+            && let Ok(existing) = self.device.read_page_unchecked(page_id)
+        {
             if is_zero_page(&existing) {
                 return Ok(false);
             }
@@ -252,55 +257,10 @@ impl PageStore {
             return Ok(Vec::new());
         }
 
-        // Coalesce the pid-sorted selection into contiguous runs to decide
-        // hole-punch boundaries, while building the flat sealed-page list
-        // the device writes (it re-coalesces contiguous ids into WRITEV
-        // SQEs internally).
-        let mut sealed: Vec<(PageId, Arc<Page>)> = Vec::with_capacity(pages.len());
-        let mut punch_jobs: Vec<(PageId, usize)> = Vec::new();
-        let mut reclaimed: Vec<PageId> = Vec::with_capacity(pages.len());
-
-        let mut idx = 0;
-        while idx < pages.len() {
-            let start = pages[idx].0;
-            let mut end = idx + 1;
-            while end < pages.len()
-                && pages[end].0 == pages[end - 1].0 + 1
-                && end - idx < MAX_RECLAIM_RUN_PAGES
-            {
-                end += 1;
-            }
-
-            for (pid, entry) in &pages[idx..end] {
-                let mut page = Page::new(PageHeader::new(PageType::Free, entry.generation));
-                page.seal();
-                sealed.push((*pid, Arc::new(page)));
-                reclaimed.push(*pid);
-            }
-            let count = end - idx;
-            if count >= MIN_PUNCH_HOLE_RUN_PAGES {
-                punch_jobs.push((start, count));
-            }
-            idx = end;
+        if self.device.needs_free_stamps() {
+            self.stamp_free(pages, priority)?;
         }
-
-        // Free-stamp via the device (parallel Free-stamp WRITEV through the
-        // submitters, or pwrite fallback). The old serial
-        // `write_page_run_bytes` loop was the dominant cost (39 s
-        // `flush_reclaim_max_us` on nvme-box) when the backlog exceeded
-        // ~1M pages. Route straight to the device (not the metric-recording
-        // PageStore wrapper) so these background Free-stamps don't pollute the
-        // foreground `meta_io_write` latency/batch gauges — matching the
-        // pre-refactor io_uring reclaim path, which recorded nothing.
-        self.device
-            .write_sealed_page_runs(sealed, IoLaneClass::L2p, priority)?;
-
-        // punch_hole sweep for runs large enough to reclaim physical
-        // space. A fixed-capacity device treats this as a no-op (the
-        // Free-stamp is its reuse marker).
-        for (start, count) in punch_jobs {
-            self.device.punch_run(start, count)?;
-        }
+        let reclaimed: Vec<PageId> = pages.iter().map(|(pid, _)| *pid).collect();
 
         let mut inner = self.inner.lock();
         for &pid in &reclaimed {
@@ -321,6 +281,61 @@ impl PageStore {
         self.high_water_pages
             .store(inner.high_water, Ordering::Relaxed);
         Ok(reclaimed)
+    }
+
+    /// Mark the pages free on disk and punch holes.
+    fn stamp_free(
+        &self,
+        pages: &[(PageId, DeferredFree)],
+        priority: crate::io_submitter::IoPriority,
+    ) -> Result<()> {
+        // Coalesce the pid-sorted selection into contiguous runs to decide
+        // hole-punch boundaries, while building the flat sealed-page list
+        // the device writes (it re-coalesces contiguous ids into WRITEV
+        // SQEs internally).
+        let mut sealed: Vec<(PageId, Arc<Page>)> = Vec::with_capacity(pages.len());
+        let mut punch_jobs: Vec<(PageId, usize)> = Vec::new();
+
+        let mut idx = 0;
+        while idx < pages.len() {
+            let start = pages[idx].0;
+            let mut end = idx + 1;
+            while end < pages.len()
+                && pages[end].0 == pages[end - 1].0 + 1
+                && end - idx < MAX_RECLAIM_RUN_PAGES
+            {
+                end += 1;
+            }
+
+            for (pid, entry) in &pages[idx..end] {
+                let mut page = Page::new(PageHeader::new(PageType::Free, entry.generation));
+                page.seal();
+                sealed.push((*pid, Arc::new(page)));
+            }
+            let count = end - idx;
+            if count >= MIN_PUNCH_HOLE_RUN_PAGES {
+                punch_jobs.push((start, count));
+            }
+            idx = end;
+        }
+
+        // Free-stamp via the device (parallel Free-stamp WRITEV through the
+        // submitters, or pwrite fallback). The old serial
+        // `write_page_run_bytes` loop was the dominant cost (39 s
+        // `flush_reclaim_max_us` on nvme-box) when the backlog exceeded
+        // ~1M pages. Route straight to the device (not the metric-recording
+        // PageStore wrapper) so these background Free-stamps don't pollute the
+        // foreground `meta_io_write` latency/batch gauges — matching the
+        // pre-refactor io_uring reclaim path, which recorded nothing.
+        self.device
+            .write_sealed_page_runs(sealed, IoLaneClass::L2p, priority)?;
+
+        // punch_hole sweep for runs large enough to reclaim physical
+        // space.
+        for (start, count) in punch_jobs {
+            self.device.punch_run(start, count)?;
+        }
+        Ok(())
     }
 
     fn truncate_free_tail_locked(&self, inner: &mut Inner) -> Result<()> {

@@ -371,6 +371,8 @@ pub struct Db {
     /// Cached copy of `Config::rc_condense_interval_cycles` (K). Segments per
     /// shard before a forced condense. Only consulted when persist is on.
     pub(crate) rc_condense_interval_cycles: u64,
+    /// Which shards condense next, so that not all of them do in one checkpoint.
+    rc_condense_turns: Mutex<crate::refcount::condense_turns::CondenseTurns>,
     /// Cached copy of `Config::rc_segment_overlay_max_entries`. Global cap on
     /// unique PBAs across every shard's segment overlay; a shard force-condenses
     /// when its slice is exceeded. Only consulted when persist is on.

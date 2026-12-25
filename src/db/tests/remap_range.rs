@@ -1312,6 +1312,51 @@ fn rc_delta_run_persist_condenses_at_k_interval() {
     assert_eq!(db.get_refcount(208).unwrap(), 1);
 }
 
+/// All shards append in every cycle. They take turns with their condenses all the same: one
+/// cycle that rewrites the pages of all of them holds up everything else on the disks.
+#[test]
+fn rc_condenses_of_the_shards_are_spread_over_the_interval() {
+    const SHARDS: u64 = 16;
+    const K: u64 = 4;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = rc_persist_cfg(dir.path());
+    cfg.shards_per_partition = SHARDS as u32;
+    cfg.rc_condense_interval_cycles = K;
+    let db = Db::create_with_config(cfg.clone()).unwrap();
+    assert_eq!(db.refcount_shards.len() as u64, SHARDS);
+
+    // Every LBA has a refcount page of its own, so that every round reaches all shards.
+    let page = crate::refcount::ENTRIES_PER_PAGE as u64;
+    let pba = |round: u64, lba: u64| 1 + lba * page + round;
+    let mut per_cycle = Vec::new();
+    let mut before = 0;
+    for round in 0..6 * K {
+        for lba in 0..400 {
+            remap(&db, lba, remap_val(pba(round, lba), 1), None);
+        }
+        db.flush().unwrap();
+        let condenses = db.metrics_snapshot().flush_rc_segment_condenses;
+        per_cycle.push(condenses - before);
+        before = condenses;
+        let segments = db.refcount_shards.iter().map(|shard| shard.rc.segment_count() as u64);
+        assert!(segments.max().unwrap() < 2 * K, "a shard waits for too long");
+    }
+    assert!(per_cycle.iter().all(|n| *n <= SHARDS / K), "{per_cycle:?}");
+    // As many of them as without turns: a shard appends K times, then condenses once.
+    let mut turns = per_cycle[K as usize..].windows(K as usize + 1);
+    assert!(turns.all(|turn| turn.iter().sum::<u64>() == SHARDS), "{per_cycle:?}");
+    let check = |db: &Db| {
+        for lba in 0..400 {
+            let last = 6 * K - 1;
+            assert_eq!(db.get_refcount(pba(last, lba)).unwrap(), 1, "lba {lba}");
+            assert_eq!(db.get_refcount(pba(last - 1, lba)).unwrap(), 0, "lba {lba}");
+        }
+    };
+    check(&db);
+    drop(db);
+    check(&Db::open_with_config(cfg).unwrap());
+}
+
 /// P0 REGRESSION (the box-caught premature-free): crash between an append
 /// checkpoint's segment write and the manifest commit, on the PRODUCTION path
 /// (rc-authoritative OFF → rc is driven by dedup membership). The deduped block's

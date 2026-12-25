@@ -215,13 +215,13 @@ pub fn seal_free_list_run(
     generation: Lsn,
 ) -> Result<Vec<(PageId, Arc<Page>)>> {
     let data_pages = free_list_run_data_pages(bitmap.len());
-    debug_assert!(
-        data_pages <= run.len(),
-        "free-list bitmap ({} B, {} data pages) overflows its {}-page run",
-        bitmap.len(),
-        data_pages,
-        run.len(),
-    );
+    if data_pages > run.len() {
+        return Err(MetaDbError::Corruption(format!(
+            "free-list bitmap ({} B, {data_pages} data pages) overflows its {}-page run",
+            bitmap.len(),
+            run.len(),
+        )));
+    }
     // stream = [byte_len u64][capacity_pages u64][bitmap...], spread across pages.
     let mut stream = Vec::with_capacity(FREE_LIST_RUN_HEADER + bitmap.len());
     stream.extend_from_slice(&(bitmap.len() as u64).to_le_bytes());

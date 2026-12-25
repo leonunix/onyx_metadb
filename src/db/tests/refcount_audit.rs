@@ -352,50 +352,165 @@ fn exiting_right_after_a_condense_on_open_leaks_nothing() {
     assert!(lost.is_empty(), "open leaked {} pages: {lost:?}", lost.len());
 }
 
-/// `device_free_list_scan_on_open` returns pages the bitmap lost — here a
-/// page freed and Free-stamped after the last publish, then a crash — and the
+/// The offline rebuild returns pages the bitmap lost — `device_free_list_scan_on_open`
+/// one that an older version freed and Free-stamped after the last publish, then a
+/// crash, `reclaim_orphans_on_open` one that nothing on disk says is free — and the
 /// recovered list survives a normal reopen.
 #[test]
-fn device_free_list_scan_recovers_pages_freed_after_the_last_bitmap() {
+fn offline_rebuild_recovers_pages_the_bitmap_lost() {
     let dir = TempDir::new().unwrap();
     let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
     let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
-    let lost_pid = {
+    let (lost_pid, orphan) = {
         let db = create_device(&page_device, &journal_device, dir.path());
         populate(&db);
         let pid = db.page_store.allocate().unwrap();
+        let orphan = db.page_store.allocate().unwrap();
         let mut page = crate::page::Page::new(crate::page::PageHeader::new(
             crate::page::PageType::PagedLeaf,
             1,
         ));
         page.seal();
         db.page_store.write_page(pid, &page).unwrap();
+        db.page_store.write_page(orphan, &page).unwrap();
         db.flush().unwrap();
         db.drain_deferred_reclaim_durable().unwrap();
-        // After the last publish: freed + Free-stamped, never persisted.
-        db.page_store.free(pid, 1).unwrap();
-        db.page_store.try_reclaim().unwrap();
-        pid
+        // After the last publish: Free-stamped, never persisted.
+        let mut stamp = crate::page::Page::new(crate::page::PageHeader::new(
+            crate::page::PageType::Free,
+            1,
+        ));
+        stamp.seal();
+        db.page_store.write_page(pid, &stamp).unwrap();
+        (pid, orphan)
     };
     {
         let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
         assert_eq!(free_but_off_list(&db), vec![lost_pid], "self-proof");
+        assert!(!db.page_store.is_on_free_list(orphan), "self-proof");
     }
 
     let mut scan_cfg = device_cfg(dir.path());
     scan_cfg.device_free_list_scan_on_open = true;
+    scan_cfg.reclaim_orphans_on_open = true;
     {
         let db = open_device(scan_cfg, &page_device, &journal_device);
         assert!(free_but_off_list(&db).is_empty());
         assert!(db.page_store.is_on_free_list(lost_pid));
+        assert!(db.page_store.is_on_free_list(orphan));
         assert!(db.audit_refcounts(8).unwrap().is_clean());
         db.flush().unwrap();
         db.drain_deferred_reclaim_durable().unwrap();
     }
     let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
     assert!(free_but_off_list(&db).is_empty(), "the rebuilt list must persist");
+    assert!(db.page_store.is_on_free_list(orphan));
     assert!(unallocatable_pages(&db).is_empty());
     assert!(db.audit_refcounts(8).unwrap().is_clean());
+}
+
+/// A device that is full of pages the bitmap lost cannot even finish its own
+/// recovery, which condenses. The offline rebuild finds them before that.
+#[test]
+fn offline_rebuild_opens_a_device_full_of_lost_pages() {
+    const PAGES: u64 = 32_768;
+    const LBAS: u64 = 8000;
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(PAGES));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    let mut cfg = device_cfg(dir.path());
+    cfg.bfg_threads_enabled = true;
+    cfg.rc_checkpoint_streaming_enabled = true;
+    cfg.rc_delta_run_persist_enabled = true;
+    cfg.rc_condense_interval_cycles = 1_000_000;
+    let open = |cfg: &Config| {
+        Db::open_on_device_with_faults(
+            cfg.clone(),
+            FaultController::disabled(),
+            page_device.clone(),
+            journal_device.clone(),
+        )
+    };
+    let lost = {
+        let db = Db::create_on_device_with_faults(
+            cfg.clone(),
+            FaultController::disabled(),
+            page_device.clone(),
+            journal_device.clone(),
+        )
+        .unwrap();
+        let write = |round: u64| {
+            for i in 0..LBAS {
+                let mut tx = db.begin();
+                tx.l2p_remap(0, i, lv(40_000 + i * 4000 + round), None);
+                tx.commit_with_outcomes().unwrap();
+            }
+            db.flush().unwrap();
+        };
+        write(0);
+        // Lost: taken, and in no list when this is published. The last flush
+        // finds a few pages, the condense of the open needs one for each block.
+        let left = PAGES - db.page_store.high_water() + db.page_store.free_list_len() as u64;
+        let lost = db.page_store.allocate_batch(left as usize - 5000).unwrap();
+        let mut page = crate::page::Page::new(crate::page::PageHeader::new(
+            crate::page::PageType::PagedLeaf,
+            1,
+        ));
+        page.seal();
+        for &pid in &lost {
+            db.page_store.write_page(pid, &page).unwrap();
+        }
+        write(1);
+        lost.len()
+    };
+    let error = open(&cfg).err().expect("it has no room to condense in");
+    assert!(matches!(error, MetaDbError::CapacityExhausted { .. }), "{error:?}");
+
+    let mut offline = cfg.clone();
+    offline.device_free_list_scan_on_open = true;
+    offline.reclaim_orphans_on_open = true;
+    {
+        let db = open(&offline).unwrap();
+        db.flush().unwrap();
+        db.drain_deferred_reclaim_durable().unwrap();
+    }
+    let db = open(&cfg).unwrap();
+    // Those at the end were given up instead of listed.
+    let unused = PAGES - db.page_store.high_water() + db.page_store.free_list_len() as u64;
+    assert!(unused > lost as u64 / 2, "{unused} of {lost}");
+    assert!(db.audit_refcounts(8).unwrap().is_clean());
+    assert!(unallocatable_pages(&db).is_empty());
+    for lba in 0..LBAS {
+        assert_eq!(db.get(0, lba).unwrap(), Some(lv(40_000 + lba * 4000 + 1)));
+    }
+}
+
+/// A page that was reserved and never written holds what the disk had there
+/// before metadb came. Once it is free that is nobody's business.
+#[test]
+fn verify_does_not_mind_old_data_in_free_pages() {
+    let dir = TempDir::new().unwrap();
+    let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
+    let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
+    let mut old = crate::page::Page::zeroed();
+    old.bytes_mut().fill(0xa5);
+    for pid in 0..16_384 {
+        let lane = crate::page_store::IoLaneClass::L2p;
+        crate::page_store::PageDevice::write_page(&*page_device, pid, &old, lane).unwrap();
+    }
+    {
+        let db = create_device(&page_device, &journal_device, dir.path());
+        populate(&db);
+        let reserved = db.page_store.allocate_batch(64).unwrap();
+        db.flush().unwrap();
+        db.page_store.free_many(&reserved, 1).unwrap();
+        db.drain_deferred_reclaim_durable().unwrap();
+    }
+    let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
+    let report = db.verify(crate::verify::VerifyOptions::default()).unwrap();
+    assert!(report.free_pages >= 64);
+    assert!(report.is_clean(), "{:?}", report.issues);
+    assert!(report.orphan_pages.is_empty());
 }
 
 /// Counts a byte cannot hold, mappings of a block no refcount page covers, and

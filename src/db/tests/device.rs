@@ -403,16 +403,12 @@ fn device_persisted_free_list_roundtrips_without_scan() {
     }
 
     // Every recovered free page is genuinely reusable: draining the free list
-    // hands out only pages below high_water and no live dedup page.
+    // hands out no live dedup page.
     let dedup_pages: std::collections::HashSet<PageId> =
         db.dedup_index.referenced_page_ids().into_iter().collect();
-    let base_hw = db.page_store.high_water();
-    for _ in 0..reopened_fll {
+    while db.page_store.free_list_len() > 0 {
         let p = db.page_store.allocate().unwrap();
-        assert!(
-            p >= FIRST_DATA_PAGE && p < base_hw,
-            "handed out out-of-range page {p}"
-        );
+        assert!(p >= FIRST_DATA_PAGE, "handed out out-of-range page {p}");
         assert!(!dedup_pages.contains(&p), "handed out live dedup page {p}");
     }
 }

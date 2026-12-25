@@ -15,6 +15,7 @@
 //!   falls back to the array on miss.
 
 pub mod array;
+pub(crate) mod condense_turns;
 pub mod delta;
 pub(crate) mod delta_run;
 pub mod overlay;

@@ -60,9 +60,8 @@ pub fn set_checkpoint_pool_enabled(enabled: bool) {
     POOL_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-/// Seal the L2P shards' dirty pages on the pool instead of one shard after
-/// another on the sync thread. Default OFF: an explicit A/B until the box run
-/// lands.
+/// Seal the L2P shards' dirty pages, and build the RC shards' page maps, on the
+/// pool instead of one shard after another on the sync thread.
 ///
 /// The seal (a clone + CRC per dirty page) was the IO phase's only serial
 /// stage: onyx pure write 2026-10-19 measured 1.27 s of a 6.2 s checkpoint for
@@ -71,7 +70,7 @@ pub fn set_checkpoint_pool_enabled(enabled: bool) {
 /// the pure-write ceiling. Every shard's seal reads only its own immutable
 /// snapshot, so shards are independent; results are collected in input order
 /// on both paths. Read per checkpoint, so it flips inside one process.
-static PARALLEL_SEAL: AtomicBool = AtomicBool::new(false);
+static PARALLEL_SEAL: AtomicBool = AtomicBool::new(true);
 /// Checkpoints whose seal ran on the pool — the switch's self-proof.
 static PARALLEL_SEAL_RUNS: AtomicU64 = AtomicU64::new(0);
 

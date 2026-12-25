@@ -129,7 +129,13 @@ pub fn verify_page_store(
         ..VerifyReport::default()
     };
 
-    let mut free_pages = BTreeSet::new();
+    // What the open store may hand out. After an open that is more than the
+    // manifest lists: a replayed drop has freed its pages, for example.
+    let (high_water, bitmap) = page_store.snapshot_free_bitmap_and_high_water();
+    let mut free_pages: BTreeSet<PageId> =
+        crate::manifest::catalog::decode_free_list_bitmap(&bitmap, high_water)
+            .into_iter()
+            .collect();
     // The only live pages allowed to look free are the intentionally unwritten
     // growth-reserve tail of a persisted free-list bitmap run. Restrict the
     // exception to those exact pids: a zero/Free page reachable from any other
@@ -143,6 +149,23 @@ pub fn verify_page_store(
     // (used below to flag a live page that didn't survive the byte scan).
     let mut scanned_pids: HashSet<PageId> = HashSet::new();
     let mut typed_pages: BTreeMap<PageId, PageType> = BTreeMap::new();
+    // Device backends persist the free list as a bitmap, and that also lists pages
+    // superseded or awaiting reclaim when the manifest was written: free after
+    // a restart. Nothing in the pages themselves says so, and one that was never
+    // written holds whatever the disk had there. (A live page among them is
+    // flagged below as both live and free.)
+    if manifest.manifest.free_list_head != NULL_PAGE {
+        match crate::manifest::catalog::read_free_list_run(page_store, manifest.manifest.free_list_head)
+        {
+            Ok(bitmap) => free_pages.extend(crate::manifest::catalog::decode_free_list_bitmap(
+                &bitmap,
+                manifest.manifest.page_high_water,
+            )),
+            Err(err) => report
+                .issues
+                .push(format!("persisted free-list bitmap unreadable: {err}")),
+        }
+    }
     for pid in FIRST_DATA_PAGE..page_store.high_water() {
         report.scanned_pages += 1;
         let raw = match page_store.read_page_unchecked(pid) {
@@ -157,9 +180,11 @@ pub fn verify_page_store(
             continue;
         }
         if let Err(err) = raw.verify(pid) {
-            report
-                .issues
-                .push(format!("page {pid} failed verify: {err}"));
+            if !free_pages.contains(&pid) && !free_list_reserve.contains(&pid) {
+                report
+                    .issues
+                    .push(format!("page {pid} failed verify: {err}"));
+            }
             continue;
         }
         match raw.header() {
@@ -175,22 +200,6 @@ pub fn verify_page_store(
                 .push(format!("page {pid} header decode failed: {err}")),
         }
     }
-    // Device backends persist the free list as a bitmap that also lists pages
-    // superseded or awaiting reclaim when the manifest was written: free after
-    // a restart, but possibly never Free-stamped. Count them free too (a live
-    // page among them is then flagged below as both live and free).
-    if manifest.manifest.free_list_head != NULL_PAGE {
-        match crate::manifest::catalog::read_free_list_run(page_store, manifest.manifest.free_list_head)
-        {
-            Ok(bitmap) => free_pages.extend(crate::manifest::catalog::decode_free_list_bitmap(
-                &bitmap,
-                manifest.manifest.page_high_water,
-            )),
-            Err(err) => report
-                .issues
-                .push(format!("persisted free-list bitmap unreadable: {err}")),
-        }
-    }
     report.free_pages = free_pages.len();
 
     // BFG: per-L2P-page refcounting was DELETED, so there is no
@@ -204,9 +213,9 @@ pub fn verify_page_store(
         Ok(live) => {
             report.live_pages = live.refs.len();
             for (pid, _expected) in &live.refs {
-                if free_pages.contains(pid) && free_list_reserve.contains(pid) {
-                    // Reserved bitmap capacity carries no live bytes. It may be
-                    // all-zero, or Free-stamped by an older buggy open that
+                if free_list_reserve.contains(pid) {
+                    // Reserved bitmap capacity carries no live bytes. It was never
+                    // written, or Free-stamped by an older buggy open that
                     // installed it from a stale bitmap; device-open ownership
                     // reconciliation now keeps either form out of allocation.
                     continue;
@@ -742,19 +751,32 @@ pub(crate) fn reachable_l2p_head_pbas(
     Ok(pbas)
 }
 
+fn live_pages_of(page_store: &Arc<PageStore>, manifest: &Manifest) -> Result<LivePages> {
+    let loaded = LoadedManifest {
+        slot: NULL_PAGE,
+        sequence: 0,
+        manifest: manifest.clone(),
+    };
+    collect_live_pages(page_store, &loaded)
+}
+
+/// The pages of `range` that the manifest does not lead to. They are free,
+/// whatever is in them.
+pub(crate) fn pages_nothing_reaches(
+    page_store: &Arc<PageStore>,
+    manifest: &Manifest,
+    range: std::ops::Range<PageId>,
+) -> Result<Vec<PageId>> {
+    let live = live_pages_of(page_store, manifest)?;
+    Ok(range.filter(|pid| !live.contains(*pid)).collect())
+}
+
 pub(crate) fn reclaim_orphan_pages(
     page_store: &Arc<PageStore>,
     manifest: &Manifest,
     generation: Lsn,
 ) -> Result<usize> {
-    let live = collect_live_pages(
-        page_store,
-        &LoadedManifest {
-            slot: NULL_PAGE,
-            sequence: 0,
-            manifest: manifest.clone(),
-        },
-    )?;
+    let live = live_pages_of(page_store, manifest)?;
     let mut reclaimed = 0usize;
     for pid in FIRST_DATA_PAGE..page_store.high_water() {
         // Already free: e.g. a page an unpublished checkpoint wrote after the

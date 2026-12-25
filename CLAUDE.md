@@ -24,7 +24,7 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 | db | `src/db.rs` + `src/db/*.rs` | `Db` facade：shard 路由、apply gate、commit_ops、L2P / refcount / dedup / snapshot / volume lifecycle 入口 |
 | tx | `src/tx.rs` | `Transaction`：累积 `WalOp`，一次 `commit()` = 一条 WAL 记录、一次 group fsync |
 | wal | `src/wal/` | Append-only segment 文件 + group commit writer + recovery |
-| page_store | `src/page_store.rs` | 4 KiB page 分配/释放/读/写（Linux O_DIRECT），free list 打开时重建，writeback worker（in-flight pid 保护） |
+| page_store | `src/page_store.rs` | 4 KiB page 分配/释放/读/写（Linux O_DIRECT），free list 打开时从 bitmap 读回（device）或重建（file），writeback worker（in-flight pid 保护） |
 | manifest | `src/manifest.rs` + `src/manifest/` | 双缓冲 manifest：volume entries（含 ordinal + drop pending）、shard roots、dedup level heads / shard heads、checkpoint_lsn、WAL tail |
 | paged | `src/paged/` | Paged COW radix tree（用于 L2P）；leaf compact codec、read view、index pin |
 | paged_meta | `src/paged_meta.rs` | 把 paged radix 复用给非-L2P 用途的薄壳（refcount array 复用 page IO + COW；legacy paged_reverse 也走这里） |
@@ -145,7 +145,17 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   condense-on-open、restore）在 commit 前调
   `helpers::stage_cold_commit_restart_free`。**新增"commit 之后才 free"的路径必须同样登记**，否则每次
   崩溃（或离线工具 open 完就退出）都会永久漏页——bitmap 读入后没有任何东西会再找回它们
-  （`metadb-rebuild-free-list` / `Config::device_free_list_scan_on_open` 是唯一的离线回收）。
+  （`metadb-rebuild-free-list` = `Config::device_free_list_scan_on_open` + `reclaim_orphans_on_open` 是唯一的
+  离线回收）。device 后端的页释放时**不写盘**（`PageDevice::needs_free_stamps`）：盘上看不出一页是不是空闲，只有
+  bitmap 知道；file 后端仍写 Free 戳。
+- **一起写的页要一起分配**（`PageStore::allocate_batch`）：`FreePages` 先给整段 64 页都空闲的字，再给空闲页最多的字，
+  整字用完后 device 宁可先往高水位以上取（`prefers_new_space`，最多到"空闲页占一半"）。逐页 `allocate()` 会让一次
+  checkpoint 变成几十万个散落的 4 KiB 写，镜像和 RAID6 都吃不消（2026-12-25：27.7 万个请求/s 降到 1.6 万）。
+  相邻的字又要**隔得远**（`next_word` 每次跳设备长度的 0.618）：镜像 LD 上相邻的地址都在同两块盘里，按顺序拿会让整个
+  checkpoint 压在两块盘上，写日志在那里排队（固定负载写 p99 0.5 → 2.2 ms）。找字必须按组找（`groups`）：空闲的字成片
+  分布，逐字找一次要扫几百万个，而且占着分配锁（大卷上写停过 60 s）。
+- **checkpoint 的 IO 阶段里不要留逐 shard 的串行计算**：封页（clone + CRC）和 rc page map 都在 `ckpt_pool` 上并行
+  （`set_parallel_seal_enabled`，默认开）。串行时它们占这一阶段的一半，而 checkpoint 不完，LV2 环就不放空间。
 - **open 的 lifecycle replay**（崩溃后重放 checkpoint 之后的 Discard / drop / clone 记录）：合成 LSN 从
   `max(checkpoint_lsn, max durable_seq) + 1` 起编（buffer 模式下 `checkpoint_lsn` = min durable_seq 常为 0，
   从它起编会让 replay 的 COW 页 birth 低于 snapshot、rc delta 被 replay-skip 吞掉、clone 的 B 偏低）；replay

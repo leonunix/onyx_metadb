@@ -858,19 +858,22 @@ impl PagedRefcountArray {
         let mut clean_positions = Vec::new();
         {
             let mut inner = self.inner.lock();
+            // All fresh pids at once, for the fold writes them together.
+            let needs_fresh = |page_idx: &&usize| {
+                let page_id = inner.page_table.get(**page_idx).copied().unwrap_or(0);
+                page_id == 0 || !inner.private.contains(&page_id)
+            };
+            let fresh_count = page_idxs.iter().filter(needs_fresh).count();
+            let mut fresh_ids = match fresh_count {
+                0 => Vec::new(),
+                count => self.page_store.allocate_batch(count)?,
+            };
             for &page_idx in page_idxs {
                 if page_idx >= inner.page_table.len() {
                     inner.page_table.resize(page_idx + 1, 0);
                 }
                 if inner.page_table[page_idx] == 0 {
-                    let page_id = match self.page_store.allocate() {
-                        Ok(page_id) => page_id,
-                        Err(err) => {
-                            drop(inner);
-                            self.abort_unstaged_page_bases(page_bases);
-                            return Err(err);
-                        }
-                    };
+                    let page_id = fresh_ids.pop().expect("counted above");
                     inner.page_table[page_idx] = page_id;
                     inner.dirty.push(page_idx);
                     inner.private.insert(page_id);
@@ -909,14 +912,7 @@ impl PagedRefcountArray {
                     // fresh pid. The swing happens with the base read below
                     // (`base == None` until then), and the published pid stays
                     // intact until the root that drops it is durable.
-                    let fresh = match self.page_store.allocate() {
-                        Ok(fresh) => fresh,
-                        Err(err) => {
-                            drop(inner);
-                            self.abort_unstaged_page_bases(page_bases);
-                            return Err(err);
-                        }
-                    };
+                    let fresh = fresh_ids.pop().expect("counted above");
                     inner.private.insert(fresh);
                     page_bases.push(StagePageBase {
                         page_idx,
@@ -1161,20 +1157,12 @@ impl PagedRefcountArray {
     /// Segment pages are immutable and read only at condense/open-replay, so
     /// they are NOT inserted into the page cache here.
     pub(super) fn write_segment_pages(&self, pages: Vec<Arc<Page>>) -> Result<Vec<PageId>> {
-        let mut pids = Vec::with_capacity(pages.len());
-        let mut sealed: Vec<(PageId, Arc<Page>)> = Vec::with_capacity(pages.len());
-        for page in pages {
-            match self.page_store.allocate() {
-                Ok(pid) => {
-                    pids.push(pid);
-                    sealed.push((pid, page));
-                }
-                Err(err) => {
-                    self.free_segment_pages(&pids);
-                    return Err(err);
-                }
-            }
+        if pages.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut pids = self.page_store.allocate_batch(pages.len())?;
+        pids.reverse();
+        let sealed = pids.iter().copied().zip(pages).collect();
         if let Err(err) = self
             .page_store
             .write_sealed_page_runs_for_class(sealed, IoLaneClass::Refcount)

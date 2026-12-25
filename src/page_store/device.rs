@@ -114,12 +114,19 @@ pub trait PageDevice: Send + Sync {
     fn truncate_to(&self, pages: u64) -> Result<()>;
 
     /// Punch a hole over the page run `[start_page, start_page + count)`.
-    /// A file uses `FALLOC_FL_PUNCH_HOLE`; a fixed device is a no-op (the
-    /// `Free`-typed page stamp is the reuse marker there).
+    /// A file uses `FALLOC_FL_PUNCH_HOLE`; a fixed device is a no-op.
     fn punch_run(&self, start_page: PageId, count: usize) -> Result<()>;
 
     /// `Some(n)` for a fixed-capacity device, `None` for a growable file.
     fn capacity_pages(&self) -> Option<u64>;
+
+    /// Whether a page must say on disk that it is free. Opening a file finds
+    /// the free pages by looking at all of them. For a device the manifest
+    /// saves a bitmap, and a stamp per freed page would be as many writes as
+    /// the checkpoint itself has, scattered over the disks.
+    fn needs_free_stamps(&self) -> bool {
+        self.capacity_pages().is_none()
+    }
 
     /// Widen a fixed-capacity device's ceiling to `new_pages` after the host has
     /// extended the backing store online (onyx `extend_ld` on the meta LD).
@@ -605,7 +612,7 @@ impl PageDevice for MemDevice {
     }
 
     fn punch_run(&self, _start_page: PageId, _count: usize) -> Result<()> {
-        // No hole-punch on a fixed device; the Free-stamp is the reuse marker.
+        // No hole-punch on a fixed device.
         Ok(())
     }
 
@@ -796,7 +803,7 @@ impl PageDevice for BlockPageDevice {
     }
 
     fn punch_run(&self, _start_page: PageId, _count: usize) -> Result<()> {
-        // No hole-punch on a fixed device; the Free-stamp is the reuse marker.
+        // No hole-punch on a fixed device.
         Ok(())
     }
 

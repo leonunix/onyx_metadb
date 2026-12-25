@@ -1024,10 +1024,6 @@ impl Db {
             crate::metrics::CheckpointSyncPhase::SampleWaitRefcount,
         );
         let rc_drain_started = std::time::Instant::now();
-        // v27 condense triggers, captured for the per-shard dispatch closure.
-        let rc_condense_k = self.rc_condense_interval_cycles;
-        let rc_overlay_per_shard_cap =
-            (self.rc_segment_overlay_max_entries / self.refcount_shards.len().max(1)).max(1);
         let forced_flush = matches!(kind, crate::metrics::FlushKind::Forced);
         // One job per selected shard. `rc_shard_job` is the body both execution
         // paths run; only WHERE it runs differs.
@@ -1041,18 +1037,12 @@ impl Db {
         let persist_condense =
             bfg_threads_enabled && rc_checkpoint_streaming_enabled && rc_delta_run_persist_enabled;
         // v27: a persisting shard appends a durable delta-run segment instead
-        // of folding the base array — UNLESS condense is due (K segments,
-        // overlay cap, or a Forced sweep with any un-condensed segment), in
-        // which case it folds every segment + the frozen slot back into the
-        // base and empties the directory.
-        let condense_due = |shard: &crate::db::Shard| {
-            let segments = shard.rc.segment_count() as u64;
-            (rc_condense_k > 0 && segments >= rc_condense_k)
-                || shard.rc.segment_overlay_entries() as u64 > rc_overlay_per_shard_cap as u64
-                // Forced sweep drains a shard that has segments but nothing new
-                // to append (an append would no-op, leaving them un-drained).
-                || (forced_flush && segments > 0 && shard.rc.frozen_slot_is_empty(bfg))
-        };
+        // of folding the base array, UNLESS it is its turn to condense
+        // (`refcount::condense_turns`): then it folds every segment + the frozen
+        // slot back into the base and empties the directory. A Forced sweep does
+        // that to a shard that has segments but nothing new to append (an append
+        // would no-op, leaving them un-drained).
+        //
         // A condense rewrites the shard's base pages copy-on-write: fresh pages
         // up to the shard's whole table, the old ones free only after the
         // publish and their reclaim. On a fixed-capacity device admit only the
@@ -1062,26 +1052,47 @@ impl Db {
         // up. Without this a backlog of condenses ran the meta LD into
         // CapacityExhausted (box 2026-10-16).
         let condense_admitted: Vec<bool> = {
-            let mut admitted = vec![true; self.refcount_shards.len()];
-            if persist_condense && let Some(capacity) = self.page_store.capacity_pages() {
-                let headroom = capacity
-                    .saturating_sub(self.page_store.high_water())
-                    .saturating_add(self.page_store.free_list_len() as u64);
-                let mut budget = headroom.saturating_sub(capacity / 32) / 2;
+            let mut admitted = vec![false; self.refcount_shards.len()];
+            if persist_condense {
+                let loads: Vec<_> = self
+                    .refcount_shards
+                    .iter()
+                    .enumerate()
+                    .filter(|(s_idx, _)| selected.rc[*s_idx])
+                    .map(|(s_idx, shard)| {
+                        let segments = shard.rc.segment_count() as u64;
+                        crate::refcount::condense_turns::ShardLoad {
+                            shard: s_idx,
+                            segments,
+                            entries: shard.rc.segment_overlay_entries() as u64,
+                            forced: forced_flush
+                                && segments > 0
+                                && shard.rc.frozen_slot_is_empty(bfg),
+                        }
+                    })
+                    .collect();
+                let mut budget = self.page_store.capacity_pages().map(|capacity| {
+                    let headroom = capacity
+                        .saturating_sub(self.page_store.high_water())
+                        .saturating_add(self.page_store.free_list_len() as u64);
+                    (headroom.saturating_sub(capacity / 32) / 2, headroom, capacity)
+                });
                 let mut deferred = 0u64;
-                for (s_idx, shard) in self.refcount_shards.iter().enumerate() {
-                    if !selected.rc[s_idx] || !condense_due(shard) {
-                        continue;
+                let fits = |s_idx: usize| {
+                    if let Some((budget, ..)) = &mut budget {
+                        let need = self.refcount_shards[s_idx].rc.condense_page_estimate() as u64;
+                        if need > *budget {
+                            deferred += 1;
+                            return false;
+                        }
+                        *budget -= need;
                     }
-                    let need = shard.rc.condense_page_estimate() as u64;
-                    if need <= budget {
-                        budget -= need;
-                    } else {
-                        admitted[s_idx] = false;
-                        deferred += 1;
-                    }
+                    true
+                };
+                for s_idx in self.rc_condense_turns.lock().next(&loads, fits) {
+                    admitted[s_idx] = true;
                 }
-                if deferred > 0 {
+                if let (Some((_, headroom, capacity)), true) = (budget, deferred > 0) {
                     self.metrics.record_rc_condense_deferred_headroom(deferred);
                     warn_condense_deferred(deferred, headroom, capacity);
                 }
@@ -1090,7 +1101,7 @@ impl Db {
         };
         let rc_shard_job = |s_idx: usize, shard: &crate::db::Shard| {
             if persist_condense {
-                if condense_due(shard) && condense_admitted[s_idx] {
+                if condense_admitted[s_idx] {
                     shard
                         .rc
                         .condense(&[(bfg & (crate::bfg::BFG_SIZE as u64 - 1)) as usize])
@@ -1439,11 +1450,16 @@ impl Db {
         // v27: segment DATA pages a condense folded — freed after the commit
         // (the segments are no longer referenced by any manifest).
         let mut rc_condense_segment_free: Vec<PageId> = Vec::new();
+        let mut prebuilt = self.prebuild_rc_maps(&refcount_checkpoints);
         for (s_idx, ckpt_opt) in refcount_checkpoints.iter().enumerate() {
             let Some(ckpt) = ckpt_opt else { continue };
             let shard = &self.refcount_shards[s_idx];
             let rc_meta_started = std::time::Instant::now();
-            match shard.rc.build_map() {
+            let built = match prebuilt.as_mut() {
+                Some(maps) => maps.next().expect("one map per selected RC shard").1,
+                None => shard.rc.build_map(),
+            };
+            match built {
                 Ok(map) => {
                     if let Some(map) = &map {
                         sealed_pages.extend(map.sealed().iter().cloned());
@@ -1454,6 +1470,13 @@ impl Db {
                     rc_maps[s_idx] = map;
                 }
                 Err(err) => {
+                    let others = prebuilt.into_iter().flatten();
+                    let others = others.filter_map(|(s_idx, map)| Some((s_idx, map.ok()?)));
+                    for (s_idx, map) in rc_maps.into_iter().enumerate().chain(others) {
+                        if let Some(map) = map {
+                            self.refcount_shards[s_idx].rc.abort_map(map);
+                        }
+                    }
                     self.metrics
                         .record_flush_io_rc_meta(rc_meta_started.elapsed());
                     let io_elapsed = io_started.elapsed();
@@ -2668,6 +2691,36 @@ impl Db {
         self.metrics.record_flush_io_seal(started.elapsed());
         crate::ckpt_pool::note_parallel_seal_run();
         Some(results.into_iter())
+    }
+
+    /// The page maps of all RC shards in `refcount_checkpoints`, built on the
+    /// checkpoint pool under the same switch as the seal: each one copies its
+    /// shard's whole table, 90 MB together on a 43 TiB device. `None` = the
+    /// caller builds one after another.
+    #[allow(clippy::type_complexity)]
+    fn prebuild_rc_maps(
+        &self,
+        refcount_checkpoints: &[Option<crate::refcount::shard::RcCheckpoint>],
+    ) -> Option<std::vec::IntoIter<(usize, Result<Option<crate::refcount::array::RcMapCheckpoint>>)>>
+    {
+        if !crate::ckpt_pool::parallel_seal_enabled() {
+            return None;
+        }
+        let pool = self
+            .ckpt_pool
+            .as_ref()
+            .filter(|_| crate::ckpt_pool::checkpoint_pool_enabled())?;
+        let started = std::time::Instant::now();
+        let maps: Vec<_> = pool.install(|| {
+            use rayon::prelude::*;
+            (0..refcount_checkpoints.len())
+                .into_par_iter()
+                .filter(|&s_idx| refcount_checkpoints[s_idx].is_some())
+                .map(|s_idx| (s_idx, self.refcount_shards[s_idx].rc.build_map()))
+                .collect()
+        });
+        self.metrics.record_flush_io_rc_meta(started.elapsed());
+        Some(maps.into_iter())
     }
 
     /// Sparse-checkpoint variant of the L2P abort path: walks the

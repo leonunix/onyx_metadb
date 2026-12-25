@@ -2,31 +2,62 @@
 
 use crate::types::{FIRST_DATA_PAGE, PageId};
 
+/// Pages that one word of the bitmap covers: 256 KiB of the device.
+const WORD_PAGES: usize = 64;
+/// Words that are counted together: 256 MiB of the device.
+const GROUP_WORDS: usize = 1024;
+
+/// How many words have n free pages.
+type Words = [u32; WORD_PAGES + 1];
+
+/// Pages are handed out in the order of their ids, all free ones of a word
+/// before the next word, and words with many of them are preferred. A
+/// checkpoint sorts what it writes, so its pages leave as large requests;
+/// scattered ones cost the disks a request per page, 200k a second on the box.
+///
+/// The next word is far away from the last one: a mirrored device keeps
+/// neighbouring ones on the same two disks, and those had to take a whole
+/// checkpoint while the others had nothing to do.
 pub(super) struct FreePages {
     /// One bit per page from [`FIRST_DATA_PAGE`] to the high-water mark, set
     /// iff the page is free. This is what a manifest persists.
     bitmap: Vec<u8>,
     /// Set bits in `bitmap`.
     len: usize,
-    /// Every free page, the last freed on top. It also holds pages a run took
-    /// or the tail lost since they were pushed; their bit is clear, and
-    /// whoever meets them drops them. Searching the stack for them would cost
-    /// its whole length, hundreds of millions of pages on a large device.
-    stack: Vec<PageId>,
+    words: Words,
+    /// The same for each [`GROUP_WORDS`] words. Those with many free pages lie
+    /// together, so that a search word by word may pass millions of others.
+    groups: Vec<Words>,
+    /// Word that pages are taken from until it has none left.
+    open: usize,
+    /// Where the last search for one started.
+    at: usize,
     /// Bitmap word where the next search for a run starts.
     cursor: usize,
 }
 
 impl FreePages {
-    pub(super) fn new(high_water: u64, mut free: Vec<PageId>) -> Self {
+    pub(super) fn new(high_water: u64, free: Vec<PageId>) -> Self {
+        let mut bitmap = vec![0; bitmap_len(high_water)];
+        for pid in free {
+            if (FIRST_DATA_PAGE..high_water).contains(&pid) {
+                let (byte, bit) = position(pid);
+                bitmap[byte] |= bit;
+            }
+        }
         let mut pages = Self {
-            bitmap: vec![0; bitmap_len(high_water)],
+            bitmap,
             len: 0,
-            stack: Vec::new(),
+            words: [0; WORD_PAGES + 1],
+            groups: Vec::new(),
+            open: 0,
+            at: 0,
             cursor: 0,
         };
-        free.retain(|&pid| (FIRST_DATA_PAGE..high_water).contains(&pid) && pages.mark(pid, true));
-        pages.stack = free;
+        pages.count_words(0);
+        for word in 0..pages.word_count() {
+            pages.len += pages.word(word).count_ones() as usize;
+        }
         pages
     }
 
@@ -45,27 +76,35 @@ impl FreePages {
 
     /// Follow a high-water mark that moved up.
     pub(super) fn grow(&mut self, high_water: u64) {
+        let before = self.word_count();
         self.bitmap.resize(bitmap_len(high_water), 0);
+        self.count_words(before);
     }
 
     /// `pid` must not be free yet.
     pub(super) fn push(&mut self, pid: PageId) {
         let changed = self.mark(pid, true);
         debug_assert!(changed, "page {pid} freed twice");
-        self.stack.push(pid);
-        if self.stack.len() > 2 * self.len + 4096 {
-            self.drop_stale();
-        }
     }
 
-    pub(super) fn pop(&mut self) -> Option<PageId> {
-        while let Some(pid) = self.stack.pop() {
-            if self.contains(pid) {
-                self.mark(pid, false);
-                return Some(pid);
+    /// Whether whole words are free, more than a few.
+    pub(super) fn has_whole_words(&self) -> bool {
+        self.words[WORD_PAGES] as usize > self.few()
+    }
+
+    /// Append `count` free pages to `out`, all there are if they are fewer.
+    pub(super) fn take(&mut self, count: usize, out: &mut Vec<PageId>) {
+        for _ in 0..count.min(self.len) {
+            let mut word = self.word(self.open);
+            if word == 0 {
+                self.open = self.next_word();
+                word = self.word(self.open);
             }
+            let bit = self.open * WORD_PAGES + word.trailing_zeros() as usize;
+            let pid = FIRST_DATA_PAGE + bit as u64;
+            self.mark(pid, false);
+            out.push(pid);
         }
-        None
     }
 
     /// Take `count` adjacent pages.
@@ -94,7 +133,13 @@ impl FreePages {
             high_water -= 1;
             self.mark(high_water, false);
         }
+        // The words that go have no free page left.
+        for word in bitmap_len(high_water).div_ceil(8)..self.word_count() {
+            self.words[0] -= 1;
+            self.groups[word / GROUP_WORDS][0] -= 1;
+        }
         self.bitmap.truncate(bitmap_len(high_water));
+        self.groups.truncate(self.word_count().div_ceil(GROUP_WORDS));
         self.cursor = self.cursor.min(self.bitmap.len() / 8);
         high_water
     }
@@ -104,24 +149,72 @@ impl FreePages {
         let (byte, bit) = position(pid);
         let changed = (self.bitmap[byte] & bit != 0) != free;
         if changed {
+            let before = self.word(byte / 8).count_ones() as usize;
+            let after = if free { before + 1 } else { before - 1 };
             self.bitmap[byte] ^= bit;
-            if free {
-                self.len += 1;
-            } else {
-                self.len -= 1;
+            for words in [&mut self.words, &mut self.groups[byte / 8 / GROUP_WORDS]] {
+                words[before] -= 1;
+                words[after] += 1;
             }
+            self.len = self.len + after - before;
         }
         changed
     }
 
-    fn drop_stale(&mut self) {
-        let mut stack = std::mem::take(&mut self.stack);
-        // Clearing the bit of every page kept drops its duplicates as well.
-        stack.retain(|&pid| self.contains(pid) && self.mark(pid, false));
-        for &pid in &stack {
-            self.mark(pid, true);
+    /// Count the words from `first` on, which are new.
+    fn count_words(&mut self, first: usize) {
+        self.groups
+            .resize(self.word_count().div_ceil(GROUP_WORDS), [0; WORD_PAGES + 1]);
+        for word in first..self.word_count() {
+            let free = self.word(word).count_ones() as usize;
+            self.words[free] += 1;
+            self.groups[word / GROUP_WORDS][free] += 1;
         }
-        self.stack = stack;
+    }
+
+    fn word_count(&self) -> usize {
+        self.bitmap.len().div_ceil(8)
+    }
+
+    fn word(&self, index: usize) -> u64 {
+        let bytes = self.bitmap.get(index * 8..).unwrap_or_default();
+        let mut word = [0; 8];
+        let len = bytes.len().min(8);
+        word[..len].copy_from_slice(&bytes[..len]);
+        u64::from_le_bytes(word)
+    }
+
+    /// So few words are not worth keeping a whole checkpoint to them.
+    fn few(&self) -> usize {
+        self.word_count() / 1024
+    }
+
+    /// The next word to take pages from, among those with the most free pages.
+    /// Steps of a golden section of the device spread any number of words in a
+    /// row evenly, also if only some groups have such words. There must be a
+    /// free page.
+    fn next_word(&mut self) -> usize {
+        let mut found = 0;
+        let most = (1..=WORD_PAGES).rev().find(|&free| {
+            found += self.words[free] as usize;
+            found > self.few()
+        });
+        let most = most.unwrap_or(1);
+        let count = self.word_count();
+        let step = (count as f64 * 0.618_034) as usize + 1;
+        let groups = &self.groups;
+        let good = |group: &usize| groups[*group][most..].iter().any(|&words| words > 0);
+        let group = (0..64)
+            .map(|_| {
+                self.at = (self.at + step) % count;
+                self.at / GROUP_WORDS
+            })
+            .find(good)
+            .or_else(|| (0..groups.len()).find(good))
+            .expect("a free page");
+        (group * GROUP_WORDS..count)
+            .find(|&word| self.word(word).count_ones() as usize >= most)
+            .expect("counted in its group")
     }
 
     /// Bit where `count` set bits in a row start, searching from word `from`.
@@ -197,7 +290,6 @@ mod tests {
             let mut high_water = FIRST_DATA_PAGE;
             let mut pages = FreePages::new(high_water, Vec::new());
             let mut free = BTreeSet::new();
-            let mut most = 0;
             for step in 0..4000 {
                 let ctx = format!("seed {seed} step {step}");
                 match rng.r#gen::<u32>() % 10 {
@@ -216,11 +308,12 @@ mod tests {
                         }
                     }
                     5 | 6 => {
-                        for _ in 0..rng.r#gen::<u32>() % 100 {
-                            match pages.pop() {
-                                Some(pid) => assert!(free.remove(&pid), "{ctx}: {pid}"),
-                                None => assert!(free.is_empty(), "{ctx}"),
-                            }
+                        let count = rng.r#gen::<usize>() % 100;
+                        let mut taken = Vec::new();
+                        pages.take(count, &mut taken);
+                        assert_eq!(taken.len(), count.min(free.len()), "{ctx}");
+                        for pid in taken {
+                            assert!(free.remove(&pid), "{ctx}: {pid}");
                         }
                     }
                     7 | 8 => {
@@ -245,13 +338,116 @@ mod tests {
                     }
                 }
                 assert_eq!(pages.len(), free.len(), "{ctx}");
-                most = most.max(free.len());
-                assert!(pages.stack.len() <= 2 * most + 4097, "{ctx}");
             }
             let bits: BTreeSet<_> = (FIRST_DATA_PAGE..high_water)
                 .filter(|&pid| pages.contains(pid))
                 .collect();
             assert_eq!(bits, free, "seed {seed}");
+            let fresh = FreePages::new(high_water, free.into_iter().collect());
+            assert_eq!(pages.words, fresh.words, "seed {seed}");
+            assert_eq!(pages.groups, fresh.groups, "seed {seed}");
+        }
+    }
+    /// Lengths of the runs in `pids`.
+    fn runs(pids: &[PageId]) -> Vec<usize> {
+        let ends = pids.windows(2).filter(|pair| pair[1] != pair[0] + 1);
+        let mut runs = vec![1; ends.count() + 1];
+        let mut run = 0;
+        for pair in pids.windows(2) {
+            run += usize::from(pair[1] != pair[0] + 1);
+            runs[run] += usize::from(pair[1] == pair[0] + 1);
+        }
+        runs
+    }
+
+    #[test]
+    fn whole_words_go_first_and_then_the_emptiest() {
+        // Word 0 has every other page free, word 1 all but one, 2 and 3 all.
+        let at = |word: u64, bit: u64| FIRST_DATA_PAGE + word * 64 + bit;
+        let mut free: Vec<_> = (0..32).map(|bit| at(0, 2 * bit)).collect();
+        free.extend((1..64).map(|bit| at(1, bit)));
+        free.extend((0..128).map(|bit| at(2, bit)));
+        let mut pages = FreePages::new(at(4, 0), free);
+        pages.open = 3; // used up; the search goes on from here
+        let last: Vec<_> = (0..64).map(|bit| at(3, bit)).collect();
+        for &pid in &last {
+            pages.mark(pid, false);
+        }
+        assert!(pages.has_whole_words());
+        let mut taken = Vec::new();
+        pages.take(64, &mut taken);
+        assert_eq!(taken, (0..64).map(|bit| at(2, bit)).collect::<Vec<_>>());
+        assert!(!pages.has_whole_words());
+        taken.clear();
+        pages.take(63 + 32, &mut taken);
+        assert_eq!(taken[..63], (1..64).map(|bit| at(1, bit)).collect::<Vec<_>>());
+        assert_eq!(taken[63..], (0..32).map(|bit| at(0, 2 * bit)).collect::<Vec<_>>());
+        assert_eq!(pages.len(), 0);
+    }
+
+    /// However many words are taken in a row, no part of the device gets much
+    /// more of them than another.
+    #[test]
+    fn words_taken_in_a_row_are_spread_over_the_device() {
+        const WORDS: usize = 200_000;
+        let high_water = FIRST_DATA_PAGE + (WORDS * WORD_PAGES) as u64;
+        let mut pages = FreePages::new(high_water, (FIRST_DATA_PAGE..high_water).collect());
+        for count in [10, 40, 200, 1000] {
+            let mut taken = Vec::new();
+            pages.take(count * WORD_PAGES, &mut taken);
+            assert!(runs(&taken).iter().all(|&run| run % WORD_PAGES == 0));
+            let mut tenths = [0; 10];
+            for pid in taken {
+                tenths[(pid - FIRST_DATA_PAGE) as usize / (WORDS * WORD_PAGES / 10)] += 1;
+            }
+            let most = tenths.iter().max().unwrap() / WORD_PAGES;
+            assert!(most <= count / 8 + 2, "{count} words: {most} in a tenth");
+        }
+    }
+
+    /// Free words that lie together, as they do after the device was filled in
+    /// order, are found quickly and still not used from one end.
+    #[test]
+    fn words_that_lie_together_are_found_quickly() {
+        const WORDS: usize = 4 << 20;
+        let high_water = FIRST_DATA_PAGE + (WORDS * WORD_PAGES) as u64;
+        let start = high_water - high_water / 8;
+        let mut pages = FreePages::new(high_water, (start..high_water).collect());
+        let mut taken = Vec::new();
+        let begin = std::time::Instant::now();
+        pages.take(2000 * WORD_PAGES, &mut taken);
+        // Word by word this took minutes.
+        assert!(begin.elapsed().as_secs() < 5, "{:?}", begin.elapsed());
+        let mut eighths = [0; 8];
+        for pid in taken {
+            eighths[((pid - start) * 8 / (high_water - start)) as usize] += 1;
+        }
+        let most = eighths.iter().max().unwrap() / WORD_PAGES;
+        assert!(most < 500, "{most} of 2000 in an eighth: {eighths:?}");
+    }
+
+    /// Pages rewritten at random, over and over: what a round writes stays in
+    /// large pieces, also when all of them lay scattered at first.
+    #[test]
+    fn rounds_of_rewrites_stay_in_large_pieces() {
+        const LIVE: usize = 20_000;
+        const ROUND: usize = LIVE / 4;
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let high_water = FIRST_DATA_PAGE + 4 * LIVE as u64;
+        let mut free: Vec<_> = (FIRST_DATA_PAGE..high_water).collect();
+        rand::seq::SliceRandom::shuffle(&mut free[..], &mut rng);
+        let mut live = free.split_off(free.len() - LIVE);
+        let mut pages = FreePages::new(high_water, free);
+        for round in 0..300 {
+            let mut taken = Vec::new();
+            pages.take(ROUND, &mut taken);
+            for &pid in &taken {
+                let old = rng.r#gen::<usize>() % LIVE;
+                pages.push(std::mem::replace(&mut live[old], pid));
+            }
+            taken.sort_unstable();
+            let mean = taken.len() / runs(&taken).len();
+            assert!(round < 50 || mean >= 8, "round {round}: {mean} pages per piece");
         }
     }
 }

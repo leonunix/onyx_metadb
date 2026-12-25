@@ -2,28 +2,12 @@ use super::*;
 use std::sync::atomic::Ordering;
 
 impl PageStore {
-    /// Allocate a fresh page id. If the free list has entries, one is
-    /// popped and returned; otherwise `high_water` advances by one and
-    /// the file is pre-extended in `grow_chunk` units so most calls
-    /// avoid a `set_len` syscall. The on-disk content is not
-    /// initialized — the caller is expected to write a sealed page at
-    /// the returned id.
+    /// Allocate a fresh page id. The on-disk content is not initialized — the
+    /// caller is expected to write a sealed page at the returned id. Whoever
+    /// needs several pages for one write takes them with
+    /// [`allocate_batch`](Self::allocate_batch), which keeps them together.
     pub fn allocate(&self) -> Result<PageId> {
-        let mut inner = self.inner.lock();
-        if let Some(page_id) = inner.free.pop() {
-            self.free_list_pages.fetch_sub(1, Ordering::Relaxed);
-            return Ok(page_id);
-        }
-        let page_id = inner.high_water;
-        let new_high = inner
-            .high_water
-            .checked_add(1)
-            .ok_or(MetaDbError::OutOfSpace)?;
-        self.device.ensure_covers(new_high)?;
-        inner.high_water = new_high;
-        inner.free.grow(new_high);
-        self.high_water_pages.store(new_high, Ordering::Relaxed);
-        Ok(page_id)
+        Ok(self.allocate_batch(1)?[0])
     }
 
     /// Allocate a contiguous run of `count` page ids.
@@ -82,17 +66,15 @@ impl PageStore {
         Ok((start..new_high).collect())
     }
 
-    /// Allocate up to `count` page ids as a local scratch batch.
+    /// Allocate `count` page ids that are next to each other as far as
+    /// possible, for a caller that writes them together.
     ///
     /// Unlike [`allocate_run`](Self::allocate_run), this does not require
-    /// reused pages to be contiguous. Hot COW writers only need a small pool
-    /// of fresh page ids; forcing that pool to come from a 256-page contiguous
-    /// free-list span strands fragmented reclaimed pages and keeps pushing the
-    /// high-water mark forward under random-write workloads.
+    /// them to be contiguous: that would strand fragmented reclaimed pages and
+    /// keep pushing the high-water mark forward under random-write workloads.
     ///
     /// The returned vector is ordered as a stack for callers that consume it
-    /// with `pop()`: reclaimed free-list pages are returned before newly
-    /// extended tail pages.
+    /// with `pop()`, lowest id on top.
     pub fn allocate_batch(&self, count: usize) -> Result<Vec<PageId>> {
         if count == 0 {
             return Err(MetaDbError::InvalidArgument(
@@ -100,39 +82,48 @@ impl PageStore {
             ));
         }
         let mut inner = self.inner.lock();
-        let reuse = count.min(inner.free.len());
-        let mut reused = Vec::with_capacity(reuse);
-        for _ in 0..reuse {
-            // LIFO keeps the free-list's existing cache-locality behaviour.
-            if let Some(page_id) = inner.free.pop() {
-                reused.push(page_id);
-            }
-        }
-        if !reused.is_empty() {
-            self.free_list_pages
-                .fetch_sub(reused.len(), Ordering::Relaxed);
-        }
-
-        let missing = count - reused.len();
+        let reuse = if self.prefers_new_space(&inner, count) {
+            0
+        } else {
+            count.min(inner.free.len())
+        };
+        let missing = (count - reuse) as u64;
+        let start = inner.high_water;
+        let new_high = start
+            .checked_add(missing)
+            .ok_or(MetaDbError::OutOfSpace)?;
         let mut pages = Vec::with_capacity(count);
         if missing > 0 {
-            let missing_u64 = u64::try_from(missing)
-                .map_err(|_| MetaDbError::InvalidArgument("page batch too large".into()))?;
-            let start = inner.high_water;
-            let new_high = inner
-                .high_water
-                .checked_add(missing_u64)
-                .ok_or(MetaDbError::OutOfSpace)?;
+            // First of all: an error must not lose pages taken already.
             self.device.ensure_covers(new_high)?;
+        }
+        inner.free.take(reuse, &mut pages);
+        self.free_list_pages.fetch_sub(reuse, Ordering::Relaxed);
+        if missing > 0 {
             inner.high_water = new_high;
             inner.free.grow(new_high);
             self.high_water_pages.store(new_high, Ordering::Relaxed);
-            // Store new tail pages in reverse so `pop()` yields ascending ids.
-            pages.extend((start..new_high).rev());
+            pages.extend(start..new_high);
         }
-        // Appended last so `pop()` consumes reclaimed pages before growing
-        // into the newly extended tail.
-        pages.extend(reused);
+        pages.reverse();
         Ok(pages)
+    }
+
+    /// Whether `count` pages should come from above the high-water mark although
+    /// there are free ones below, because those are scattered. Only on a device,
+    /// whose space is there anyway, and only so far that the free pages are
+    /// half of all: by the time a round over them is through, most pages
+    /// written in the last one are free again. The saved bitmap grows with the
+    /// mark, and the end stays free for what cannot be scattered.
+    fn prefers_new_space(&self, inner: &Inner, count: usize) -> bool {
+        let Some(capacity) = self.device.capacity_pages() else {
+            return false;
+        };
+        if inner.free.has_whole_words() {
+            return false;
+        }
+        let used = inner.high_water - inner.free.len() as u64;
+        let limit = (2 * used).max(capacity / 4).min(capacity - capacity / 32);
+        inner.high_water.saturating_add(count as u64) <= limit
     }
 }

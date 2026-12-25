@@ -219,11 +219,11 @@ pub struct Config {
     /// `rebuild_free_list_on_open`): instead of trusting the persisted
     /// free-list bitmap alone, also scan every page below the frontier and
     /// treat each Free-stamped / all-zero page as free (minus the protected
-    /// set). Recovers pages that were reclaimed after the last bitmap publish
-    /// and then lost to an unclean stop or an offline process that exited
-    /// without the terminal drain — the bitmap never learns about them and
-    /// nothing else returns them. Offline recovery: open costs one read of
-    /// the whole meta region.
+    /// set). That finds pages which versions up to 2026-12 freed after the last
+    /// bitmap publish and then lost to an unclean stop. This version does not
+    /// stamp pages of a device any more, so whatever it should lose takes
+    /// `reclaim_orphans_on_open` as well. Offline recovery: open costs one read
+    /// of the whole meta region.
     pub device_free_list_scan_on_open: bool,
 
     /// This open is an OFFLINE AUDIT: `verify` / `probe` style, read-and-drain

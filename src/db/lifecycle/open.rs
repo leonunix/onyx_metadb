@@ -5,6 +5,7 @@ use super::*;
 use crate::lifecycle_log::{JournalDevice, LifecycleWriter, RingJournal};
 use crate::page_set::PageSet;
 use crate::page_store::PageDevice;
+use crate::refcount::condense_turns::CondenseTurns;
 
 /// Selects the physical backing for a `Db`'s persistent metadata. The
 /// create/open cores are backing-agnostic except at a few divergent points
@@ -377,6 +378,10 @@ impl Db {
             rc_delta_run_shadow_enabled: cfg.rc_delta_run_shadow_enabled,
             rc_delta_run_persist_enabled: cfg.rc_delta_run_persist_enabled,
             rc_condense_interval_cycles: cfg.rc_condense_interval_cycles,
+            rc_condense_turns: Mutex::new(CondenseTurns::new(
+                cfg.rc_condense_interval_cycles,
+                (cfg.rc_segment_overlay_max_entries / rc_shard_count.max(1)) as u64,
+            )),
             rc_segment_overlay_max_entries: cfg.rc_segment_overlay_max_entries,
             parallel_l2p_drain_enabled: cfg.parallel_l2p_drain_enabled,
             // Sized to the WIDEST fan-out: the L2P fold and the rc sample never
@@ -805,8 +810,14 @@ impl Db {
                 .max(protected_max.saturating_add(1));
             if cfg.device_free_list_scan_on_open {
                 let started = std::time::Instant::now();
-                let scanned =
-                    page_store.scan_free_range(crate::types::FIRST_DATA_PAGE, frontier)?;
+                let first = crate::types::FIRST_DATA_PAGE;
+                // Not only after the recovery below, which needs free pages: on
+                // a full device it could not finish without the lost ones.
+                let scanned = if cfg.reclaim_orphans_on_open {
+                    verify::pages_nothing_reaches(&page_store, &manifest, first..frontier)?
+                } else {
+                    page_store.scan_free_range(first, frontier)?
+                };
                 let scanned_len = scanned.len();
                 let mut free_list = if manifest.free_list_head != crate::types::NULL_PAGE {
                     load_persisted_free_list(
@@ -1203,15 +1214,16 @@ impl Db {
         // A large, explicitly provisioned metadata cache should not start
         // empty and force the first foreground overwrite burst to synchronously
         // fault old L2P and refcount pages through the metadata RAID. Only do a
-        // full data-page warmup when the complete allocated page frontier fits
+        // full data-page warmup when all pages in use fit
         // in the cache; otherwise a scan would evict its own beginning and add
         // startup IO without producing a resident working set.
         const DATA_PREWARM_MIN_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-        let high_water_bytes = page_store
+        let used_bytes = page_store
             .high_water()
+            .saturating_sub(page_store.free_list_len() as u64)
             .saturating_mul(crate::config::PAGE_SIZE as u64);
         if cfg.page_cache_bytes >= DATA_PREWARM_MIN_CACHE_BYTES
-            && high_water_bytes <= cfg.page_cache_bytes
+            && used_bytes <= cfg.page_cache_bytes
         {
             let started = std::time::Instant::now();
             let mut l2p_pages = 0u64;
@@ -1234,13 +1246,13 @@ impl Db {
                 dedup_pages = dedup_page_ids.len(),
                 elapsed_ms = started.elapsed().as_millis(),
                 cache_bytes = cfg.page_cache_bytes,
-                high_water_bytes,
+                used_bytes,
                 "metadb data-page cache prewarm complete"
             );
         } else {
             tracing::info!(
                 cache_bytes = cfg.page_cache_bytes,
-                high_water_bytes,
+                used_bytes,
                 "metadb data-page cache prewarm skipped: allocated frontier does not fit"
             );
         }
@@ -1389,6 +1401,10 @@ impl Db {
             rc_delta_run_shadow_enabled: cfg.rc_delta_run_shadow_enabled,
             rc_delta_run_persist_enabled: cfg.rc_delta_run_persist_enabled,
             rc_condense_interval_cycles: cfg.rc_condense_interval_cycles,
+            rc_condense_turns: Mutex::new(CondenseTurns::new(
+                cfg.rc_condense_interval_cycles,
+                (cfg.rc_segment_overlay_max_entries / rc_shard_count.max(1)) as u64,
+            )),
             rc_segment_overlay_max_entries: cfg.rc_segment_overlay_max_entries,
             parallel_l2p_drain_enabled: cfg.parallel_l2p_drain_enabled,
             // Sized to the WIDEST fan-out: the L2P fold and the rc sample never

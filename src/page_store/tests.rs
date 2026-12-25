@@ -759,9 +759,9 @@ fn mem_device_capacity_exhaustion_is_clean() {
     assert_eq!(ps.high_water(), 6);
 }
 
-/// Bounded-scan open over a device rebuilds the free list from `Free`-stamped
-/// interior pages, exactly like the file open scan but bounded by
-/// `page_high_water` instead of EOF.
+/// Bounded-scan open over a device rebuilds the free list from the pages that
+/// older versions stamped `Free`, exactly like the file open scan but bounded
+/// by `page_high_water` instead of EOF.
 #[test]
 fn mem_device_bounded_scan_recovers_free_list() {
     let device: Arc<dyn PageDevice> = Arc::new(MemDevice::new(64));
@@ -777,6 +777,9 @@ fn mem_device_bounded_scan_recovers_free_list() {
     let to_free = [all[1], all[3], all[5]];
     for pid in to_free {
         ps.free(pid, 42).unwrap();
+        let mut stamp = Page::new(PageHeader::new(PageType::Free, 42));
+        stamp.seal();
+        ps.write_page(pid, &stamp).unwrap();
     }
     ps.try_reclaim().unwrap();
     let frontier = ps.high_water();
@@ -788,12 +791,77 @@ fn mem_device_bounded_scan_recovers_free_list() {
     ps2.rebuild_free_list_bounded(frontier).unwrap();
     assert_eq!(ps2.high_water(), frontier);
     assert_eq!(ps2.free_list_len(), 3);
-    let mut got = Vec::new();
-    for _ in 0..3 {
-        got.push(ps2.allocate().unwrap());
+    for pid in to_free {
+        assert!(ps2.is_on_free_list(pid), "{pid}");
     }
-    got.sort();
-    assert_eq!(got, to_free.to_vec());
+}
+
+/// Scattered free pages of a device wait while there is untouched space, and a
+/// batch that is too large loses nothing.
+#[test]
+fn device_batches_prefer_untouched_space_to_scattered_pages() {
+    const PAGES: u64 = 2048;
+    let device: Arc<dyn PageDevice> = Arc::new(MemDevice::new(PAGES));
+    let ps = PageStore::create_on_device(device).unwrap();
+    let all = ps.allocate_batch(1000).unwrap();
+    // `all[0]` is the highest one and stays, or the mark would come down.
+    let scattered: Vec<_> = all.iter().copied().skip(1).step_by(3).collect();
+    ps.free_many(&scattered, 1).unwrap();
+    ps.try_reclaim().unwrap();
+    assert_eq!(ps.free_list_len(), 333);
+    let start = ps.high_water();
+
+    // Nothing is freed here, so only the space that always stays free at the
+    // end is a limit.
+    let mut taken = Vec::new();
+    while ps.free_list_len() == 333 {
+        taken.extend(ps.allocate_batch(8).unwrap().into_iter().rev());
+        assert!(ps.high_water() <= PAGES - PAGES / 32);
+    }
+    let above = taken.iter().filter(|&&pid| pid >= start).count();
+    assert_eq!(taken[..above], (start..start + above as u64).collect::<Vec<_>>());
+    assert_eq!(taken.len() - above, 8, "then the scattered ones");
+
+    // Whole words that became free go first again, once the word in use is empty.
+    // (The highest page stays, or the mark would come down.)
+    ps.free_many(&taken[..above - 1], 2).unwrap();
+    ps.try_reclaim().unwrap();
+    let mark = ps.high_water();
+    while ps.allocate().unwrap() < start {}
+    let batch = ps.allocate_batch(128).unwrap();
+    assert!(batch.iter().all(|&pid| pid < mark));
+    let pieces = 1 + batch.windows(2).filter(|w| w[0] != w[1] + 1).count();
+    assert!(pieces <= 3, "whole words: {batch:?}");
+
+    // More than there are: an error, and all are still there.
+    let free = ps.free_list_len();
+    let left = PAGES - ps.high_water() + free as u64;
+    assert!(ps.allocate_batch(left as usize + 1).is_err());
+    assert_eq!(ps.free_list_len(), free);
+    assert_eq!(ps.allocate_batch(left as usize).unwrap().len() as u64, left);
+}
+
+/// Freeing a page of a device writes nothing; the manifest saves which are free.
+#[test]
+fn device_pages_are_freed_without_a_write() {
+    let device: Arc<dyn PageDevice> = Arc::new(MemDevice::new(64));
+    let ps = PageStore::create_on_device(device.clone()).unwrap();
+    let pids = ps.allocate_batch(4).unwrap();
+    for &pid in &pids {
+        ps.write_page(pid, &mk_page(5, 0xcd)).unwrap();
+    }
+    ps.free(pids[1], 42).unwrap();
+    assert!(ps.free_idempotent(pids[2], 42).unwrap());
+    assert!(!ps.free_idempotent(pids[2], 42).unwrap(), "waits already");
+    ps.try_reclaim().unwrap();
+    for pid in [pids[1], pids[2]] {
+        assert!(ps.is_on_free_list(pid));
+        assert!(!ps.free_idempotent(pid, 42).unwrap(), "free already");
+        let on_disk = device.read_page_unchecked(pid).unwrap();
+        let kept = mk_page(5, 0xcd);
+        let page_type = |page: &Page| page.header().unwrap().page_type;
+        assert_eq!(page_type(&on_disk), page_type(&kept));
+    }
 }
 
 /// The bounded scan must never touch a prior tenant's garbage sitting above
