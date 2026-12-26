@@ -189,6 +189,8 @@ pub struct Db {
     /// recovery is a process restart. Paired with `BfgStateMachine::aborted`,
     /// which unblocks the BFG waiters.
     sync_poison: Mutex<Option<String>>,
+    /// See [`Db::flush_data_before_sync`].
+    data_flush: Mutex<Option<DataFlush>>,
     /// Scheduler for post-WAL dispatch into apply lanes. It lets a higher
     /// LSN bypass lower LSNs only when their declared lane footprints are
     /// disjoint; conflicting commits still dispatch in WAL order.
@@ -425,14 +427,17 @@ pub struct Db {
     /// Buffer-backed journal watermark hook. The onyx engine
     /// stamps this atomic to "the highest LV2 buffer entry seq whose
     /// flusher-derived mutations are now in metadb's in-memory state".
-    /// The next checkpoint commit copies it into
-    /// `manifest.last_processed_buffer_seq` so a future open can scope
+    /// The checkpoint of the group that is open then, or a later one, copies
+    /// it into `manifest.last_processed_buffer_seq` so a future open can scope
     /// buffer replay to `seq > this`.
     ///
     /// Zero until a Shadow/Buffer-mode caller starts publishing — the
     /// legacy WAL path leaves it at 0 and the manifest field also
     /// stays 0 (recovery falls back to `checkpoint_lsn` semantics).
     pub(crate) buffer_applied_watermark: AtomicU64,
+    /// Which of these seqs the manifest of a given BFG may claim; see
+    /// [`BufferReplayTracker`].
+    pub(crate) buffer_replay: Mutex<BufferReplayTracker>,
     /// Companion watermark for the lifecycle journal. Highest
     /// lifecycle-log seq whose effects are in memory. Persisted as
     /// `manifest.lifecycle_replay_seq`.
@@ -544,6 +549,46 @@ impl LifecycleReplayTracker {
     /// A manifest stamped with `seq` is durable.
     fn published(&mut self, seq: u64) {
         self.open = self.open.split_off(&(seq + 1));
+    }
+}
+
+/// See [`Db::flush_data_before_sync`].
+pub type DataFlush = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+/// Buffer frontiers that no durable manifest covers yet, by the group that was open when
+/// they were published.
+///
+/// The writes up to a frontier are in that group or in older ones, so its manifest may claim
+/// them. One of an older group may not: while it is being synced, or after the timer closed
+/// it, more is applied and published. The embedder drops from its journal what a manifest
+/// claims, and there is no other copy of a write that is claimed too early.
+#[derive(Default)]
+pub(crate) struct BufferReplayTracker {
+    /// Both parts ascend. One entry per group at most.
+    published: std::collections::VecDeque<(crate::types::Bfg, u64)>,
+}
+
+impl BufferReplayTracker {
+    /// `open` has to be read after the writes up to `seq` were applied.
+    fn publish(&mut self, open: crate::types::Bfg, seq: u64) {
+        match self.published.back_mut() {
+            Some((_, newest)) if *newest >= seq => {}
+            Some((bfg, newest)) if *bfg >= open => *newest = seq,
+            _ => self.published.push_back((open, seq)),
+        }
+    }
+
+    /// The frontier that the manifest of `bfg` may claim, 0 = none beyond the last one's.
+    fn covered_by(&self, bfg: crate::types::Bfg) -> u64 {
+        let covered = self.published.iter().take_while(|(open, _)| *open <= bfg);
+        covered.last().map_or(0, |(_, seq)| *seq)
+    }
+
+    /// The manifest of `bfg` is durable.
+    fn manifest_durable(&mut self, bfg: crate::types::Bfg) {
+        while self.published.front().is_some_and(|(open, _)| *open <= bfg) {
+            self.published.pop_front();
+        }
     }
 }
 

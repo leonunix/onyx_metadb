@@ -160,7 +160,8 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   `max(checkpoint_lsn, max durable_seq) + 1` 起编（buffer 模式下 `checkpoint_lsn` = min durable_seq 常为 0，
   从它起编会让 replay 的 COW 页 birth 低于 snapshot、rc delta 被 replay-skip 吞掉、clone 的 B 偏低）；replay
   产生的页死亡和 clone livelist 事件在 recovery commit 前 seal（`seal_page_dead_list_accumulator` /
-  `seal_page_live_list`）。soak 的 fault 模式是唯一能走到这里的测试（中途崩溃）。
+  `seal_page_live_list`）。重放第一条之前先 `show_loaded_segments`：+1 还在 segment 里的块否则读成 0，它的 −1 会被丢掉，
+  引用计数一直偏高、空间收不回来。soak 的 fault 模式是唯一能走到这里的测试（中途崩溃）。
 - **publish 失败 = 可能已发布**：manifest slot 页写出之后（fsync 前/中/后）出错，重启可能读到这一代。
   错误路径**不得释放**它引用的任何页（dedup guard `publishing()`、dead/live-list 段、L2P 保护），只恢复
   内存记录并 poison。只有 slot 写之前的错误才能按"未发布"回滚。

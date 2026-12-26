@@ -575,6 +575,11 @@ impl Db {
                 "checkpoint refused: an async refcount stage failed ({msg})"
             )));
         }
+        // All commits of this group are in, so their data has been written.
+        let data_flush = self.data_flush.lock().clone();
+        if let Some(flush) = data_flush {
+            flush()?;
+        }
         // BFG gate-shrink (final): the SAMPLE phase
         // runs gateless. The serialisation it used to get from
         // `apply_gate.write()` is now provided by:
@@ -1957,15 +1962,12 @@ impl Db {
             self.compute_min_last_flushed_lsn_after(&volumes, &selected, wal_checkpoint);
         manifest_state.manifest.checkpoint_lsn = new_checkpoint_lsn;
         // Persist the buffer and lifecycle replay watermarks alongside
-        // `checkpoint_lsn`. The buffer watermark is the embedder's: it
-        // publishes a frontier and then forces the group open at that moment.
-        // The lifecycle one is this group's: a record applied since the sample
-        // above belongs to a later group and must stay replayable.
-        manifest_state.manifest.last_processed_buffer_seq =
-            manifest_state.manifest.last_processed_buffer_seq.max(
-                self.buffer_applied_watermark
-                    .load(std::sync::atomic::Ordering::Acquire),
-            );
+        // `checkpoint_lsn`. Both are this group's: what was applied since it was
+        // closed belongs to a later one and must stay replayable.
+        manifest_state.manifest.last_processed_buffer_seq = manifest_state
+            .manifest
+            .last_processed_buffer_seq
+            .max(self.buffer_replay.lock().covered_by(bfg));
         let lifecycle_prune_seq = self
             .lifecycle_replay
             .lock()
@@ -2222,6 +2224,7 @@ impl Db {
         // durable, make that exact generation the cached manifest too.
         manifest_state.manifest = manifest;
         self.lifecycle_replay.lock().published(lifecycle_prune_seq);
+        self.buffer_replay.lock().manifest_durable(bfg);
         // The manifest naming the dedup checkpoint's roots is durable: install
         // it NOW, before any later fallible step — dropping the guard
         // un-installed would free pages the published manifest references.

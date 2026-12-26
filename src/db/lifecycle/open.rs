@@ -330,6 +330,7 @@ impl Db {
             commit_poison: Mutex::new(None),
             commit_poisoned: Arc::new(AtomicBool::new(false)),
             sync_poison: Mutex::new(None),
+            data_flush: Mutex::new(None),
             dispatch_state: Mutex::new(DispatchState::default()),
             dispatch_cvar: Condvar::new(),
             snapshot_views: RwLock::new(()),
@@ -407,6 +408,7 @@ impl Db {
             buffer_applied_watermark: AtomicU64::new(0),
             lifecycle_applied_watermark: AtomicU64::new(0),
             lifecycle_replay: Mutex::default(),
+            buffer_replay: Mutex::default(),
             lifecycle_journal,
             pending_sync_tasks: Mutex::new(Vec::new()),
         };
@@ -1354,6 +1356,7 @@ impl Db {
             commit_poison: Mutex::new(None),
             commit_poisoned: Arc::new(AtomicBool::new(false)),
             sync_poison: Mutex::new(None),
+            data_flush: Mutex::new(None),
             dispatch_state: Mutex::new(DispatchState::default()),
             dispatch_cvar: Condvar::new(),
             snapshot_views: RwLock::new(()),
@@ -1433,6 +1436,7 @@ impl Db {
             // rather than regressing it to 0.
             lifecycle_applied_watermark: AtomicU64::new(lifecycle_max_seq),
             lifecycle_replay: Mutex::default(),
+            buffer_replay: Mutex::default(),
             lifecycle_journal,
             pending_sync_tasks: Mutex::new(Vec::new()),
         };
@@ -1664,6 +1668,16 @@ fn replay_lifecycle_journal_into(
             return Ok(());
         }
         let op = lifecycle_op::decode(&rec.body)?;
+        if outcome.lsns_consumed == 0 {
+            std::thread::scope(|scope| {
+                let shards = refcount_shards.iter();
+                let loads: Vec<_> =
+                    shards.map(|shard| scope.spawn(|| shard.rc.show_loaded_segments())).collect();
+                loads
+                    .into_iter()
+                    .try_for_each(|load| load.join().expect("a segment load panicked"))
+            })?;
+        }
         outcome.lsns_consumed = outcome
             .lsns_consumed
             .checked_add(1)

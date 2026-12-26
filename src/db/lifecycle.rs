@@ -517,8 +517,9 @@ impl Db {
         *self.rc_freed_sink.lock() = None;
     }
 
-    /// Stamp the buffer-backed journal watermark that the
-    /// next checkpoint will copy into `manifest.last_processed_buffer_seq`.
+    /// Stamp the buffer-backed journal watermark that the checkpoint of the
+    /// open group will copy into `manifest.last_processed_buffer_seq`. One that
+    /// is running already does not have all of these writes, and leaves it out.
     ///
     /// Onyx calls this from the flusher's `post_commit` path with the
     /// highest LV2 buffer entry seq whose mutations are now in metadb's
@@ -528,15 +529,36 @@ impl Db {
     /// Returns the previous value for caller observability; the new
     /// effective watermark is `max(prev, seq)`.
     pub fn set_buffer_applied_watermark(&self, seq: u64) -> u64 {
+        // Every write up to `seq` has been applied, so it entered this group or
+        // an older one.
+        self.buffer_replay
+            .lock()
+            .publish(self.bfg.open_bfg(), seq);
         self.buffer_applied_watermark
             .fetch_max(seq, std::sync::atomic::Ordering::Release)
     }
 
-    /// Read the watermark that the next checkpoint will persist. Used
-    /// by tests and by the checkpoint commit hook in `flush_with_gate`.
+    /// The highest seq that was published, durable or not.
     pub fn buffer_applied_watermark(&self) -> u64 {
         self.buffer_applied_watermark
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Every sync calls `flush` before it makes a group durable. The caller has
+    /// written the data that its mappings point at before it committed them, but a
+    /// disk with a volatile cache may lose that later than the sync that has the
+    /// mapping. An error ends the sync, and with it the use of this `Db`, so
+    /// `flush` has to do its own retries.
+    pub fn flush_data_before_sync(&self, flush: DataFlush) {
+        *self.data_flush.lock() = Some(flush);
+    }
+
+    /// The group that commits enter now, and the newest one that is durable with all
+    /// before it. What was applied before this call is durable once the second has
+    /// reached the first.
+    pub fn open_and_durable_group(&self) -> (crate::types::Bfg, crate::types::Bfg) {
+        let durable = self.bfg.checkpoint_bfg();
+        (self.bfg.open_bfg(), durable)
     }
 
     /// Buffer replay frontier committed in the currently durable manifest.

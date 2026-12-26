@@ -1410,20 +1410,7 @@ impl RcShard {
         // Read every segment page oldest→newest OUTSIDE fold_lock; decode + concat
         // in run order. The segments are immutable + durable, so no lock needed.
         let descriptors = self.segment_descriptors.lock().clone();
-        let mut records: Vec<(Pba, Pending)> = Vec::new();
-        for seg in &descriptors {
-            let pages = self.array.read_segment_pages(&seg.data_pids)?;
-            if pages.len() != seg.data_pids.len() {
-                return Err(MetaDbError::Corruption(format!(
-                    "condense: segment page read count {} != {} pids",
-                    pages.len(),
-                    seg.data_pids.len()
-                )));
-            }
-            for (pid, page) in seg.data_pids.iter().zip(pages.iter()) {
-                records.extend(super::delta_run::decode_run_page(page, *pid)?.records);
-            }
-        }
+        let mut records = self.read_segments(&descriptors)?;
         // Snapshot the drained slot(s) — appended AFTER the segments (newest).
         let mut drained_slots: Vec<(Pba, Pending)> = Vec::new();
         for &i in slots {
@@ -1543,9 +1530,43 @@ impl RcShard {
         let chain = super::segment_dir::directory_chain_pids(page_store, head)?;
         self.set_segment_dir_chain(chain);
         *self.segment_descriptors.lock() = descriptors;
-        // The overlay stays empty: `condense_for_open` folds into the base
-        // immediately, before any reader exists (open is single-threaded here).
+        // The overlay stays empty until somebody reads (`show_loaded_segments`).
         Ok(count)
+    }
+
+    /// Makes the loaded segments count in what this shard reads, as at runtime,
+    /// until [`Self::condense_for_open`] folds them into the base. A replay in
+    /// between needs that: with a block's +1 in a segment, it would see 0 and
+    /// drop the block's -1 as one too many.
+    pub fn show_loaded_segments(&self) -> Result<()> {
+        let descriptors = self.segment_descriptors.lock().clone();
+        let records = self.read_segments(&descriptors)?;
+        let mut overlay = self.segment_overlay.lock();
+        for (pba, pending) in records {
+            overlay.merge_pending(pba, pending);
+        }
+        self.segment_overlay_len
+            .store(overlay.len(), Ordering::Release);
+        Ok(())
+    }
+
+    /// The records of `segments`, oldest first.
+    fn read_segments(&self, segments: &[SegmentDescriptor]) -> Result<Vec<(Pba, Pending)>> {
+        let mut records: Vec<(Pba, Pending)> = Vec::new();
+        for seg in segments {
+            let pages = self.array.read_segment_pages(&seg.data_pids)?;
+            if pages.len() != seg.data_pids.len() {
+                return Err(MetaDbError::Corruption(format!(
+                    "refcount segment: page read count {} != {} pids",
+                    pages.len(),
+                    seg.data_pids.len()
+                )));
+            }
+            for (pid, page) in seg.data_pids.iter().zip(pages.iter()) {
+                records.extend(super::delta_run::decode_run_page(page, *pid)?.records);
+            }
+        }
+        Ok(records)
     }
 
     /// v27 (S3) condense-on-open: fold this shard's loaded segments into the

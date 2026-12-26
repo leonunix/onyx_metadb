@@ -317,6 +317,93 @@ fn a_clone_made_while_an_older_group_publishes_survives_a_crash() {
     assert_eq!(db.get(clone, 1).unwrap(), Some(lv(100)));
 }
 
+/// The embedder drops what the manifest claims from its own journal. So a frontier that it
+/// publishes while an older group is on its way to the disk is for the next manifest.
+#[test]
+fn a_buffer_frontier_published_during_a_sync_waits_for_its_own_group() {
+    let (f, db) = Fixture::new(true, 64);
+    let vol = db.create_volume().unwrap();
+    remap(&db, vol, 1, 100);
+    db.set_buffer_applied_watermark(1);
+    let (_, db) = reopen_after_op_during_publish(&f, db, |db| {
+        remap(db, vol, 2, 200);
+        db.set_buffer_applied_watermark(2);
+    });
+    assert_eq!(db.get(vol, 1).unwrap(), Some(lv(100)));
+    assert_eq!(db.get(vol, 2).unwrap(), None, "the crash was before its group was synced");
+    assert_eq!(db.durable_buffer_applied_watermark(), 1);
+
+    remap(&db, vol, 2, 200);
+    db.set_buffer_applied_watermark(2);
+    db.flush().unwrap();
+    assert_eq!(db.durable_buffer_applied_watermark(), 2);
+}
+
+/// The refcounts of what a discard unmaps may still be in segments when it is replayed. A
+/// decref that does not see them is dropped, and the block is never free again.
+#[test]
+fn a_replayed_discard_takes_the_references_that_are_in_segments() {
+    let (mut f, db) = Fixture::new(true, 64);
+    f.cfg.rc_checkpoint_streaming_enabled = true;
+    f.cfg.rc_delta_run_persist_enabled = true;
+    f.cfg.rc_condense_interval_cycles = 1_000_000;
+    drop(db);
+    let db = f.reopen();
+    let vol = db.create_volume().unwrap();
+    for round in 0..3 {
+        for lba in 0..300 {
+            remap(&db, vol, lba, 1000 + lba * 500 + round);
+        }
+        db.flush().unwrap();
+    }
+    assert!(db.manifest().refcount_delta_run_heads.iter().any(|head| *head != crate::types::NULL_PAGE));
+    db.range_delete(vol, 0, 200).unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let db = f.reopen();
+        assert_eq!(db.get(vol, 199).unwrap(), None);
+        assert_eq!(db.get_refcount(1000 + 199 * 500 + 2).unwrap(), 0);
+        assert_eq!(db.get_refcount(1000 + 200 * 500 + 2).unwrap(), 1);
+        assert_rc_exact(&db);
+    }
+}
+
+/// Nothing is durable whose data may still be in the cache of a disk.
+#[test]
+fn a_sync_flushes_the_data_of_its_group_first() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for threads in [false, true] {
+        let (f, db) = Fixture::new(threads, 64);
+        let vol = db.create_volume().unwrap();
+        db.flush().unwrap();
+        // What has been written, and what of it has been flushed.
+        let written = Arc::new(AtomicU64::new(0));
+        let flushed = Arc::new(AtomicU64::new(0));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (now, up_to, failing) = (written.clone(), flushed.clone(), fail.clone());
+        db.flush_data_before_sync(Arc::new(move || {
+            if failing.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("no flush").into());
+            }
+            up_to.store(now.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(())
+        }));
+        for lba in 1..5 {
+            written.store(lba, Ordering::SeqCst);
+            remap(&db, vol, lba, 100 + lba);
+            assert_eq!(f.open_crashed_copy().get(vol, lba).unwrap(), None);
+            db.flush().unwrap();
+            assert_eq!(flushed.load(Ordering::SeqCst), lba);
+            assert_eq!(f.open_crashed_copy().get(vol, lba).unwrap(), Some(lv(100 + lba)));
+        }
+        fail.store(true, Ordering::SeqCst);
+        remap(&db, vol, 5, 105);
+        assert!(db.flush().is_err());
+        assert_eq!(f.open_crashed_copy().get(vol, 5).unwrap(), None);
+    }
+}
+
 /// A discard must not reach the manifest of an older BFG without its decrefs
 /// either: that cycle has not sampled the trees yet when the discard runs.
 #[test]
