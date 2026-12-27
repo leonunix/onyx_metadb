@@ -15,7 +15,7 @@
 use std::ops::Range;
 
 use super::apply::rc_counts;
-use super::chunked::{MAX_UNPUBLISHED, StepTimes};
+use super::chunked::StepTimes;
 use super::l2p::acquire_l2p_read_view;
 use super::*;
 use crate::lifecycle_log::LifecycleOp;
@@ -82,10 +82,9 @@ impl Db {
             }
             Ok(next)
         };
-        let mut staged = 0;
         self.for_each_chunk(snapshot.released_below, Lba::MAX, next_mapped, |start, end| {
             // Reads the pages the step needs before that keeps anyone waiting.
-            staged += self.mappings_only_in_snapshot(&volume, id, start..end)?.len();
+            let released = self.mappings_only_in_snapshot(&volume, id, start..end)?.len();
             let op = LifecycleOp::ReleaseSnapshot { id, start, end };
             let due = || {
                 refuse_if_cloned()?;
@@ -118,10 +117,7 @@ impl Db {
                 )?
             };
             on_freed(freed)?;
-            if staged > MAX_UNPUBLISHED {
-                staged = 0;
-                self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
-            }
+            self.gave_up(released)?;
             Ok(done)
         })?;
         Ok(())
@@ -197,7 +193,7 @@ pub(in crate::db) fn shard_mappings_only_in_snapshot(
     // Where the buffer holds the head's mapping, its tree does not count.
     'buffered: for (&lba, current) in buffered {
         let Some(value) = view.get(lba)? else { continue };
-        if *current == Some(value) || !rc_counts(&value) {
+        if current.is_some_and(|c| c.is_same_mapping(&value)) || !rc_counts(&value) {
             continue;
         }
         for snapshot in &others[1..] {

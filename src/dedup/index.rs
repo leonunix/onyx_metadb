@@ -76,7 +76,7 @@ const OPEN_WALK_THREADS: usize = 32;
 
 /// [`DedupIndex::has_room`] limit. Two-choice buckets of 4 hold ~95 % before
 /// puts start to fail.
-const MAX_FILL_PCT: u64 = 85;
+pub const MAX_FILL_PCT: u64 = 85;
 
 /// L0 capacity to use given the on-disk cuckoo bucket count. Mirrors
 /// L3 max capacity (`bucket_count × ENTRIES_PER_BUCKET`) so the filter
@@ -85,8 +85,10 @@ fn l0_capacity_for(cuckoo_bucket_count: u64) -> usize {
     (cuckoo_bucket_count as usize).saturating_mul(ENTRIES_PER_BUCKET)
 }
 
-/// Put the fingerprint of every entry of `table` into `sketch`.
-fn add_table_to_l0(sketch: &FpSketch, table: &CuckooHash, threads: usize) -> Result<()> {
+/// Put the fingerprint of every entry of `table` into `sketch`. Returns the
+/// number of entries.
+fn add_table_to_l0(sketch: &FpSketch, table: &CuckooHash, threads: usize) -> Result<u64> {
+    let entries = AtomicU64::new(0);
     crate::par::for_each_index(threads, table.walk_batches(), |batch| {
         let mut fps = Vec::new();
         table.visit_batch(batch, &mut |hash, _| {
@@ -94,8 +96,10 @@ fn add_table_to_l0(sketch: &FpSketch, table: &CuckooHash, threads: usize) -> Res
             Ok(())
         })?;
         sketch.insert_many(&fps);
+        entries.fetch_add(fps.len() as u64, Ordering::Relaxed);
         Ok(())
-    })
+    })?;
+    Ok(entries.into_inner())
 }
 
 /// The swappable core of the dedup index: the L0 fingerprint filter plus the
@@ -311,7 +315,7 @@ impl DedupIndex {
     fn rebuild_l0_from_l3(&self) -> Result<()> {
         let (sketch, new, old) = self.snapshot();
         for table in std::iter::once(&new).chain(&old) {
-            add_table_to_l0(&sketch, table, OPEN_WALK_THREADS)?;
+            table.set_len(add_table_to_l0(&sketch, table, OPEN_WALK_THREADS)?);
         }
         Ok(())
     }
@@ -847,8 +851,11 @@ impl DedupIndex {
     /// raised the block's refcount, and then that block can never be freed; so
     /// callers stop adding while eviction chains are still short.
     pub fn has_room(&self) -> bool {
-        let slots = self.bucket_count() * ENTRIES_PER_BUCKET as u64;
-        self.approx_len() + self.staging_len() as u64 <= slots * MAX_FILL_PCT / 100
+        self.approx_len() + self.staging_len() as u64 <= self.slots() * MAX_FILL_PCT / 100
+    }
+
+    fn slots(&self) -> u64 {
+        self.bucket_count() * ENTRIES_PER_BUCKET as u64
     }
 
     /// Every live `(hash, value)` of the LOGICAL index: OLD ∪ NEW (NEW wins)
@@ -1140,10 +1147,12 @@ impl DedupIndex {
         }
     }
 
-    /// In-memory tier sizes for status / soak metrics.
+    /// Tier sizes for status / soak metrics.
     pub fn tier_sizes(&self) -> TierSizes {
         let sketch = self.state.read().sketch.clone();
         TierSizes {
+            entries: self.approx_len(),
+            slots: self.slots(),
             l0_distinct_fps: sketch.len(),
             l0_approx_bytes: sketch.approx_bytes(),
             l1_entries: self.l1.len(),
@@ -1151,19 +1160,19 @@ impl DedupIndex {
     }
 
     pub fn tier_sizes_best_effort(&self) -> TierSizes {
-        let sketch = self.state.try_read().map(|st| st.sketch.clone());
-        match sketch {
-            Some(sketch) => TierSizes {
-                l0_distinct_fps: sketch.try_len().unwrap_or(0),
-                l0_approx_bytes: sketch.try_approx_bytes().unwrap_or(0),
-                l1_entries: self.l1.try_len().unwrap_or(0),
-            },
-            None => TierSizes {
-                l0_distinct_fps: 0,
-                l0_approx_bytes: 0,
-                l1_entries: self.l1.try_len().unwrap_or(0),
-            },
+        let mut sizes = TierSizes {
+            l1_entries: self.l1.try_len().unwrap_or(0),
+            ..TierSizes::default()
+        };
+        if let Some(st) = self.state.try_read() {
+            let (sketch, new, old) = (st.sketch.clone(), st.new.clone(), st.old.clone());
+            drop(st);
+            sizes.l0_distinct_fps = sketch.try_len().unwrap_or(0);
+            sizes.l0_approx_bytes = sketch.try_approx_bytes().unwrap_or(0);
+            sizes.entries = new.approx_len() + old.map_or(0, |old| old.approx_len());
+            sizes.slots = new.bucket_count() * ENTRIES_PER_BUCKET as u64;
         }
+        sizes
     }
 }
 
@@ -1194,8 +1203,12 @@ pub struct DedupMigrationStatus {
     pub old_len: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TierSizes {
+    /// Entries in the table, and how many it has slots for. No more are taken
+    /// from [`MAX_FILL_PCT`] of that on ([`DedupIndex::has_room`]).
+    pub entries: u64,
+    pub slots: u64,
     pub l0_distinct_fps: usize,
     pub l0_approx_bytes: usize,
     pub l1_entries: usize,

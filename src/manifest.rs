@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::error::{MetaDbError, Result};
 use crate::page::{PAGE_PAYLOAD_SIZE, Page, PageHeader, PageType};
 use crate::page_store::PageStore;
-use crate::paged::leaf_compact::COMPACT_VERSION;
+use crate::paged::leaf::VERSION as LEAF_FORMAT;
 use crate::testing::faults::{FaultController, FaultPoint};
 use crate::types::{
     Bfg, Lba, Lsn, MANIFEST_PAGE_A, MANIFEST_PAGE_B, NULL_PAGE, PageId, SnapshotId, VolumeOrdinal,
@@ -213,21 +213,17 @@ use crate::types::{
 ///   own cuckoo meta `head_extra`, and the migration cursor is not persisted
 ///   (idempotent put-if-absent re-walks from 0 on reopen).
 ///
-/// v26 keeps the v25 byte layout but changes the semantic routing of PBA
-/// refcounts from `hash(pba)` to `hash(pba / 336)`. v25 remains readable and
-/// writable with its legacy routing; rewriting a v25 manifest must retain v25.
-/// The version is therefore a durable semantic gate even though no offsets move.
-/// The divisor 336 is fixed by v26, not derived from the current array layout;
-/// changing the physical entries-per-page requires a new manifest version and
-/// an explicit routing/migration decision.
-/// Old v24-and-earlier manifests remain hard-rejected on open.
+/// v26 keeps the v25 byte layout. How the keys are divided among the shards and
+/// what the pages look like is not its business: see `OFF_LEAF_FORMAT` and the
+/// roots of the refcount shards, which refuse anything but the current format.
+/// v25 and earlier are refused.
 ///
 /// v27 (L3 durable refcount delta-run segments): appends a third refcount-shard
 /// array to the VARIABLE region, right after `refcount_durable_seq` — the
 /// per-shard `refcount_delta_run_heads: PageId[refcount_shard_count]`, each the
 /// mutable head of a COW segment-directory chain ([`NULL_PAGE`] when the shard
 /// has no un-condensed segments). `Manifest::decode` does NOT walk these chains
-/// (the heads are raw pids read later in the open path); v25/v26 decode
+/// (the heads are raw pids read later in the open path); v26 decode
 /// synthesizes an all-[`NULL_PAGE`] array so the field is always parallel to
 /// `refcount_shard_roots`. `OFF_VARIABLE_START` is unchanged (the new array is
 /// in the variable region, not the fixed header).
@@ -236,25 +232,19 @@ use crate::types::{
 /// when `rc_delta_run_persist_enabled` is on: a v26 database upgrades to v27
 /// lazily on its first persist commit (the v10→v11 precedent), a fresh database
 /// is still created at v26, and a persist-off run keeps re-committing the
-/// database's existing version verbatim (v25/v26/v27) — the off-arm never emits
-/// the new array, so it stays byte-identical to the pre-feature binary. v25 +
-/// persist is a refused config (the v27 upgrade would lose the legacy-routing
-/// marker). v27 hard-rejects on ≤v26 binaries (they never learn version 27) and
-/// this binary keeps hard-rejecting ≤v24.
+/// database's existing version verbatim (v26/v27) — the off-arm never emits
+/// the new array, so it stays byte-identical to the pre-feature binary. v27
+/// hard-rejects on ≤v26 binaries (they never learn version 27).
 pub const MANIFEST_BODY_VERSION: u32 = 26;
-pub const LEGACY_MANIFEST_BODY_VERSION: u32 = 25;
 /// Manifest version written once `rc_delta_run_persist_enabled` is on (see the
 /// [`MANIFEST_BODY_VERSION`] doc). Adds the `refcount_delta_run_heads` array.
 pub const DELTA_RUN_MANIFEST_BODY_VERSION: u32 = 27;
 
-/// Every manifest body version this binary can decode + re-encode. v25 (legacy
-/// refcount routing), v26 (current default), v27 (delta-run persist).
+/// Every manifest body version this binary can decode + re-encode. v26 (the
+/// default) and v27 (delta-run persist).
 #[inline]
 pub(crate) fn is_supported_body_version(version: u32) -> bool {
-    matches!(
-        version,
-        LEGACY_MANIFEST_BODY_VERSION | MANIFEST_BODY_VERSION | DELTA_RUN_MANIFEST_BODY_VERSION
-    )
+    matches!(version, MANIFEST_BODY_VERSION | DELTA_RUN_MANIFEST_BODY_VERSION)
 }
 
 // v8 body layout. Fixed header is the same shape as v7 except:
@@ -278,9 +268,9 @@ const OFF_DEDUP_SHARDS: usize = 24;
 // (zero-filled). v17 repurposed it for `l2p_page_rc_shard_count: u32`, v22
 // deleted that store and zero-filled the slot again. It now holds the L2P leaf
 // format the database's leaves are written in
-// (`paged::leaf_compact::COMPACT_VERSION`, u32). Leaves are not migrated, so a
-// different value (0 = written before the slot was used, leaf format v5) is
-// refused at open instead of failing on the first leaf read.
+// (`paged::leaf::VERSION`, u32), which also stands for how the LBAs are dealt out
+// to the shards. Nothing is migrated, so a different value is refused at open
+// instead of failing on the first leaf read.
 const OFF_LEAF_FORMAT: usize = 28;
 const OFF_NEXT_SNAPSHOT_ID: usize = 32;
 const OFF_NEXT_VOLUME_ORD: usize = 40;
@@ -431,7 +421,7 @@ fn variable_region_bytes(
     body_version: u32,
 ) -> usize {
     // v27 adds a third parallel refcount-shard array (delta-run heads) after
-    // roots + durable_seq; v25/v26 carry only the first two.
+    // roots + durable_seq; v26 has only the first two.
     let refcount_arrays = if body_version >= DELTA_RUN_MANIFEST_BODY_VERSION {
         3
     } else {
@@ -508,7 +498,7 @@ pub use volume::{
     decode_volume_entry_inline, encode_volume_entry_inline, volume_entry_inline_size,
 };
 
-/// Decoded manifest body (v25 or v26).
+/// Decoded manifest body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub body_version: u32,
@@ -583,7 +573,7 @@ pub struct Manifest {
     /// as [`refcount_shard_roots`](Self::refcount_shard_roots); [`NULL_PAGE`]
     /// when a shard has no un-condensed segments. Written only at
     /// v27+ (`rc_delta_run_persist_enabled`); synthesized all-[`NULL_PAGE`] when
-    /// decoding a v25/v26 body so the array is always parallel to the roots.
+    /// decoding a v26 body so the array is always parallel to the roots.
     /// `Manifest::decode` does NOT walk these chains — the heads are raw pids
     /// consumed by the open path's condense-on-open replay.
     pub refcount_delta_run_heads: Box<[PageId]>,
@@ -705,7 +695,7 @@ impl Manifest {
             )));
         }
         // v27's delta-run heads array is kept parallel to the roots (all-NULL
-        // when decoded from a v25/v26 body). An EMPTY array is also accepted as
+        // when decoded from a v26 body). An EMPTY array is also accepted as
         // "not yet materialized" — a manifest built by mutating roots directly
         // (create / test) leaves it empty and `encode` synthesizes all-NULL;
         // `prepare_commit` normalizes it so the committed copy matches decode.
@@ -773,9 +763,8 @@ impl Manifest {
         self.assert_durable_seq_invariant()?;
         if !is_supported_body_version(self.body_version) {
             return Err(MetaDbError::InvalidArgument(format!(
-                "unsupported manifest body version {} for encode; expected v{}, v{}, or v{}",
+                "unsupported manifest body version {} for encode; expected v{} or v{}",
                 self.body_version,
-                LEGACY_MANIFEST_BODY_VERSION,
                 MANIFEST_BODY_VERSION,
                 DELTA_RUN_MANIFEST_BODY_VERSION
             )));
@@ -830,7 +819,7 @@ impl Manifest {
         p[OFF_DEDUP_SHARDS..OFF_DEDUP_SHARDS + 4]
             .copy_from_slice(&(dedup_shards as u32).to_le_bytes());
         p[OFF_LEAF_FORMAT..OFF_LEAF_FORMAT + 4]
-            .copy_from_slice(&u32::from(COMPACT_VERSION).to_le_bytes());
+            .copy_from_slice(&u32::from(LEAF_FORMAT).to_le_bytes());
         p[OFF_NEXT_SNAPSHOT_ID..OFF_NEXT_SNAPSHOT_ID + 8]
             .copy_from_slice(&self.next_snapshot_id.to_le_bytes());
         p[OFF_NEXT_VOLUME_ORD..OFF_NEXT_VOLUME_ORD + 2]
@@ -873,7 +862,7 @@ impl Manifest {
             off += 8;
         }
         // v27: per-refcount-shard delta-run segment-directory head follows
-        // durable_seq. Only written at v27+; v25/v26 stop after durable_seq so
+        // durable_seq. Only written at v27+; v26 stops after durable_seq so
         // an older binary's decode never sees these bytes. Exactly
         // `refcount_shard_count` entries are written — an empty in-memory array
         // (not yet materialized) synthesizes all-[`NULL_PAGE`], matching decode.
@@ -985,17 +974,12 @@ impl Manifest {
                 .unwrap(),
         );
         match body_version {
-            25 => Self::decode_v25(page, page_store),
             26 => Self::decode_v26(page, page_store),
             27 => Self::decode_v27(page, page_store),
             other => Err(MetaDbError::Corruption(format!(
-                "unsupported manifest body version {other}; only v25, v26 and v27 are readable"
+                "unsupported manifest body version {other}; only v26 and v27 are readable"
             ))),
         }
-    }
-
-    fn decode_v25(page: &Page, page_store: &PageStore) -> Result<Self> {
-        Self::decode_body(page, page_store, 25)
     }
 
     fn decode_v26(page: &Page, page_store: &PageStore) -> Result<Self> {
@@ -1043,10 +1027,10 @@ impl Manifest {
         }
         let leaf_format =
             u32::from_le_bytes(p[OFF_LEAF_FORMAT..OFF_LEAF_FORMAT + 4].try_into().unwrap());
-        if leaf_format != u32::from(COMPACT_VERSION) {
+        if leaf_format != u32::from(LEAF_FORMAT) {
             return Err(MetaDbError::Corruption(format!(
-                "database uses L2P leaf format {leaf_format} (0 = v5 or older), this binary only \
-                 reads v{COMPACT_VERSION}; leaves are not migrated, recreate the database",
+                "database uses L2P leaf format {leaf_format}, this binary only reads {LEAF_FORMAT}; \
+                 leaves are not migrated, recreate the database",
             )));
         }
         let dedup_shards = u32::from_le_bytes(
@@ -1075,7 +1059,7 @@ impl Manifest {
             vec![checkpoint_lsn; refcount_shard_count].into_boxed_slice()
         };
         // v27: per-shard delta-run segment-directory heads follow durable_seq.
-        // v25/v26 bodies never wrote them, so synthesize an all-NULL array kept
+        // v26 bodies never wrote them, so synthesize an all-NULL array kept
         // parallel to the roots (the field is version-independent in memory).
         let refcount_delta_run_heads: Box<[PageId]> =
             if version >= DELTA_RUN_MANIFEST_BODY_VERSION {

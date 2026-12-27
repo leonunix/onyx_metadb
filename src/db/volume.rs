@@ -593,10 +593,6 @@ impl Db {
         crate::db::apply::shard_for_key(&self.refcount_shards, pba)
     }
 
-    pub(super) fn refcount_routing(&self) -> crate::refcount::RefcountRouting {
-        crate::db::apply::refcount_routing(&self.refcount_shards)
-    }
-
     /// Public L2P-shard routing for clients (onyx) that want to
     /// pre-bucket commit batches per L2P shard before issuing the
     /// metadb call. Mirrors `shard_for_key_l2p(&volume.shards, lba)`
@@ -606,18 +602,14 @@ impl Db {
     /// every volume in this partition (the bootstrap volume and every
     /// volume created via `CreateVolume`).
     ///
-    /// The hash math (xxh3_64 of `lba >> LEAF_SHIFT`) MUST stay in
-    /// lockstep with `shard_for_key_l2p` and the dispatch planner —
-    /// divergence between client-side bucketing and apply-side routing
-    /// would cause sub-commits to claim L2P shards they don't actually
-    /// touch (and miss the ones they do), breaking the dispatch
-    /// footprint invariant. Tested by
+    /// Client-side bucketing and apply-side routing must agree, or sub-commits
+    /// would claim L2P shards they don't touch and miss the ones they do,
+    /// breaking the dispatch footprint invariant. Tested by
     /// `l2p_shard_for_matches_shard_for_key_l2p` in
     /// `commit/tests.rs`.
     pub fn l2p_shard_for(&self, lba: Lba) -> usize {
         debug_assert!(!self.refcount_shards.is_empty());
-        let leaf_idx = lba >> crate::paged::format::LEAF_SHIFT;
-        (xxh3_64(&leaf_idx.to_be_bytes()) as usize) % self.refcount_shards.len()
+        crate::paged::L2pKeys::route(lba, self.refcount_shards.len())
     }
 
     /// Stamp the dedup heads into `manifest`. No IO: the dedup index changes

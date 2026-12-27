@@ -5,6 +5,9 @@
 //! [`format`](super::format) for the on-disk layout and addressing
 //! scheme.
 //!
+//! The public methods take global LBAs; a tree holds only those of its shard
+//! ([`L2pKeys`]), and "local" is the shard's own numbering of them.
+//!
 //! # Refcount + CoW model
 //!
 //! Identical semantics to the B+tree: every page carries a refcount,
@@ -14,7 +17,7 @@
 //! parent's slot is nulled out. Root is never freed — its level stays
 //! pinned for the lifetime of the tree.
 
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use crate::cache::{DEFAULT_PAGE_CACHE_BYTES, PageCache};
@@ -22,18 +25,21 @@ use crate::error::{MetaDbError, Result};
 use crate::page_store::PageStore;
 use crate::paged::cache::{DirtySnapshot, FlushedSnapshot, PageBuf};
 use crate::paged::format::{
-    INDEX_FANOUT, INDEX_SHIFT, L2pValue, LEAF_ENTRY_COUNT, LEAF_MASK, LEAF_SHIFT, MAX_INDEX_LEVEL,
-    index_child_at, index_child_count, index_set_child, leaf_bit_set, leaf_clear, leaf_entry_count,
-    leaf_set, leaf_value_at, max_leaf_idx_at_level, page_level, slot_in_index,
+    GROUP_LBAS, GROUP_SHIFT, GROUP_SLOTS, INDEX_FANOUT, L2pKeys, L2pValue, MAX_INDEX_LEVEL,
+    SLOT_LBAS, index_child_at, index_child_count, index_children, index_keys, index_set_child,
+    leaf_get, leaf_write, page_level, slot_of, tree_lbas,
 };
-use crate::paged::read_view::PageIdSet;
+use crate::paged::leaf::Mapping;
+use crate::paged::read_view::{PageIdSet, ReadView};
 use crate::types::{Lsn, NULL_PAGE, PageId};
 
+mod group;
 mod helpers;
 mod types;
 
+use crate::places::pages_of;
+use group::Group;
 use helpers::*;
-use types::OwnedRange;
 pub use types::{DiffEntry, PagedRangeIter, WarmupStats};
 
 /// BFG: process-global count of non-clone COW-kill
@@ -55,6 +61,8 @@ pub struct PagedL2p {
     buf: PageBuf,
     root: PageId,
     root_level: u8,
+    keys: L2pKeys,
+    group: Group,
     next_gen: Lsn,
     private_pages: PageIdSet,
     retired_pages: PageIdSet,
@@ -164,14 +172,13 @@ impl PagedL2p {
         self.buf.set_exclusive_read_overlay_mutation(enabled);
     }
 
-    /// Fresh empty tree. Allocates one leaf as the root, level 0.
-    /// Standalone/test trees birth the root at lsn 1.
+    /// Fresh empty tree holding every LBA there is, its root born at LSN 1.
     pub fn create(page_store: Arc<PageStore>) -> Result<Self> {
         let page_cache = Arc::new(PageCache::new(page_store.clone(), DEFAULT_PAGE_CACHE_BYTES));
-        Self::create_with_cache(page_store, page_cache, 1)
+        Self::create_with_cache(page_store, page_cache, L2pKeys::WHOLE, 1)
     }
 
-    /// Create a fresh empty tree sharing an existing `PageCache`. Births
+    /// Create a fresh empty tree for `keys` sharing an existing `PageCache`. Births
     /// the empty root at `root_lsn` (the volume's `created_lsn`). Birthing
     /// the page header at the volume's `created_lsn` keeps the "a
     /// snapshot's created_lsn >= birth_lsn of every page it captures"
@@ -185,15 +192,18 @@ impl PagedL2p {
     pub fn create_with_cache(
         page_store: Arc<PageStore>,
         page_cache: Arc<PageCache>,
+        keys: L2pKeys,
         root_lsn: Lsn,
     ) -> Result<Self> {
         let mut buf = PageBuf::with_cache(page_store, page_cache);
-        let root = buf.alloc_leaf(root_lsn)?;
+        let root = buf.alloc_index(root_lsn, 1, keys)?;
         buf.flush()?;
         Ok(Self {
             buf,
             root,
-            root_level: 0,
+            root_level: 1,
+            keys,
+            group: Group::default(),
             // Keep the generation watermark strictly above the root's
             // birth so later stamps stay monotonic.
             next_gen: root_lsn + 1,
@@ -208,8 +218,8 @@ impl PagedL2p {
         })
     }
 
-    /// Re-attach to an existing tree whose root is at `root`. Derives
-    /// `root_level` by reading the root page's type header.
+    /// Re-attach to an existing tree whose root is at `root`. The root page
+    /// tells its level and whose keys the tree holds.
     pub fn open(page_store: Arc<PageStore>, root: PageId, next_gen: Lsn) -> Result<Self> {
         let page_cache = Arc::new(PageCache::new(page_store.clone(), DEFAULT_PAGE_CACHE_BYTES));
         Self::open_with_cache(page_store, page_cache, root, next_gen)
@@ -222,16 +232,20 @@ impl PagedL2p {
         next_gen: Lsn,
     ) -> Result<Self> {
         let mut buf = PageBuf::with_cache(page_store, page_cache);
-        let root_level = buf.read_level(root)?;
-        if root_level > MAX_INDEX_LEVEL {
+        let root_page = buf.read(root)?;
+        let root_level = page_level(root_page)?;
+        let keys = index_keys(root_page)?;
+        if !(1..=MAX_INDEX_LEVEL).contains(&root_level) {
             return Err(MetaDbError::Corruption(format!(
-                "paged: root {root} has level {root_level} exceeding max {MAX_INDEX_LEVEL}"
+                "paged: root {root} has level {root_level}, not 1..={MAX_INDEX_LEVEL}"
             )));
         }
         Ok(Self {
             buf,
             root,
             root_level,
+            keys,
+            group: Group::default(),
             next_gen,
             private_pages: PageIdSet::default(),
             retired_pages: PageIdSet::default(),
@@ -249,9 +263,18 @@ impl PagedL2p {
         self.root
     }
 
-    /// Current root level (0 = leaf, 1..=MAX_INDEX_LEVEL = index).
+    /// Current root level, 1..=MAX_INDEX_LEVEL.
     pub fn root_level(&self) -> u8 {
         self.root_level
+    }
+
+    /// Whose keys this tree holds.
+    pub fn keys(&self) -> L2pKeys {
+        self.keys
+    }
+
+    fn local(&self, lba: u64) -> Result<u64> {
+        self.keys.local(lba).ok_or_else(|| wrong_shard(lba, self.keys))
     }
 
     /// Next unused generation / LSN stamp. Exposed so the `Db`
@@ -319,10 +342,15 @@ impl PagedL2p {
     /// `PagedL2p::flush` (which is what makes them visible via
     /// `page_cache`) only runs every 50 ms from onyx's
     /// `durability-watermark`.
-    pub fn snapshot_read_view(&self) -> super::ReadView {
-        super::ReadView::new(
-            self.root,
-            self.root_level,
+    pub fn snapshot_read_view(&self) -> ReadView {
+        self.view_of(self.root, self.root_level)
+    }
+
+    fn view_of(&self, root: PageId, root_level: u8) -> ReadView {
+        ReadView::new(
+            root,
+            root_level,
+            self.keys,
             self.buf.read_overlay(),
             self.buf.page_cache().clone(),
         )
@@ -337,7 +365,7 @@ impl PagedL2p {
     }
 
     fn alloc_index_private(&mut self, generation: Lsn, level: u8) -> Result<PageId> {
-        let pid = self.buf.alloc_index(generation, level)?;
+        let pid = self.buf.alloc_index(generation, level, self.keys)?;
         self.private_pages.insert(pid);
         // v19 livelist: a fresh clone-private index page is born at `generation`.
         self.push_live_alloc(pid, generation);
@@ -790,7 +818,7 @@ impl PagedL2p {
     }
 
     /// See [`crate::paged::cache::PageBuf::begin_batch_window`].
-    pub(crate) fn begin_batch_window(&self) -> std::sync::Arc<parking_lot::Mutex<Vec<PageId>>> {
+    pub(crate) fn begin_batch_window(&self) -> std::sync::Arc<parking_lot::Mutex<PageIdSet>> {
         self.buf.begin_batch_window()
     }
 
@@ -845,8 +873,7 @@ impl PagedL2p {
     /// decide whether to raise `Config::index_pin_bytes`.
     ///
     /// Idempotent: pinning a pinned page again is a no-op. Reads every index
-    /// page, in batches: with the leaves spread over the shards by hash, a
-    /// 49 TiB volume has millions of them, minutes when read one by one.
+    /// page, in batches: a large volume has hundreds of thousands.
     pub fn warmup_index_pages(&mut self) -> Result<WarmupStats> {
         let mut stats = WarmupStats::default();
         if self.root == NULL_PAGE {
@@ -865,11 +892,7 @@ impl PagedL2p {
                     }
                     stats.pages_pinned += 1;
                     if level > 1 {
-                        children.extend(
-                            (0..INDEX_FANOUT)
-                                .map(|slot| index_child_at(&page, slot))
-                                .filter(|&child| child != NULL_PAGE),
-                        );
+                        children.extend(index_children(&page).map(|(_, child)| child));
                     }
                 }
             }
@@ -904,9 +927,8 @@ impl PagedL2p {
                 if level == 0 {
                     continue;
                 }
-                for slot in 0..INDEX_FANOUT {
-                    let child = index_child_at(page.as_ref(), slot);
-                    if child != NULL_PAGE && seen.insert(child) {
+                for (_, child) in index_children(&page) {
+                    if seen.insert(child) {
                         frontier.push((child, level - 1));
                     }
                 }
@@ -919,106 +941,37 @@ impl PagedL2p {
 
     // -------- read path --------------------------------------------------
 
-    /// Point lookup. `None` if `lba` is not mapped.
-    pub fn get(&mut self, lba: u64) -> Result<Option<L2pValue>> {
-        let result = self.get_at_level(self.root, self.root_level, lba);
-        self.finish_op(result)
+    /// Point lookup. `None` if `lba` is not mapped. Sees the pages the tree
+    /// has changed and not written yet.
+    pub fn get(&self, lba: u64) -> Result<Option<L2pValue>> {
+        self.get_at_level(self.root, self.root_level, lba)
     }
 
-    /// Point lookup that does not mutate the tree-local page buffer.
-    ///
-    /// Unlike a pure page-cache read, this still observes dirty pages
-    /// already held by the tree, so callers see committed in-memory
-    /// state before the next checkpoint flushes it.
-    pub fn get_read_only(&self, lba: u64) -> Result<Option<L2pValue>> {
-        self.get_at_level_read_only(self.root, self.root_level, lba)
+    /// Point lookup against a snapshot's root.
+    pub fn get_at(&self, root: PageId, lba: u64) -> Result<Option<L2pValue>> {
+        let level = self.buf.with_page_read_only(root, page_level)?;
+        self.get_at_level(root, level, lba)
     }
 
-    /// Batched point lookup for read-side callers. Keeps the shard on
-    /// a shared lock and avoids one local-buffer cleanup per LBA.
-    pub fn multi_get_read_only(&self, lbas: &[u64]) -> Result<Vec<Option<L2pValue>>> {
-        let mut out = Vec::with_capacity(lbas.len());
-        for &lba in lbas {
-            out.push(self.get_at_level_read_only(self.root, self.root_level, lba)?);
-        }
-        Ok(out)
-    }
-
-    /// Point lookup against a snapshot's root. Reads the level from the
-    /// root page header so callers don't need to track it separately.
-    pub fn get_at(&mut self, root: PageId, lba: u64) -> Result<Option<L2pValue>> {
-        let level = self.buf.read_level(root)?;
-        let result = self.get_at_level(root, level, lba);
-        self.finish_op(result)
-    }
-
-    /// Point lookup against a snapshot root without mutating the
-    /// tree-local page buffer.
-    pub fn get_at_read_only(&self, root: PageId, lba: u64) -> Result<Option<L2pValue>> {
-        let level = self
-            .buf
-            .with_page_read_only(root, |page| page_level(page))?;
-        self.get_at_level_read_only(root, level, lba)
-    }
-
-    fn get_at_level(&mut self, root: PageId, root_level: u8, lba: u64) -> Result<Option<L2pValue>> {
-        let leaf_idx = lba >> LEAF_SHIFT;
-        let bit = (lba & LEAF_MASK) as usize;
-        if leaf_idx > max_leaf_idx_at_level(root_level) {
+    fn get_at_level(&self, root: PageId, root_level: u8, lba: u64) -> Result<Option<L2pValue>> {
+        let lba = self.local(lba)?;
+        if lba >= tree_lbas(root_level) {
             return Ok(None);
         }
         let mut current = root;
-        let mut level = root_level;
-        while level > 0 {
-            let slot = slot_in_index(leaf_idx, level);
-            let page = self.buf.read(current)?;
-            expect_page_level(page, current, level, "paged::get index")?;
-            let child = index_child_at(page, slot);
-            if child == NULL_PAGE {
-                return Ok(None);
-            }
-            current = child;
-            level -= 1;
-        }
-        let leaf = self.buf.read(current)?;
-        expect_page_level(leaf, current, 0, "paged::get leaf")?;
-        if !leaf_bit_set(leaf, bit) {
-            return Ok(None);
-        }
-        leaf_value_at(leaf, bit)
-    }
-
-    fn get_at_level_read_only(
-        &self,
-        root: PageId,
-        root_level: u8,
-        lba: u64,
-    ) -> Result<Option<L2pValue>> {
-        let leaf_idx = lba >> LEAF_SHIFT;
-        let bit = (lba & LEAF_MASK) as usize;
-        if leaf_idx > max_leaf_idx_at_level(root_level) {
-            return Ok(None);
-        }
-        let mut current = root;
-        let mut level = root_level;
-        while level > 0 {
-            let slot = slot_in_index(leaf_idx, level);
+        for level in (1..=root_level).rev() {
             let child = self.buf.with_page_read_only(current, |page| {
-                expect_page_level(page, current, level, "paged::get_read_only index")?;
-                Ok(index_child_at(page, slot))
+                expect_page_level(page, current, level, "paged::get index")?;
+                Ok(index_child_at(page, slot_of(lba, level)))
             })?;
             if child == NULL_PAGE {
                 return Ok(None);
             }
             current = child;
-            level -= 1;
         }
         self.buf.with_page_read_only(current, |leaf| {
-            expect_page_level(leaf, current, 0, "paged::get_read_only leaf")?;
-            if !leaf_bit_set(leaf, bit) {
-                return Ok(None);
-            }
-            leaf_value_at(leaf, bit)
+            expect_page_level(leaf, current, 0, "paged::get leaf")?;
+            leaf_get(leaf, lba)
         })
     }
 
@@ -1032,144 +985,20 @@ impl PagedL2p {
     /// gets both cross-tree safety and replay idempotency.
     pub fn insert(&mut self, lba: u64, value: L2pValue) -> Result<Option<L2pValue>> {
         let generation = self.advance_gen();
-        self.insert_with_lsn(lba, value, generation)
+        self.insert_at_lsn(lba, value, generation)
     }
 
-    /// Variant of [`insert`](Self::insert) that stamps cow rc deltas
-    /// with the given WAL LSN. Used by the WAL apply path so a replay
-    /// of the same op observes matching gen stamps and skips already-
-    /// applied deltas (the gen-stamped page-rc replay-skip). The
-    /// tree's internal `next_gen` is bumped past `lsn` to keep the
-    /// manifest's `max_generation` invariant.
+    /// Variant of [`insert`](Self::insert) stamped with the given WAL LSN. The
+    /// tree's internal `next_gen` is bumped past `lsn` to keep the manifest's
+    /// `max_generation` invariant.
     pub fn insert_at_lsn(
         &mut self,
         lba: u64,
         value: L2pValue,
         lsn: Lsn,
     ) -> Result<Option<L2pValue>> {
-        self.advance_next_gen(lsn);
-        self.insert_with_lsn(lba, value, lsn)
-    }
-
-    pub(crate) fn insert_at_lsn_deferred_finish(
-        &mut self,
-        lba: u64,
-        value: L2pValue,
-        lsn: Lsn,
-    ) -> Result<Option<L2pValue>> {
-        self.advance_next_gen(lsn);
-        let result = self.insert_with_lsn_inner(lba, value, lsn);
-        self.finalize_rc_deltas_deferred_finish(lsn, result)
-    }
-
-    pub(crate) fn insert_leaf_run_at_lsn_deferred_finish(
-        &mut self,
-        entries: &[(u64, L2pValue)],
-        lsn: Lsn,
-    ) -> Result<Vec<Option<L2pValue>>> {
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.advance_next_gen(lsn);
-        let result = (|| -> Result<Vec<Option<L2pValue>>> {
-            let leaf_idx = entries[0].0 >> LEAF_SHIFT;
-            for (lba, _) in entries.iter().skip(1) {
-                let next_leaf_idx = *lba >> LEAF_SHIFT;
-                if next_leaf_idx != leaf_idx {
-                    return Err(MetaDbError::Corruption(format!(
-                        "paged::insert leaf run crossed leaf boundary: first_leaf={leaf_idx} lba={lba} leaf={next_leaf_idx}"
-                    )));
-                }
-            }
-
-            while leaf_idx > max_leaf_idx_at_level(self.root_level) {
-                self.grow_root(lsn)?;
-            }
-
-            let new_root = self.cow_for_write(self.root, lsn)?;
-            let mut current = new_root;
-            let mut level = self.root_level;
-            while level > 0 {
-                let slot = slot_in_index(leaf_idx, level);
-                let child = index_child_at(self.buf.read(current)?, slot);
-                let new_child = if child == NULL_PAGE {
-                    if level == 1 {
-                        self.alloc_leaf_private(lsn)?
-                    } else {
-                        self.alloc_index_private(lsn, level - 1)?
-                    }
-                } else {
-                    self.cow_for_write(child, lsn)?
-                };
-                index_set_child(self.buf.modify(current, lsn)?, slot, new_child);
-                current = new_child;
-                level -= 1;
-            }
-
-            let leaf = self.buf.modify(current, lsn)?;
-            let mut old_values = Vec::with_capacity(entries.len());
-            for (lba, value) in entries {
-                let bit = (*lba & LEAF_MASK) as usize;
-                let old = leaf_set(leaf, bit, value).map_err(|err| {
-                    MetaDbError::Corruption(format!(
-                        "paged::insert leaf run leaf {current} slot {bit} lba {lba} lsn {lsn}: {err}"
-                    ))
-                })?;
-                old_values.push(old);
-            }
-            self.root = new_root;
-            Ok(old_values)
-        })();
-        self.finalize_rc_deltas_deferred_finish(lsn, result)
-    }
-
-    fn insert_with_lsn(&mut self, lba: u64, value: L2pValue, lsn: Lsn) -> Result<Option<L2pValue>> {
-        let result = self.insert_with_lsn_inner(lba, value, lsn);
-        self.finalize_rc_deltas(lsn, result)
-    }
-
-    fn insert_with_lsn_inner(
-        &mut self,
-        lba: u64,
-        value: L2pValue,
-        lsn: Lsn,
-    ) -> Result<Option<L2pValue>> {
-        let leaf_idx = lba >> LEAF_SHIFT;
-        let bit = (lba & LEAF_MASK) as usize;
-
-        // Grow root up to whatever level covers `leaf_idx`.
-        while leaf_idx > max_leaf_idx_at_level(self.root_level) {
-            self.grow_root(lsn)?;
-        }
-
-        // COW walk down. Missing slots get freshly-allocated children.
-        let new_root = self.cow_for_write(self.root, lsn)?;
-        let mut current = new_root;
-        let mut level = self.root_level;
-        while level > 0 {
-            let slot = slot_in_index(leaf_idx, level);
-            let child = index_child_at(self.buf.read(current)?, slot);
-            let new_child = if child == NULL_PAGE {
-                if level == 1 {
-                    self.alloc_leaf_private(lsn)?
-                } else {
-                    self.alloc_index_private(lsn, level - 1)?
-                }
-            } else {
-                self.cow_for_write(child, lsn)?
-            };
-            index_set_child(self.buf.modify(current, lsn)?, slot, new_child);
-            current = new_child;
-            level -= 1;
-        }
-
-        let old = leaf_set(self.buf.modify(current, lsn)?, bit, &value).map_err(|err| {
-            MetaDbError::Corruption(format!(
-                "paged::insert leaf {current} slot {bit} lba {lba} lsn {lsn}: {err}"
-            ))
-        })?;
-        self.root = new_root;
-        Ok(old)
+        let result = self.apply_one_deferred_finish(lba, Some(value), lsn);
+        self.finish_op(result)
     }
 
     /// Remove `lba`'s mapping. Returns the previous value, or `None` if
@@ -1178,138 +1007,175 @@ impl PagedL2p {
     /// apply path should call [`delete_at_lsn`](Self::delete_at_lsn)
     /// instead.
     pub fn delete(&mut self, lba: u64) -> Result<Option<L2pValue>> {
-        if self.get(lba)?.is_none() {
-            return Ok(None);
-        }
         let generation = self.advance_gen();
-        self.delete_with_lsn(lba, generation, true)
+        self.delete_at_lsn(lba, generation)
     }
 
     /// Variant of [`delete`](Self::delete) stamped with the WAL op's
-    /// LSN; see [`insert_at_lsn`](Self::insert_at_lsn) for the
-    /// replay-idempotency story.
+    /// LSN; see [`insert_at_lsn`](Self::insert_at_lsn).
     pub fn delete_at_lsn(&mut self, lba: u64, lsn: Lsn) -> Result<Option<L2pValue>> {
-        if self.get(lba)?.is_none() {
-            return Ok(None);
-        }
-        self.advance_next_gen(lsn);
-        self.delete_with_lsn(lba, lsn, false)
-    }
-
-    pub(crate) fn delete_at_lsn_deferred_finish(
-        &mut self,
-        lba: u64,
-        lsn: Lsn,
-    ) -> Result<Option<L2pValue>> {
-        if self.get(lba)?.is_none() {
-            return Ok(None);
-        }
-        self.advance_next_gen(lsn);
-        let result = self.delete_with_lsn_inner(lba, lsn, false);
-        self.finalize_rc_deltas_deferred_finish(lsn, result)
-    }
-
-    fn delete_with_lsn(
-        &mut self,
-        lba: u64,
-        lsn: Lsn,
-        free_empty_pages: bool,
-    ) -> Result<Option<L2pValue>> {
-        let result = self.delete_with_lsn_inner(lba, lsn, free_empty_pages);
-        self.finalize_rc_deltas(lsn, result)
-    }
-
-    fn delete_with_lsn_inner(
-        &mut self,
-        lba: u64,
-        lsn: Lsn,
-        free_empty_pages: bool,
-    ) -> Result<Option<L2pValue>> {
-        let leaf_idx = lba >> LEAF_SHIFT;
-        let bit = (lba & LEAF_MASK) as usize;
-
-        let new_root = self.cow_for_write(self.root, lsn)?;
-        let mut current = new_root;
-        let mut level = self.root_level;
-        // Record (parent_pid, slot_in_parent) for upward pruning.
-        let mut path: Vec<(PageId, usize)> = Vec::with_capacity(self.root_level as usize);
-        while level > 0 {
-            let slot = slot_in_index(leaf_idx, level);
-            let child = index_child_at(self.buf.read(current)?, slot);
-            debug_assert!(
-                child != NULL_PAGE,
-                "paged::delete: pre-check said key exists but slot is null"
-            );
-            let new_child = self.cow_for_write(child, lsn)?;
-            index_set_child(self.buf.modify(current, lsn)?, slot, new_child);
-            path.push((current, slot));
-            current = new_child;
-            level -= 1;
-        }
-
-        let old = leaf_clear(self.buf.modify(current, lsn)?, bit).map_err(|err| {
-            MetaDbError::Corruption(format!(
-                "paged::delete leaf {current} slot {bit} lba {lba} lsn {lsn}: {err}"
-            ))
-        })?;
-        debug_assert!(old.is_some(), "paged::delete: pre-check said bit was set");
-
-        // Prune upward. Stop at the root or at the first non-empty ancestor.
-        let mut empty_child = if leaf_entry_count(self.buf.read(current)?) == 0 {
-            Some(current)
-        } else {
-            None
-        };
-        while let Some(empty_id) = empty_child.take() {
-            let (parent, slot_in_parent) = match path.pop() {
-                Some(p) => p,
-                None => break, // empty_id is the root; never freed.
-            };
-            // `empty_id` is exclusively owned by this op post-COW —
-            // either a fresh allocation with in-memory rc=1 (disk
-            // bytes stale) or an unshared original cow_for_write
-            // returned unchanged. Skip the 1→0 RMW and free directly;
-            // any upstream shared-page deltas flow through the
-            // pending_rc accumulator committed at op end.
-            if free_empty_pages {
-                self.free_detached(empty_id, lsn)?;
-            } else if self.private_pages.contains(&empty_id) {
-                self.free_detached(empty_id, lsn)?;
-            }
-            index_set_child(self.buf.modify(parent, lsn)?, slot_in_parent, NULL_PAGE);
-            if index_child_count(self.buf.read(parent)?) == 0 {
-                empty_child = Some(parent);
-            }
-        }
-
-        self.root = new_root;
-        Ok(old)
-    }
-
-    /// Finalize the op: on success, return `result` after `finish_op`
-    /// bookkeeping; on error, drop the COW-death / livelist witnesses so a
-    /// retry won't replay them. (Per-L2P-page refcount delta commit was
-    /// deleted, BFG — `lsn` is now unused by the success arm but
-    /// kept for signature stability with the deferred variants.)
-    fn finalize_rc_deltas<T>(&mut self, lsn: Lsn, result: Result<T>) -> Result<T> {
-        let result = self.finalize_rc_deltas_deferred_finish(lsn, result);
+        let result = self.apply_one_deferred_finish(lba, None, lsn);
         self.finish_op(result)
     }
 
-    fn finalize_rc_deltas_deferred_finish<T>(&mut self, _lsn: Lsn, result: Result<T>) -> Result<T> {
-        match result {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                // The op aborted: its COW page-deaths never became durable,
-                // so drop the witness. A successful op leaves it for the
-                // apply / fold layer.
-                self.cow_displaced.clear();
-                // v19: same for the page-livelist witness — an aborted op's
-                // clone-private allocs/frees never landed.
-                self.live_events.clear();
-                Err(e)
+    /// [`Self::apply_group_deferred_finish`] for one LBA.
+    pub(crate) fn apply_one_deferred_finish(
+        &mut self,
+        lba: u64,
+        value: Option<L2pValue>,
+        lsn: Lsn,
+    ) -> Result<Option<L2pValue>> {
+        Ok(self.apply_group_deferred_finish(&[(lba, value)], lsn)?[0])
+    }
+
+    /// Set the mappings of some LBAs of one group (equal `lba >> GROUP_SHIFT`),
+    /// `None` removing one, and return what each of them found. Every leaf of
+    /// the group is written at most once, and nothing at all if there was
+    /// nothing to remove. A value that no leaf can hold is refused before
+    /// anything is changed.
+    ///
+    /// [`Self::finish_batch_apply`] must follow after the last one of a batch.
+    pub(crate) fn apply_group_deferred_finish(
+        &mut self,
+        entries: &[(u64, Option<L2pValue>)],
+        lsn: Lsn,
+    ) -> Result<Vec<Option<L2pValue>>> {
+        self.advance_next_gen(lsn);
+        let result = self.apply_group(entries, lsn);
+        self.finalize_deferred_finish(result)
+    }
+
+    fn apply_group(
+        &mut self,
+        entries: &[(u64, Option<L2pValue>)],
+        lsn: Lsn,
+    ) -> Result<Vec<Option<L2pValue>>> {
+        let Some(&(first_lba, _)) = entries.first() else {
+            return Ok(Vec::new());
+        };
+        let base = self.local(first_lba)? & !(GROUP_LBAS as u64 - 1);
+        let old = self.group_slots(base)?;
+
+        self.group.reset(&old);
+        for &(lba, _) in entries {
+            if lba >> GROUP_SHIFT != first_lba >> GROUP_SHIFT {
+                return Err(MetaDbError::Corruption(format!(
+                    "paged::apply_group: LBAs {first_lba} and {lba} are not of one group"
+                )));
+            }
+            let slot = lba as usize % GROUP_LBAS / SLOT_LBAS;
+            if self.group.knows(slot) {
+                continue;
+            }
+            let (place, pid) = pages_of(&old, NULL_PAGE)
+                .find(|(place, _)| place.range().contains(&slot))
+                .expect("a slot that is not known has a leaf");
+            self.group.read(place, pid, self.buf.read(pid)?)?;
+        }
+        let mut changed = false;
+        let mut previous = Vec::with_capacity(entries.len());
+        for (lba, value) in entries {
+            let new = value.as_ref().map_or(Ok(Mapping::NONE), Mapping::parse)?;
+            let was = &mut self.group.mappings[*lba as usize % GROUP_LBAS];
+            changed |= was.mapped || new.mapped;
+            previous.push(was.get());
+            *was = new;
+        }
+        if !changed {
+            return Ok(previous);
+        }
+        let leaves = self.group.lay_out(&old)?;
+
+        while base >= tree_lbas(self.root_level) {
+            self.grow_root(lsn)?;
+        }
+        let root = self.cow_for_write(self.root, lsn)?;
+        let mut above = Vec::with_capacity(MAX_INDEX_LEVEL as usize);
+        let mut parent = root;
+        for level in (2..=self.root_level).rev() {
+            let slot = slot_of(base, level);
+            let child = match index_child_at(self.buf.read(parent)?, slot) {
+                NULL_PAGE => self.alloc_index_private(lsn, level - 1)?,
+                child => self.cow_for_write(child, lsn)?,
+            };
+            index_set_child(self.buf.modify(parent, lsn)?, slot, child);
+            above.push((parent, slot));
+            parent = child;
+        }
+
+        // A page id keeps standing for the same LBAs: snapshots, clones and
+        // readers with an older root find it by its place in the tree.
+        let mut new = old;
+        for (place, pid) in pages_of(&old, NULL_PAGE) {
+            if !self.group.knows(place.first) {
+                continue;
+            }
+            let copy = self.cow_for_write(pid, lsn)?;
+            if leaves.iter().any(|leaf| leaf.place == place) {
+                new[place.range()].fill(copy);
+            } else {
+                self.free_detached(copy, lsn)?;
+                new[place.range()].fill(NULL_PAGE);
             }
         }
+        for leaf in &leaves {
+            let slots = &mut new[leaf.place.range()];
+            if slots[0] == NULL_PAGE {
+                slots.fill(self.alloc_leaf_private(lsn)?);
+            }
+            let page = self.buf.modify(slots[0], lsn)?;
+            leaf_write(page, leaf.place.slots, leaf.mapped, &leaf.payload[..]);
+        }
+        let page = self.buf.modify(parent, lsn)?;
+        for (slot, &pid) in new.iter().enumerate() {
+            index_set_child(page, slot_of(base, 1) + slot, pid);
+        }
+
+        // Unlink index pages left without a child, up to the root, which stays.
+        while index_child_count(self.buf.read(parent)?) == 0 {
+            let Some((node, slot)) = above.pop() else {
+                break;
+            };
+            self.free_detached(parent, lsn)?;
+            index_set_child(self.buf.modify(node, lsn)?, slot, NULL_PAGE);
+            parent = node;
+        }
+        self.root = root;
+        Ok(previous)
+    }
+
+    /// The slots of the group at local LBA `base`.
+    fn group_slots(&mut self, base: u64) -> Result<[PageId; GROUP_SLOTS]> {
+        let mut slots = [NULL_PAGE; GROUP_SLOTS];
+        if base >= tree_lbas(self.root_level) {
+            return Ok(slots);
+        }
+        let mut pid = self.root;
+        for level in (1..=self.root_level).rev() {
+            let page = self.buf.read(pid)?;
+            expect_page_level(page, pid, level, "paged::apply_group index")?;
+            let slot = slot_of(base, level);
+            if level == 1 {
+                slots = std::array::from_fn(|i| index_child_at(page, slot + i));
+                break;
+            }
+            pid = index_child_at(page, slot);
+            if pid == NULL_PAGE {
+                break;
+            }
+        }
+        Ok(slots)
+    }
+
+    /// On error, drop the COW-death / livelist witnesses: the operation's page
+    /// deaths never became durable, and a retry must not replay them. A
+    /// successful one leaves them for the apply / fold layer.
+    fn finalize_deferred_finish<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.cow_displaced.clear();
+            self.live_events.clear();
+        }
+        result
     }
 
     fn grow_root(&mut self, generation: Lsn) -> Result<()> {
@@ -1333,7 +1199,7 @@ impl PagedL2p {
 
     /// Range scan against the current root.
     pub fn range<R: RangeBounds<u64>>(&mut self, range: R) -> Result<PagedRangeIter> {
-        self.range_at(self.root, OwnedRange::from_bounds(range))
+        self.range_at(self.root, range)
     }
 
     /// Range scan against a snapshot root. Used by `Db`'s
@@ -1343,62 +1209,9 @@ impl PagedL2p {
         root: PageId,
         range: R,
     ) -> Result<PagedRangeIter> {
-        let range = OwnedRange::from_bounds(range);
-        let root_level = self.buf.read_level(root)?;
-        let mut items = Vec::new();
-        self.collect_range(root, root_level, 0, &range, &mut items)?;
-        self.finish_op(Ok(PagedRangeIter::new(items)))
-    }
-
-    fn collect_range(
-        &mut self,
-        pid: PageId,
-        level: u8,
-        base_lba: u64,
-        range: &OwnedRange,
-        out: &mut Vec<(u64, L2pValue)>,
-    ) -> Result<()> {
-        if level == 0 {
-            // Leaf: iterate set bits and filter by range.
-            let page = self.buf.read(pid)?;
-            expect_page_level(page, pid, 0, "paged::collect_range leaf")?;
-            for i in 0..LEAF_ENTRY_COUNT {
-                if !leaf_bit_set(page, i) {
-                    continue;
-                }
-                let lba = base_lba + i as u64;
-                if !range.contains(&lba) {
-                    continue;
-                }
-                if let Some(value) = leaf_value_at(page, i)? {
-                    out.push((lba, value));
-                }
-            }
-            return Ok(());
-        }
-
-        // Index: snapshot the non-null children first so we can recurse
-        // without holding a borrow on `self.buf`.
-        let children: Vec<(usize, PageId)> = {
-            let page = self.buf.read(pid)?;
-            expect_page_level(page, pid, level, "paged::collect_range index")?;
-            (0..INDEX_FANOUT)
-                .filter_map(|i| {
-                    let c = index_child_at(page, i);
-                    (c != NULL_PAGE).then_some((i, c))
-                })
-                .collect()
-        };
-        let slot_span = slot_span_for_level(level);
-        for (slot, child) in children {
-            let child_base = base_lba + (slot as u64) * slot_span;
-            let child_end = child_base.saturating_add(slot_span - 1);
-            if !overlaps(range, child_base, child_end) {
-                continue;
-            }
-            self.collect_range(child, level - 1, child_base, range, out)?;
-        }
-        Ok(())
+        let level = self.buf.read_level(root)?;
+        self.finish_batch_apply()?;
+        self.view_of(root, level).range(range)
     }
 
     // -------- snapshot helpers ------------------------------------------
@@ -1413,48 +1226,6 @@ impl PagedL2p {
         let mut out = Vec::new();
         merge_diff_into(&a_items, &b_items, &mut out);
         self.finish_op(Ok(out))
-    }
-
-    /// Replace the in-memory root pointer + level. Called by `Db`
-    /// during snapshot restore / WAL replay when `Db` computes the new
-    /// root from the manifest. `level` is not re-derived from the page;
-    /// the caller is expected to have already read it from the root
-    /// page header (via `PageBuf::read_level` or `page_level`).
-    pub fn reset_root(&mut self, root: PageId, level: u8) {
-        self.root = root;
-        self.root_level = level;
-        self.private_pages.clear();
-        self.retired_pages.clear();
-        self.buf.forget_all();
-    }
-
-    /// Swap the tree's root to a foreign page that is already durable on
-    /// disk, dropping the local page cache so stale dirty-bit tracking
-    /// can't misroute a later write.
-    ///
-    /// Used by `CloneVolume` apply: the clone target's shard is
-    /// initialised pointing at one of the source snapshot's shard roots,
-    /// with the page-store-level refcount incref already performed by the
-    /// caller (so `pid`'s on-disk header carries the updated rc). The
-    /// first write into the clone will then `cow_for_write` down from
-    /// `pid`, leaving the snapshot's view of the subtree intact.
-    ///
-    /// `level` must match the page's actual level (caller reads it via
-    /// `PageBuf::read_level`); this function does not re-derive it from
-    /// disk so the caller can reuse a level it already has on hand. If
-    /// `level > MAX_INDEX_LEVEL` the call is rejected.
-    pub fn attach_subtree_root(&mut self, pid: PageId, level: u8) -> Result<()> {
-        if level > MAX_INDEX_LEVEL {
-            return Err(MetaDbError::InvalidArgument(format!(
-                "paged::attach_subtree_root: level {level} exceeds max {MAX_INDEX_LEVEL}"
-            )));
-        }
-        self.buf.forget_all();
-        self.private_pages.clear();
-        self.retired_pages.clear();
-        self.root = pid;
-        self.root_level = level;
-        Ok(())
     }
 
     /// Streaming range scan. **Today this materialises its result upfront**
@@ -1494,7 +1265,15 @@ impl PagedL2p {
     }
 }
 
-fn expect_page_level(
+pub(super) fn wrong_shard(lba: u64, keys: L2pKeys) -> MetaDbError {
+    MetaDbError::Corruption(format!(
+        "LBA {lba} is not in L2P shard {} of {}",
+        keys.shard(),
+        keys.shards()
+    ))
+}
+
+pub(super) fn expect_page_level(
     page: &crate::page::Page,
     pid: PageId,
     expected_level: u8,

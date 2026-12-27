@@ -67,7 +67,6 @@ pub(super) struct LineageGcCtx {
     /// dedup hit or clone-promotion edge. Once the count reaches 0, lineage GC
     /// can emit `FreePbas` for the retired PBA.
     pub refcount_shards_rc: Vec<Arc<RcShard>>,
-    pub refcount_routing: crate::refcount::RefcountRouting,
     pub faults: Arc<FaultController>,
     /// Metrics sink so `gc_plan_head_advance` can attribute every
     /// head-advance decision (advanced / snap-pinned / descendant-pinned
@@ -398,7 +397,7 @@ pub(super) fn gc_plan_head_advance(
             ctx.metrics.record_lineage_gc_head_skipped_descendant();
             return Ok(None);
         }
-        let sid = ctx.refcount_routing.shard_for_pba(rec.pba, n_shards);
+        let sid = crate::refcount::RcKeys::route(rec.pba, n_shards);
         let rc = ctx.refcount_shards_rc[sid].get_consistent(rec.pba)?;
         if rc > 0 {
             if ctx.drop_dedup_shared {
@@ -426,7 +425,7 @@ pub(super) fn gc_plan_head_advance(
             // is swallowed (the plan decision is already "bail").
             let mut blocked_rc0 = dead_pbas.len();
             for later in &records[dead_pbas.len() + 1..] {
-                let lsid = ctx.refcount_routing.shard_for_pba(later.pba, n_shards);
+                let lsid = crate::refcount::RcKeys::route(later.pba, n_shards);
                 if matches!(
                     ctx.refcount_shards_rc[lsid].get_consistent(later.pba),
                     Ok(0)

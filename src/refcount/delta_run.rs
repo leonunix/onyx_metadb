@@ -5,9 +5,8 @@
 //! issuing IO. Each page is sealed and handed to a callback immediately, so a
 //! production measurement retains at most one 4 KiB [`Page`] at a time.
 //!
-//! A run is an ordered sequence. Future durable readers must apply runs oldest
-//! to newest; combining entries across runs would lose zero-crossing and
-//! `birth_lsn` semantics.
+//! A run is an ordered sequence, and runs are applied oldest to newest: whether
+//! a page has a delta already is decided by the LSN of each.
 
 use crate::error::{MetaDbError, Result};
 use crate::page::{PAGE_PAYLOAD_SIZE, Page, PageHeader, PageType};
@@ -16,16 +15,14 @@ use crate::types::{Bfg, Lsn, PageId, Pba};
 use std::time::Instant;
 
 const CODEC_MAGIC: [u8; 4] = *b"RCDR";
-pub(crate) const DELTA_RUN_CODEC_VERSION: u8 = 1;
-#[cfg(test)]
-const PAGE_AFFINE_ROUTING_VERSION: u32 = 26;
+/// 1: said how the blocks are divided among the shards, which is fixed now.
+pub(crate) const DELTA_RUN_CODEC_VERSION: u8 = 2;
 #[cfg(test)]
 const UNKNOWN_SHARD_ID: u32 = u32::MAX;
 
 const TH_MAGIC: usize = 0;
 const TH_CODEC_VERSION: usize = 4;
-const TH_ROUTING_VERSION: usize = 5;
-const TH_RESERVED: usize = 6;
+const TH_RESERVED: usize = 5;
 const TH_SHARD_ID: usize = 8;
 const TH_PAYLOAD_BYTES: usize = 12;
 const TH_RESERVED_2: usize = 14;
@@ -47,7 +44,6 @@ const _: () = {
 /// a context-inferred convenience used by codec tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DeltaRunContext {
-    pub routing_version: u32,
     pub shard_id: u32,
     pub bfg: Bfg,
     pub covered_lsn_min: Lsn,
@@ -67,7 +63,6 @@ pub(crate) struct DeltaRunStats {
     /// every decoded record with the source slice. Excludes encoding itself.
     pub verify_us: u64,
     pub codec_version: u8,
-    pub routing_version: u32,
     pub shard_id: u32,
     pub bfg: Bfg,
     pub covered_lsn_min: Lsn,
@@ -78,7 +73,6 @@ impl DeltaRunStats {
     fn new(context: DeltaRunContext) -> Self {
         Self {
             codec_version: DELTA_RUN_CODEC_VERSION,
-            routing_version: context.routing_version,
             shard_id: context.shard_id,
             bfg: context.bfg,
             covered_lsn_min: context.covered_lsn_min,
@@ -89,15 +83,13 @@ impl DeltaRunStats {
 }
 
 impl DeltaRunContext {
-    pub(crate) fn for_manifest_routing(
-        routing_version: u32,
+    pub(crate) fn new(
         shard_id: u32,
         bfg: Bfg,
         covered_lsn_min: Lsn,
         covered_lsn_max: Lsn,
     ) -> Self {
         Self {
-            routing_version,
             shard_id,
             bfg,
             covered_lsn_min,
@@ -112,7 +104,6 @@ impl DeltaRunContext {
 pub(crate) fn measure_shadow_run(records: &[(Pba, Pending)]) -> Result<DeltaRunStats> {
     let (covered_lsn_min, covered_lsn_max) = lsn_bounds(records);
     let context = DeltaRunContext {
-        routing_version: PAGE_AFFINE_ROUTING_VERSION,
         shard_id: UNKNOWN_SHARD_ID,
         bfg: 0,
         covered_lsn_min,
@@ -197,12 +188,6 @@ fn lsn_bounds(records: &[(Pba, Pending)]) -> (Lsn, Lsn) {
 }
 
 fn validate_context(context: DeltaRunContext, records: &[(Pba, Pending)]) -> Result<()> {
-    if super::RefcountRouting::from_manifest_version(context.routing_version).is_none() {
-        return Err(MetaDbError::InvalidArgument(format!(
-            "refcount delta-run routing version {} is unsupported",
-            context.routing_version
-        )));
-    }
     if context.covered_lsn_min > context.covered_lsn_max {
         return Err(MetaDbError::InvalidArgument(format!(
             "refcount delta-run covered LSN range {}..={} is inverted",
@@ -304,8 +289,7 @@ fn write_type_header(
     let h = page.type_header_mut();
     h[TH_MAGIC..TH_MAGIC + 4].copy_from_slice(&CODEC_MAGIC);
     h[TH_CODEC_VERSION] = DELTA_RUN_CODEC_VERSION;
-    h[TH_ROUTING_VERSION] = context.routing_version as u8;
-    h[TH_RESERVED..TH_RESERVED + 2].fill(0);
+    h[TH_RESERVED..TH_RESERVED + 3].fill(0);
     h[TH_SHARD_ID..TH_SHARD_ID + 4].copy_from_slice(&context.shard_id.to_le_bytes());
     h[TH_PAYLOAD_BYTES..TH_PAYLOAD_BYTES + 2].copy_from_slice(&payload_bytes.to_le_bytes());
     h[TH_RESERVED_2..TH_RESERVED_2 + 2].fill(0);
@@ -379,19 +363,13 @@ fn decode_page(page: &Page, page_id: PageId) -> Result<DecodedPage> {
             th[TH_CODEC_VERSION]
         )));
     }
-    if th[TH_RESERVED..TH_RESERVED + 2] != [0, 0] || th[TH_RESERVED_2..TH_RESERVED_2 + 2] != [0, 0]
+    if th[TH_RESERVED..TH_RESERVED + 3] != [0; 3] || th[TH_RESERVED_2..TH_RESERVED_2 + 2] != [0, 0]
     {
         return Err(MetaDbError::Corruption(format!(
             "refcount delta-run page {page_id} has non-zero reserved bytes"
         )));
     }
 
-    let routing_version = u32::from(th[TH_ROUTING_VERSION]);
-    if super::RefcountRouting::from_manifest_version(routing_version).is_none() {
-        return Err(MetaDbError::Corruption(format!(
-            "refcount delta-run page {page_id} has unsupported routing version {routing_version}"
-        )));
-    }
     let shard_id = u32::from_le_bytes(th[TH_SHARD_ID..TH_SHARD_ID + 4].try_into().unwrap());
     let payload_bytes = u16::from_le_bytes(
         th[TH_PAYLOAD_BYTES..TH_PAYLOAD_BYTES + 2]
@@ -410,7 +388,6 @@ fn decode_page(page: &Page, page_id: PageId) -> Result<DecodedPage> {
             .unwrap(),
     );
     let context = DeltaRunContext {
-        routing_version,
         shard_id,
         bfg: header.birth_lsn,
         covered_lsn_min,
@@ -503,12 +480,10 @@ fn decode_uvarint(bytes: &[u8], cursor: &mut usize, field: &str, page_id: PageId
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::refcount::{RcEntry, apply_delta_pure};
 
     fn context(records: &[(Pba, Pending)]) -> DeltaRunContext {
         let (covered_lsn_min, covered_lsn_max) = lsn_bounds(records);
         DeltaRunContext {
-            routing_version: PAGE_AFFINE_ROUTING_VERSION,
             shard_id: 7,
             bfg: 1234,
             covered_lsn_min,
@@ -682,63 +657,6 @@ mod tests {
     }
 
     #[test]
-    fn decoded_runs_must_be_applied_oldest_to_newest() {
-        let pba = 77;
-        let oldest = vec![(
-            pba,
-            Pending {
-                delta: -1,
-                last_lsn: 10,
-            },
-        )];
-        let newest = vec![(
-            pba,
-            Pending {
-                delta: 1,
-                last_lsn: 20,
-            },
-        )];
-        let (_, oldest_pages) = collect(&oldest);
-        let (_, newest_pages) = collect(&newest);
-
-        let mut eager = RcEntry {
-            rc: 1,
-            birth_lsn: 5,
-        };
-        for (_, pending) in oldest.iter().chain(newest.iter()) {
-            eager = apply_delta_pure(eager, pending.delta, pending.last_lsn).unwrap();
-        }
-        let mut decoded = RcEntry {
-            rc: 1,
-            birth_lsn: 5,
-        };
-        for pages in [&oldest_pages, &newest_pages] {
-            for (_, pending) in decode_all(pages) {
-                decoded = apply_delta_pure(decoded, pending.delta, pending.last_lsn).unwrap();
-            }
-        }
-        assert_eq!(decoded, eager);
-        assert_eq!(
-            decoded,
-            RcEntry {
-                rc: 1,
-                birth_lsn: 20
-            }
-        );
-
-        let incorrectly_combined = apply_delta_pure(
-            RcEntry {
-                rc: 1,
-                birth_lsn: 5,
-            },
-            oldest[0].1.delta + newest[0].1.delta,
-            newest[0].1.last_lsn,
-        )
-        .unwrap();
-        assert_ne!(incorrectly_combined, decoded);
-    }
-
-    #[test]
     fn rejects_invalid_context_and_record_lsn_range() {
         let records = vec![(
             9,
@@ -748,10 +666,6 @@ mod tests {
             },
         )];
         for bad_context in [
-            DeltaRunContext {
-                routing_version: 99,
-                ..context(&records)
-            },
             DeltaRunContext {
                 covered_lsn_min: 21,
                 covered_lsn_max: 20,
@@ -779,16 +693,15 @@ mod tests {
                 last_lsn: 300,
             },
         )];
-        for case in 0..6 {
+        for case in 0..5 {
             let (_, mut pages) = collect(&records);
             let page = &mut pages[0];
             match case {
                 0 => page.type_header_mut()[TH_MAGIC] ^= 1,
                 1 => page.type_header_mut()[TH_CODEC_VERSION] += 1,
-                2 => page.type_header_mut()[TH_ROUTING_VERSION] = 99,
-                3 => page.type_header_mut()[TH_RESERVED] = 1,
-                4 => page.set_key_count(0),
-                5 => page.set_generation(299),
+                2 => page.type_header_mut()[TH_RESERVED] = 1,
+                3 => page.set_key_count(0),
+                4 => page.set_generation(299),
                 _ => unreachable!(),
             }
             page.seal();

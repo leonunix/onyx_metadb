@@ -1,12 +1,12 @@
-use super::chunked::{ChunksDone, MAX_UNPUBLISHED, StepDone, StepTimes};
+use super::chunked::{ChunksDone, StepDone, StepTimes};
 use super::*;
+use crate::paged::format::{GROUP_SHIFT, leaf_for_each_at, leaf_for_each_unit};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 const MULTI_GET_STACK_INDICES: usize = 64;
-const RANGE_SHARD_ENUM_LEAF_CAP: u64 = 4096;
 /// Widest range whose LBAs [`Db::l2p_buffer_overlay`] enumerates and probes;
 /// a wider one iterates the buffer slots instead.
 const OVERLAY_PROBE_MAX_LBAS: u64 = 1 << 16;
@@ -114,24 +114,15 @@ pub(super) fn l2p_shards_for_range(shards: &[L2pShard], range: &OwnedRange) -> V
         return Vec::new();
     }
 
-    let first_leaf = start >> crate::paged::format::LEAF_SHIFT;
-    let last_leaf = (end_exclusive - 1) >> crate::paged::format::LEAF_SHIFT;
-    let leaf_count = last_leaf - first_leaf + 1;
-    if leaf_count > RANGE_SHARD_ENUM_LEAF_CAP {
+    // Each shard has one group in every `shards.len()`.
+    let groups = start >> GROUP_SHIFT..=(end_exclusive - 1) >> GROUP_SHIFT;
+    if groups.end() - groups.start() >= 2 * shards.len() as u64 {
         return (0..shards.len()).collect();
     }
-
-    let mut seen = vec![false; shards.len()];
-    let mut out = Vec::with_capacity(shards.len().min(leaf_count as usize));
-    for leaf_idx in first_leaf..=last_leaf {
-        let lba = leaf_idx << crate::paged::format::LEAF_SHIFT;
-        let sid = shard_for_key_l2p(shards, lba);
-        if !seen[sid] {
-            seen[sid] = true;
-            out.push(sid);
-        }
-    }
+    let mut out: Vec<usize> =
+        groups.map(|group| shard_for_key_l2p(shards, group << GROUP_SHIFT)).collect();
     out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -152,13 +143,11 @@ pub(super) fn l2p_buffer_overlay(
     match range_end_exclusive(range) {
         Some(end) if end <= start => {}
         Some(end) if end - start <= OVERLAY_PROBE_MAX_LBAS => {
-            // Whole leaves route to one shard: keep the leaves `sid` owns.
+            // Whole groups route to one shard: keep those `sid` owns.
             let mut lbas = Vec::new();
             let mut lba = start;
             while lba < end {
-                let stop = (((lba >> crate::paged::format::LEAF_SHIFT) + 1)
-                    << crate::paged::format::LEAF_SHIFT)
-                    .min(end);
+                let stop = (((lba >> GROUP_SHIFT) + 1) << GROUP_SHIFT).min(end);
                 if shard_for_key_l2p(&volume.shards, lba) == sid {
                     lbas.extend(lba..stop);
                 }
@@ -708,7 +697,9 @@ impl Db {
     /// the buffer walk, so a mapping cannot slip between the two.
     ///
     /// A page shared by several roots (clones, snapshots) is read once, so a
-    /// snapshot costs only what the volumes have overwritten since. One
+    /// snapshot costs only what the volumes have overwritten since. Of one that is
+    /// being dropped, what it has given up already does not count: nothing would
+    /// ever give that back. One
     /// leaf-parent page (up to 256 leaves, 32 Ki LBAs) is one work item and one
     /// batched read: the serial scan took 75 s for 77 M mappings on nvme-box,
     /// which is hours for a 40 TiB volume.
@@ -726,8 +717,11 @@ impl Db {
         let walk = |view: &crate::paged::ReadView, from: Lba| {
             let parents = view.leaf_parents(from)?;
             crate::par::for_each_index(threads, parents.len(), |i| {
-                view.visit_leaf_parent(parents[i], |pid| seen.insert(pid), |leaf| {
-                    crate::paged::format::leaf_for_each_unit(leaf, &f)
+                view.visit_leaf_parent(&parents[i], |pid| seen.insert(pid), |leaf, below| {
+                    if below == 0 {
+                        return leaf_for_each_unit(leaf, &f);
+                    }
+                    leaf_for_each_at(leaf, |lba, value| if lba < below { Ok(()) } else { f(value) })
                 })
             })
         };
@@ -864,15 +858,7 @@ impl Db {
             let mut freed = FreedMappings::new();
             let done = self.range_delete_chunk(vol_ord, start, end, mapped, &mut freed)?;
             on_freed(freed)?;
-            // Tombstones live in the L2P buffer until their BFG folds.
-            let backlog: usize = volume
-                .shards
-                .iter()
-                .map(|shard| shard.l2p_buffer.slot_total_len())
-                .sum();
-            if backlog > MAX_UNPUBLISHED {
-                self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
-            }
+            self.gave_up(mapped)?;
             Ok(done)
         })
     }

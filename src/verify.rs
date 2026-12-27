@@ -9,7 +9,7 @@ use crate::error::{MetaDbError, Result};
 use crate::manifest::{LoadedManifest, Manifest, ManifestStore, load_snapshot_roots};
 use crate::page::PageType;
 use crate::page_store::PageStore;
-use crate::paged::format::{INDEX_FANOUT, index_child_at};
+use crate::paged::format::{expect_leaf_at, index_children, page_level};
 use crate::types::{FIRST_DATA_PAGE, Lsn, NULL_PAGE, PageId, Pba};
 
 #[derive(Clone, Debug, Default)]
@@ -47,8 +47,6 @@ pub struct VerifyReport {
     pub path: PathBuf,
     pub manifest_slot: Option<PageId>,
     pub manifest_sequence: Option<u64>,
-    /// Durable manifest semantic version. In particular, v25 uses legacy
-    /// refcount-shard routing while v26 uses page-affine routing.
     pub manifest_body_version: Option<u32>,
     pub checkpoint_lsn: Option<Lsn>,
     pub high_water: u64,
@@ -804,7 +802,6 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
     let manifest = &loaded.manifest;
     let mut live = LivePages::default();
     let mut seen_paged: HashSet<PageId> = HashSet::new();
-    let mut seen_btree: HashSet<PageId> = HashSet::new();
 
     // v23: the volume catalog + snapshot table live in per-slot chains anchored
     // in each manifest slot's body (not inline in the manifest page anymore).
@@ -870,13 +867,13 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
             }
         }
     }
-    for &meta_pid in manifest.refcount_shard_roots.iter() {
-        if meta_pid == NULL_PAGE {
+    let rc_shards = manifest.refcount_shard_roots.len();
+    for (shard, &root) in manifest.refcount_shard_roots.iter().enumerate() {
+        if root == NULL_PAGE {
             continue;
         }
-        // Walker marks every meta page in the chain (head + continuations)
-        // via its on_meta callback, matching walk_cuckoo / walk_dedup_reverse.
-        walk_refcount_paged_array(page_store, meta_pid, &mut live, &mut seen_btree)?;
+        let keys = crate::refcount::RcKeys::new(shard, rc_shards);
+        crate::refcount::array::walk_pages(page_store, keys, root, |pid| live.mark(pid))?;
     }
     // v27: mark every page each shard's un-condensed delta-run segment DIRECTORY
     // occupies + references — the COW chain framing pages AND the segment data
@@ -979,32 +976,24 @@ fn walk_paged_tree(
         return Ok(());
     }
     let page = page_store.read_page(root)?;
-    match page.header()?.page_type {
-        PageType::PagedLeaf => Ok(()),
-        PageType::PagedIndex => {
-            let mut non_null = 0usize;
-            for slot in 0..INDEX_FANOUT {
-                let child = index_child_at(&page, slot);
-                if child == NULL_PAGE {
-                    continue;
-                }
-                non_null += 1;
-                live.mark(child);
-                walk_paged_tree(page_store, child, live, seen)?;
-            }
-            if non_null != page.key_count() as usize {
-                return Err(MetaDbError::Corruption(format!(
-                    "paged index {root} child count {} disagrees with header {}",
-                    non_null,
-                    page.key_count(),
-                )));
-            }
-            Ok(())
+    let level = page_level(&page)?;
+    let mut linked = 0usize;
+    for (slots, child) in index_children(&page) {
+        linked += slots.len();
+        live.mark(child);
+        if level > 1 {
+            walk_paged_tree(page_store, child, live, seen)?;
+        } else if seen.insert(child) {
+            expect_leaf_at(&page_store.read_page(child)?, child, &slots)?;
         }
-        other => Err(MetaDbError::Corruption(format!(
-            "page {root} has unexpected type {other:?} in paged tree walk"
-        ))),
     }
+    if level == 0 || linked != page.key_count() as usize {
+        return Err(MetaDbError::Corruption(format!(
+            "paged index {root} of level {level} has {linked} children, its header says {}",
+            page.key_count(),
+        )));
+    }
+    Ok(())
 }
 
 /// Walk a volume's dead-list segment chain backward from `tail_pid`
@@ -1147,45 +1136,3 @@ fn walk_cuckoo_dedup_index(
     Ok(())
 }
 
-/// Walk the paged-array refcount shard's meta chain and mark every
-/// allocated data page as live. Replaces the legacy `walk_btree` for
-/// refcount roots.
-fn walk_refcount_paged_array(
-    page_store: &PageStore,
-    meta_pid: PageId,
-    live: &mut LivePages,
-    seen: &mut HashSet<PageId>,
-) -> Result<()> {
-    if !seen.insert(meta_pid) {
-        return Ok(());
-    }
-    let (page_table, map_pids) = crate::page_map::load_table_any_format(
-        page_store,
-        meta_pid,
-        crate::page_map::PageMapKind::Refcount,
-        PageType::RefcountArray,
-        0xFFFF,
-        0,
-    )?;
-    for pid in map_pids {
-        live.mark(pid);
-    }
-    for pid in page_table {
-        // 0 = unallocated (paged-array hole sentinel).
-        if pid == 0 || pid == NULL_PAGE {
-            continue;
-        }
-        live.mark(pid);
-        // Refcount data pages have no outgoing references; just verify
-        // the type tag.
-        let data_page = page_store.read_page(pid)?;
-        let dh = data_page.header()?;
-        if dh.page_type != PageType::RefcountArray {
-            return Err(MetaDbError::Corruption(format!(
-                "refcount data page {pid} has wrong type {:?}",
-                dh.page_type
-            )));
-        }
-    }
-    Ok(())
-}

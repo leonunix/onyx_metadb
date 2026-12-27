@@ -162,21 +162,6 @@ fn commit_then_reopen_recovers_manifest() {
 }
 
 #[test]
-fn legacy_v25_manifest_round_trip_preserves_body_version() {
-    let dir = TempDir::new().unwrap();
-    let ps = mk_store(&dir);
-    let (mut store, _) = open_oc(ps, FaultController::new()).unwrap();
-    let mut manifest = Manifest::empty();
-    manifest.body_version = LEGACY_MANIFEST_BODY_VERSION;
-
-    store.commit(&mut manifest).unwrap();
-    drop(store);
-
-    let (_, loaded) = open_oc(reopen(&dir), FaultController::new()).unwrap();
-    assert_eq!(loaded.body_version, LEGACY_MANIFEST_BODY_VERSION);
-}
-
-#[test]
 fn commits_alternate_slots() {
     let dir = TempDir::new().unwrap();
     let ps = mk_store(&dir);
@@ -430,7 +415,7 @@ fn find_snapshot_locates_by_id() {
 fn decode_rejects_unsupported_body_versions() {
     let dir = TempDir::new().unwrap();
     let ps = mk_store(&dir);
-    for bad_version in [3u32, 24, 28] {
+    for bad_version in [3u32, 24, 25, 28] {
         let mut page = Page::new(PageHeader::new(PageType::Manifest, 1));
         {
             let p = page.payload_mut();
@@ -453,7 +438,7 @@ fn decode_rejects_unsupported_body_versions() {
 fn decode_rejects_another_leaf_format() {
     let dir = TempDir::new().unwrap();
     let ps = mk_store(&dir);
-    for bad_format in [0u32, u32::from(COMPACT_VERSION) - 1, u32::from(COMPACT_VERSION) + 1] {
+    for bad_format in [0u32, u32::from(LEAF_FORMAT) - 1, u32::from(LEAF_FORMAT) + 1] {
         let mut page = Page::new(PageHeader::new(PageType::Manifest, 1));
         {
             let p = page.payload_mut();
@@ -466,6 +451,13 @@ fn decode_rejects_another_leaf_format() {
             MetaDbError::Corruption(msg) => assert!(msg.contains("L2P leaf format"), "{msg}"),
             e => panic!("expected corruption, got {e}"),
         }
+        for slot in [MANIFEST_PAGE_A, MANIFEST_PAGE_B] {
+            ps.write_page(slot, &page).unwrap();
+        }
+        let cache = Arc::new(PageCache::new(ps.clone(), 1 << 20));
+        let opened = ManifestStore::open_existing(ps.clone(), cache, FaultController::disabled());
+        let refusal = opened.err().unwrap().to_string();
+        assert!(refusal.contains("recreate the database"), "{refusal}");
     }
 }
 
@@ -1184,8 +1176,8 @@ fn v13_manifest_is_rejected_after_flag_day_to_v14() {
     match Manifest::decode(&page, &ps).unwrap_err() {
         MetaDbError::Corruption(msg) => {
             assert!(
-                msg.contains("unsupported manifest body version") && msg.contains("v25, v26 and v27"),
-                "expected v13-rejection message mentioning v25/v26, got: {msg}"
+                msg.contains("unsupported manifest body version") && msg.contains("v26 and v27"),
+                "expected v13-rejection message mentioning v26, got: {msg}"
             );
         }
         e => panic!("expected Corruption from v13 manifest, got {e}"),
@@ -1208,8 +1200,8 @@ fn v14_manifest_is_rejected_after_flag_day_to_v15() {
     match Manifest::decode(&page, &ps).unwrap_err() {
         MetaDbError::Corruption(msg) => {
             assert!(
-                msg.contains("unsupported manifest body version") && msg.contains("v25, v26 and v27"),
-                "expected v14-rejection message mentioning v25/v26, got: {msg}"
+                msg.contains("unsupported manifest body version") && msg.contains("v26 and v27"),
+                "expected v14-rejection message mentioning v26, got: {msg}"
             );
         }
         e => panic!("expected Corruption from v14 manifest, got {e}"),
@@ -1299,8 +1291,8 @@ fn v21_manifest_is_rejected_after_flag_day_to_v22() {
     match Manifest::decode(&page, &ps).unwrap_err() {
         MetaDbError::Corruption(msg) => {
             assert!(
-                msg.contains("unsupported manifest body version") && msg.contains("v25, v26 and v27"),
-                "expected v21-rejection message mentioning v25/v26, got: {msg}"
+                msg.contains("unsupported manifest body version") && msg.contains("v26 and v27"),
+                "expected v21-rejection message mentioning v26, got: {msg}"
             );
         }
         e => panic!("expected Corruption from v21 manifest, got {e}"),
@@ -1324,8 +1316,8 @@ fn v22_manifest_is_rejected_after_flag_day_to_v23() {
     match Manifest::decode(&page, &ps).unwrap_err() {
         MetaDbError::Corruption(msg) => {
             assert!(
-                msg.contains("unsupported manifest body version") && msg.contains("v25, v26 and v27"),
-                "expected v22-rejection message mentioning v25/v26, got: {msg}"
+                msg.contains("unsupported manifest body version") && msg.contains("v26 and v27"),
+                "expected v22-rejection message mentioning v26, got: {msg}"
             );
         }
         e => panic!("expected Corruption from v22 manifest, got {e}"),
@@ -1350,8 +1342,8 @@ fn v24_manifest_is_rejected_after_flag_day_to_v25() {
     match Manifest::decode(&page, &ps).unwrap_err() {
         MetaDbError::Corruption(msg) => {
             assert!(
-                msg.contains("unsupported manifest body version") && msg.contains("v25"),
-                "expected v24-rejection message mentioning v25, got: {msg}"
+                msg.contains("unsupported manifest body version") && msg.contains("v26"),
+                "expected v24-rejection message mentioning v26, got: {msg}"
             );
         }
         e => panic!("expected Corruption from v24 manifest, got {e}"),

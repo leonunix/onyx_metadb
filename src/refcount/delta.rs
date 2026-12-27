@@ -16,9 +16,8 @@ use crate::types::{Lsn, Pba};
 use crate::u64_hash::U64BuildHasher;
 
 /// One pending (signed) accumulator + the highest LSN that contributed
-/// to it. The LSN is needed to (a) stamp the array page on flush so
-/// replay can skip already-applied ops, and (b) seed `birth_lsn` on a
-/// 0→1 transition in the merged result.
+/// to it. The LSN is needed to stamp the array page on flush so
+/// replay can skip already-applied ops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pending {
     pub delta: i64,

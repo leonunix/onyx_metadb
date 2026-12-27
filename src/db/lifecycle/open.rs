@@ -61,16 +61,6 @@ impl Db {
         Self::create_core(cfg, faults, MetaBacking::File)
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_legacy_v25_with_config(cfg: Config) -> Result<Arc<Self>> {
-        Self::create_core_with_manifest_version(
-            cfg,
-            FaultController::disabled(),
-            MetaBacking::File,
-            crate::manifest::LEGACY_MANIFEST_BODY_VERSION,
-        )
-    }
-
     /// Create a fresh database over caller-supplied devices (the fixed-capacity
     /// device path — onyx over a chunklet meta LogicalDisk). `page_device`
     /// backs the page store; `journal_device` backs the lifecycle-journal ring.
@@ -113,27 +103,10 @@ impl Db {
         faults: Arc<FaultController>,
         backing: MetaBacking,
     ) -> Result<Arc<Self>> {
-        Self::create_core_with_manifest_version(cfg, faults, backing, MANIFEST_BODY_VERSION)
-    }
-
-    fn create_core_with_manifest_version(
-        cfg: Config,
-        faults: Arc<FaultController>,
-        backing: MetaBacking,
-        manifest_body_version: u32,
-    ) -> Result<Arc<Self>> {
         validate_rc_neutral_refcount_mode(&cfg)?;
         validate_rc_delta_run_persist_config(&cfg)?;
         let shard_count = validate_shard_count(cfg.shards_per_partition)?;
         let dedup_shards = validate_dedup_shards(cfg.dedup_shards)?;
-        let refcount_routing = crate::refcount::RefcountRouting::from_manifest_version(
-            manifest_body_version,
-        )
-        .ok_or_else(|| {
-            MetaDbError::InvalidArgument(format!(
-                "unsupported manifest body version {manifest_body_version} for database create"
-            ))
-        })?;
         let page_store = Arc::new(match &backing {
             MetaBacking::File => {
                 std::fs::create_dir_all(&cfg.path)?;
@@ -172,15 +145,9 @@ impl Db {
             page_store.clone(),
             page_cache.clone(),
             shard_count,
-            refcount_routing,
             metrics.clone(),
         )?;
         let rc_shard_count = refcount_shards.len();
-        for shard in refcount_shards.iter() {
-            shard
-                .rc
-                .set_condense_build_outside_fold(cfg.rc_condense_build_outside_fold);
-        }
         let dedup_index = Arc::new(crate::dedup::DedupIndex::create(
             page_store.clone(),
             page_cache.clone(),
@@ -193,7 +160,6 @@ impl Db {
             0x1234_5678_ABCD_EF01,
             dedup_shards as usize,
         )?);
-        manifest.body_version = manifest_body_version;
         let refcount_count = refcount_roots.len();
         manifest.refcount_shard_roots = refcount_roots;
         // Fresh database: no flush has happened yet, every shard's
@@ -397,6 +363,7 @@ impl Db {
             l2p_drain_chunk_entries: cfg.l2p_drain_chunk_entries,
             l2p_checkpoint_pipeline_enabled: cfg.l2p_checkpoint_pipeline_enabled,
             bfg_l2p_work_limit: cfg.l2p_buffer_soft_entries,
+            given_up: Default::default(),
             rc_authoritative_reclaim: cfg.rc_authoritative_reclaim,
             // notifiers allocated regardless; the worker
             // threads are spawned conditionally below.
@@ -562,26 +529,6 @@ impl Db {
         page_store.attach_metrics(metrics.clone());
         let (mut manifest_store, mut manifest) =
             ManifestStore::open_existing(page_store.clone(), page_cache.clone(), faults.clone())?;
-        let refcount_routing =
-            crate::refcount::RefcountRouting::from_manifest_version(manifest.body_version)
-                .ok_or_else(|| {
-                    MetaDbError::Corruption(format!(
-                        "manifest body version {} has no refcount routing semantic",
-                        manifest.body_version
-                    ))
-                })?;
-        // v27 (delta-run persist) open guards. These refuse configurations that
-        // would otherwise silently mis-serve refcount rather than degrade loudly.
-        if cfg.rc_delta_run_persist_enabled
-            && manifest.body_version == crate::manifest::LEGACY_MANIFEST_BODY_VERSION
-        {
-            return Err(MetaDbError::InvalidArgument(
-                "rc_delta_run_persist_enabled cannot be set on a v25 (legacy-routing) \
-                 database: the v27 upgrade would lose the legacy refcount-routing marker; \
-                 recreate the database to enable delta-run persist"
-                    .into(),
-            ));
-        }
         // v27 (delta-run persist): `has_uncondensed_segments` / `condense_on_open_needed`
         // are computed AFTER `open_shards` below (they need the actual per-shard
         // segment count read from the directory chains — a stable reserved head is
@@ -679,15 +626,9 @@ impl Db {
             page_cache.clone(),
             &manifest.refcount_shard_roots,
             &manifest.refcount_durable_seq,
-            refcount_routing,
             metrics.clone(),
         )?;
         let rc_shard_count = refcount_shards.len();
-        for shard in refcount_shards.iter() {
-            shard
-                .rc
-                .set_condense_build_outside_fold(cfg.rc_condense_build_outside_fold);
-        }
         // v27 (delta-run persist): reconcile each shard's segment directory.
         // Persist-on: LOAD shards that have a directory (descriptors + chain
         // cache, returning the segment count); an empty directory is a NULL
@@ -1422,6 +1363,7 @@ impl Db {
             l2p_drain_chunk_entries: cfg.l2p_drain_chunk_entries,
             l2p_checkpoint_pipeline_enabled: cfg.l2p_checkpoint_pipeline_enabled,
             bfg_l2p_work_limit: cfg.l2p_buffer_soft_entries,
+            given_up: Default::default(),
             rc_authoritative_reclaim: cfg.rc_authoritative_reclaim,
             bfg_quiesce_notifier: Arc::new(crate::db::bfg_quiesce::QuiesceNotifier::new()),
             bfg_sync_notifier: Arc::new(crate::db::bfg_sync::SyncNotifier::new()),
@@ -1556,9 +1498,9 @@ fn validate_rc_neutral_refcount_mode(cfg: &Config) -> Result<()> {
 /// v27 (L3 delta-run persist) config cross-check, run at both create and open.
 /// Durable segments are ONLY produced by the streaming BFG checkpoint, so
 /// persist requires both `bfg_threads_enabled` and
-/// `rc_checkpoint_streaming_enabled`. The version-dependent refusals (persist on
-/// a v25 manifest; persist-off on a v27 manifest with non-empty segment chains)
-/// live in `open_core`, where the decoded manifest is available.
+/// `rc_checkpoint_streaming_enabled`. The refusal of persist-off on a
+/// manifest with non-empty segment chains lives in `open_core`, where the
+/// decoded manifest is available.
 ///
 /// [`Config::offline_audit`] is exempt: it guards a read-and-drain open that must
 /// CONSUME existing segments (open refuses a segment-carrying manifest with the

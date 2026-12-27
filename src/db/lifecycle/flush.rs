@@ -874,16 +874,10 @@ impl Db {
         // are sampled from, so it is consistent with the roots.
         let mut snapshot_watermarks: std::collections::HashMap<VolumeOrdinal, Lsn> =
             std::collections::HashMap::new();
-        // Allocation-pool ids the sampled trees reserved but have not used: no
-        // manifest references them, so the published bitmap records them free
-        // (a crash would otherwise leak up to a pool batch per shard). Ids used
-        // after this point become private pages this manifest does not name.
-        let l2p_unused_reserves: Vec<PageId> = l2p_guards
-            .iter()
-            .flat_map(|tree| tree.unused_allocation_ids())
-            .collect();
-        // Batches the trees take from here on feed only post-sample COWs; read
-        // at manifest time, they are free after a restart too.
+        // Ids the sampled trees have reserved but not used, and the batches they take
+        // from here on, feed only post-sample COWs, which this manifest does not name.
+        // Read at manifest time, the published bitmap records them free (a crash would
+        // otherwise leak up to a pool batch per shard).
         let l2p_batch_windows: Vec<_> = l2p_guards
             .iter()
             .map(|tree| tree.begin_batch_window())
@@ -1113,18 +1107,14 @@ impl Db {
                 } else {
                     shard.rc.begin_checkpoint_streaming_persist(
                         bfg,
-                        shard.routing.manifest_version(),
                         s_idx as u32,
                         wal_checkpoint,
                     )
                 }
             } else if bfg_threads_enabled && rc_checkpoint_streaming_enabled {
-                shard.rc.begin_checkpoint_streaming_shadow(
+                shard.rc.begin_checkpoint_streaming(
                     bfg,
-                    shard.routing.manifest_version(),
-                    s_idx as u32,
-                    wal_checkpoint,
-                    rc_delta_run_shadow_enabled,
+                    rc_delta_run_shadow_enabled.then_some((s_idx as u32, wal_checkpoint)),
                 )
             } else if bfg_threads_enabled {
                 shard.rc.begin_checkpoint(bfg)
@@ -1209,9 +1199,7 @@ impl Db {
             }
         }
         for (idx, ckpt) in tail_to_abort {
-            self.refcount_shards[idx]
-                .rc
-                .abort_checkpoint(ckpt, wal_checkpoint);
+            self.refcount_shards[idx].rc.abort_checkpoint(ckpt);
         }
         self.metrics.record_flush_rc_stream(
             rc_stream_stats.calls,
@@ -1304,7 +1292,7 @@ impl Db {
             // Roll back every L2P + RC checkpoint that this partial
             // sample successfully produced; the unselected `None`
             // slots are no-ops in the sparse aborters.
-            self.abort_rc_checkpoints_sparse(refcount_checkpoints, wal_checkpoint);
+            self.abort_rc_checkpoints_sparse(refcount_checkpoints);
             self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
             self.metrics
                 .record_flush_total(kind, flush_started.elapsed());
@@ -1321,7 +1309,7 @@ impl Db {
         if let Err(err) =
             self.prepare_pending_snapshot_entries(bfg, &snapshot_roots, &snapshot_watermarks)
         {
-            self.abort_rc_checkpoints_sparse(refcount_checkpoints, wal_checkpoint);
+            self.abort_rc_checkpoints_sparse(refcount_checkpoints);
             self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
             self.metrics
                 .record_flush_total(kind, flush_started.elapsed());
@@ -1390,10 +1378,7 @@ impl Db {
                                     .record_flush_io(io_elapsed, total_pages_written);
                                 self.metrics
                                     .record_flush_total(kind, flush_started.elapsed());
-                                self.abort_rc_checkpoints_sparse(
-                                    refcount_checkpoints,
-                                    wal_checkpoint,
-                                );
+                                self.abort_rc_checkpoints_sparse(refcount_checkpoints);
                                 self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
                                 return Err(err);
                             }
@@ -1491,7 +1476,7 @@ impl Db {
                         .record_flush_io(io_elapsed, total_pages_written);
                     self.metrics
                         .record_flush_total(kind, flush_started.elapsed());
-                    self.abort_rc_checkpoints_sparse(refcount_checkpoints, wal_checkpoint);
+                    self.abort_rc_checkpoints_sparse(refcount_checkpoints);
                     self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
                     return Err(err);
                 }
@@ -1545,7 +1530,7 @@ impl Db {
                             .record_flush_io(io_elapsed, total_pages_written);
                         self.metrics
                             .record_flush_total(kind, flush_started.elapsed());
-                        self.abort_rc_checkpoints_sparse(refcount_checkpoints, wal_checkpoint);
+                        self.abort_rc_checkpoints_sparse(refcount_checkpoints);
                         self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
                         return Err(err);
                     }
@@ -1623,7 +1608,7 @@ impl Db {
                 .record_flush_io(io_elapsed, total_pages_written);
             self.metrics
                 .record_flush_total(kind, flush_started.elapsed());
-            self.abort_rc_checkpoints_sparse(refcount_checkpoints, wal_checkpoint);
+            self.abort_rc_checkpoints_sparse(refcount_checkpoints);
             self.abort_checkpoints_sparse(&volumes, &l2p_checkpoints);
             return Err(err);
         }
@@ -2131,7 +2116,6 @@ impl Db {
         // durable; record them free in its persisted bitmap (with the unused
         // pool reserves) so a crash right after the publish leaks none of them.
         let mut superseded: Vec<PageId> = dedup_guard.superseded();
-        superseded.extend(l2p_unused_reserves.iter().copied());
         for window in &l2p_batch_windows {
             superseded.extend(window.lock().iter().copied());
         }
@@ -2952,13 +2936,10 @@ impl Db {
     fn abort_rc_checkpoints_sparse(
         &self,
         checkpoints: Vec<Option<crate::refcount::shard::RcCheckpoint>>,
-        free_lsn: Lsn,
     ) {
         for (s_idx, ckpt_opt) in checkpoints.into_iter().enumerate() {
             if let Some(ckpt) = ckpt_opt {
-                self.refcount_shards[s_idx]
-                    .rc
-                    .abort_checkpoint(ckpt, free_lsn);
+                self.refcount_shards[s_idx].rc.abort_checkpoint(ckpt);
             }
         }
     }

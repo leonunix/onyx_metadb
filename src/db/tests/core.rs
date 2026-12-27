@@ -31,6 +31,31 @@ fn insert_get_round_trip() {
 }
 
 #[test]
+fn a_mapping_without_room_in_a_leaf_fails_its_commit_only() {
+    let (_d, db) = mk_db();
+    db.insert(0, 42, v(7)).unwrap();
+    let mut bad = v(1);
+    bad.0[25..27].copy_from_slice(&4096u16.to_be_bytes()); // offset in its block
+
+    let mut plain = db.begin();
+    plain.insert(0, 1, v(2)).insert(0, 42, bad);
+    let mut remap = db.begin();
+    remap.l2p_remap(0, 42, bad, None);
+    let mut range = db.begin();
+    range.l2p_remap_range(0, 41, vec![v(2), bad].into_boxed_slice());
+    for tx in [plain, remap, range] {
+        assert!(matches!(tx.commit(), Err(MetaDbError::InvalidArgument(_))));
+    }
+
+    db.flush().unwrap();
+    assert_eq!(db.get(0, 1).unwrap(), None);
+    assert_eq!(db.get(0, 41).unwrap(), None);
+    assert_eq!(db.get(0, 42).unwrap(), Some(v(7)));
+    db.insert(0, 42, v(8)).unwrap();
+    db.flush().unwrap();
+}
+
+#[test]
 fn flush_persists_tree_state_via_manifest() {
     // v2 caps `MAX_UNITS_PER_LEAF` at 100, so a leaf (128 LBAs) cannot
     // hold 128 distinct UnitMetas — share value bytes across 32-LBA
@@ -1053,12 +1078,6 @@ fn b2_buffer_take_snapshot_force_compacts_target() {
     // still live in the L2P buffer. `take_snapshot` calls
     // `force_compact_l2p_buffers` so the sampled roots reflect every
     // committed LSN.
-    //
-    // NB: capped at 100 LBAs (rather than 200) so leaf 0 never holds
-    // more than MAX_UNITS_PER_LEAF=128 unique units — see
-    // `leaf_compact::MAX_UNITS_PER_LEAF` docs for the v5 cap (restored
-    // to LEAF_ENTRY_COUNT via the base_pba delta after v4 had to
-    // tighten to 110 for the birth_delta).
     let (_d, db) = mk_db_with_buffer();
     for i in 0u64..100 {
         db.insert(0, i, v(i as u8)).unwrap();

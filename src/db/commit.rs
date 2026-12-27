@@ -316,6 +316,18 @@ fn dispatch_ready(state: &DispatchState, lsn: Lsn) -> bool {
             .all(|(_, lower)| !entry.footprint.conflicts(&lower.footprint))
 }
 
+/// A mapping that a leaf has no room for fails its commit. Found only by the
+/// checkpoint that folds it, it would stop the whole database.
+fn check_values(ops: &[WalOp]) -> Result<()> {
+    let check = |value| crate::paged::leaf::Mapping::parse(value).map(drop);
+    ops.iter().try_for_each(|op| match op {
+        WalOp::L2pPut { value, .. } => check(value),
+        WalOp::L2pRemap { new_value, .. } => check(new_value),
+        WalOp::L2pRemapRange { values, .. } => values.iter().try_for_each(check),
+        _ => Ok(()),
+    })
+}
+
 impl Db {
     /// Enter the current Open BFG and atomically account this batch's L2P
     /// footprint before any LSN is reserved. Once a batch crosses the work
@@ -466,6 +478,7 @@ impl Db {
         if let Some(err) = self.sync_poison_error() {
             return Err(err);
         }
+        check_values(ops)?;
         let commit_started = std::time::Instant::now();
         let cpu_started = thread_cpu_time();
         let mut timing = CommitTiming::default();
@@ -695,6 +708,7 @@ impl Db {
         if let Some(err) = self.sync_poison_error() {
             return Err(err);
         }
+        check_values(ops)?;
         if require_unlogged_enabled && !self.unlogged_commits_enabled {
             return Err(MetaDbError::InvalidArgument(
                 "unlogged commits are disabled in this metadb config".into(),
@@ -927,7 +941,6 @@ impl Db {
                 bfg,
                 ops,
                 &refcount_shards_snapshot,
-                self.refcount_routing(),
                 &self.metrics,
                 self.rc_authoritative_reclaim,
                 self.snap_pins(vol_ord).as_ref(),

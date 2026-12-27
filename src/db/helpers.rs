@@ -274,17 +274,19 @@ pub(super) fn create_shards(
     page_store: Arc<PageStore>,
     page_cache: Arc<PageCache>,
     shard_count: usize,
-    routing: crate::refcount::RefcountRouting,
     metrics: Arc<MetaMetrics>,
 ) -> Result<(Vec<Shard>, Box<[PageId]>)> {
     let mut shards = Vec::with_capacity(shard_count);
     let mut roots = Vec::with_capacity(shard_count);
     for shard_idx in 0..shard_count {
-        let rc = crate::refcount::RcShard::create(page_store.clone(), page_cache.clone())?;
+        let rc = crate::refcount::RcShard::create(
+            page_store.clone(),
+            page_cache.clone(),
+            crate::refcount::RcKeys::new(shard_idx, shard_count),
+        )?;
         roots.push(rc.meta_page_id());
         shards.push(Shard {
             rc: Arc::new(rc),
-            routing,
             apply_lane: ApplyLane::new(0, ApplyLaneKind::Refcount, shard_idx, metrics.clone()),
             last_flushed_lsn: AtomicU64::new(0),
         });
@@ -297,7 +299,6 @@ pub(super) fn open_shards(
     page_cache: Arc<PageCache>,
     roots: &[PageId],
     initial_last_flushed_lsn: &[Lsn],
-    routing: crate::refcount::RefcountRouting,
     metrics: Arc<MetaMetrics>,
 ) -> Result<Vec<Shard>> {
     if initial_last_flushed_lsn.len() != roots.len() {
@@ -310,11 +311,14 @@ pub(super) fn open_shards(
     }
     let mut shards = Vec::with_capacity(roots.len());
     for (shard_idx, &meta_page_id) in roots.iter().enumerate() {
-        let rc =
-            crate::refcount::RcShard::open(page_store.clone(), page_cache.clone(), meta_page_id)?;
+        let rc = crate::refcount::RcShard::open(
+            page_store.clone(),
+            page_cache.clone(),
+            crate::refcount::RcKeys::new(shard_idx, roots.len()),
+            meta_page_id,
+        )?;
         shards.push(Shard {
             rc: Arc::new(rc),
-            routing,
             apply_lane: ApplyLane::new(0, ApplyLaneKind::Refcount, shard_idx, metrics.clone()),
             last_flushed_lsn: AtomicU64::new(initial_last_flushed_lsn[shard_idx]),
         });
@@ -337,6 +341,7 @@ pub(super) fn make_l2p_shard(
     let view = crate::paged::ReadView::new(
         tree.root(),
         tree.root_level(),
+        tree.keys(),
         crate::paged::ReadOverlay::default(),
         page_cache.clone(),
     );
@@ -366,7 +371,12 @@ pub(super) fn create_l2p_shards(
     let mut shards = Vec::with_capacity(shard_count);
     let mut roots = Vec::with_capacity(shard_count);
     for shard_idx in 0..shard_count {
-        let tree = PagedL2p::create_with_cache(page_store.clone(), page_cache.clone(), root_lsn)?;
+        let tree = PagedL2p::create_with_cache(
+            page_store.clone(),
+            page_cache.clone(),
+            L2pKeys::new(shard_idx, shard_count),
+            root_lsn,
+        )?;
         roots.push(tree.root());
         shards.push(make_l2p_shard(
             tree,
@@ -378,6 +388,24 @@ pub(super) fn create_l2p_shards(
         ));
     }
     Ok((shards, roots.into_boxed_slice()))
+}
+
+/// The tree at `root`, which must have been created for `keys`.
+pub(super) fn open_l2p_tree(
+    page_store: &Arc<PageStore>,
+    page_cache: &Arc<PageCache>,
+    root: PageId,
+    keys: L2pKeys,
+    next_gen: Lsn,
+) -> Result<PagedL2p> {
+    let tree = PagedL2p::open_with_cache(page_store.clone(), page_cache.clone(), root, next_gen)?;
+    if tree.keys() != keys {
+        return Err(MetaDbError::Corruption(format!(
+            "L2P root {root} was created for {:?}, but is named as the root of {keys:?}",
+            tree.keys()
+        )));
+    }
+    Ok(tree)
 }
 
 pub(super) fn open_l2p_shards(
@@ -399,8 +427,8 @@ pub(super) fn open_l2p_shards(
     }
     let mut shards = Vec::with_capacity(roots.len());
     for (shard_idx, &root) in roots.iter().enumerate() {
-        let tree =
-            PagedL2p::open_with_cache(page_store.clone(), page_cache.clone(), root, next_gen)?;
+        let keys = L2pKeys::new(shard_idx, roots.len());
+        let tree = open_l2p_tree(&page_store, &page_cache, root, keys, next_gen)?;
         shards.push(make_l2p_shard(
             tree,
             &page_cache,

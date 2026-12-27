@@ -578,6 +578,36 @@ fn range_delete_does_not_wait_for_a_fold() {
     check(&f.reopen());
 }
 
+/// A checkpoint is due after many mappings were given up, whoever did that. What others
+/// wrote does not count: a TRIM on a busy volume would force one each time.
+#[test]
+fn range_delete_forces_a_checkpoint_only_for_what_it_gave_up() {
+    const MAPPINGS: Lba = 1_100_000;
+    const TRIM: Lba = CHUNK / 4;
+    let mut cfg = Fixture::new(true, 64).0.cfg;
+    cfg.l2p_buffer_soft_entries = usize::MAX;
+    let pages = Arc::new(MemDevice::new(65_536));
+    let journal = Arc::new(MemJournalDevice::new(256));
+    let db = Db::create_on_device_with_faults(cfg, FaultController::new(), pages, journal).unwrap();
+    let vol = db.create_volume().unwrap();
+    for start in (0..MAPPINGS).step_by(10_000) {
+        let mut tx = db.begin();
+        for from in (start..start + 10_000).step_by(1_000) {
+            let values = (from..from + 1_000).map(|lba| lv(1_000 + lba)).collect();
+            tx.l2p_remap_range(vol, from, values);
+        }
+        tx.commit_with_outcomes().unwrap();
+    }
+
+    let before = db.bfg.open_bfg();
+    db.range_delete(vol, 0, TRIM).unwrap();
+    assert_eq!(db.bfg.open_bfg(), before, "a small TRIM forced a checkpoint");
+    for start in (TRIM..MAPPINGS).step_by(TRIM as usize) {
+        db.range_delete(vol, start, (start + TRIM).min(MAPPINGS)).unwrap();
+    }
+    assert_eq!(db.bfg.open_bfg(), before + 1, "one is due after {MAPPINGS} mappings");
+}
+
 /// Without BFG threads whoever needs a sync cycle runs it, and `range_delete`
 /// and the drops need some while they hold no gate.
 #[test]

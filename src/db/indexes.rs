@@ -21,10 +21,10 @@ impl Db {
             buckets[self.refcount_shard_for(*pba)].push(idx);
         }
         for (sid, idxs) in buckets.into_iter().enumerate() {
-            let shard = &self.refcount_shards[sid];
-            for idx in idxs {
-                out[idx] = shard.rc.get(pbas[idx])?;
+            if idxs.is_empty() {
+                continue;
             }
+            self.refcount_shards[sid].rc.get_many_into(pbas, &idxs, &mut out)?;
         }
         Ok(out)
     }
@@ -36,8 +36,8 @@ impl Db {
         self.refcount_shards[sid].rc.get(pba)
     }
 
-    /// Batched refcount lookup. Groups `pbas` by shard so each shard's
-    /// internal mutex is taken once. Output order matches input;
+    /// Batched refcount lookup. Groups `pbas` by shard so each shard's locks
+    /// are taken once and its pages are read together. Output order matches input;
     /// duplicates produce repeated results. Unmapped PBAs read back
     /// as `0`, same as [`get_refcount`].
     pub fn multi_get_refcount(&self, pbas: &[Pba]) -> Result<Vec<u32>> {
@@ -55,10 +55,7 @@ impl Db {
             if idxs.is_empty() {
                 continue;
             }
-            let shard = &self.refcount_shards[sid];
-            for idx in idxs {
-                out[idx] = shard.rc.get(pbas[idx])?;
-            }
+            self.refcount_shards[sid].rc.get_many_into(pbas, &idxs, &mut out)?;
         }
         Ok(out)
     }
@@ -290,9 +287,7 @@ impl Db {
 
         let mut all: Vec<(Pba, u32)> = Vec::new();
         for shard in &self.refcount_shards {
-            for (pba, entry) in shard.rc.iter_live()? {
-                all.push((pba, entry.rc));
-            }
+            all.extend(shard.rc.iter_live()?);
         }
         all.sort_unstable_by_key(|(pba, _)| *pba);
         Ok(DbRefcountIter {

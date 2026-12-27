@@ -415,6 +415,8 @@ fn offline_rebuild_recovers_pages_the_bitmap_lost() {
 fn offline_rebuild_opens_a_device_full_of_lost_pages() {
     const PAGES: u64 = 32_768;
     const LBAS: u64 = 8000;
+    // Every block has a refcount page of its own.
+    let block = |lba: u64, round: u64| lv(40_000 + lba * crate::refcount::GROUP_PBAS as u64 + round);
     let dir = TempDir::new().unwrap();
     let page_device = Arc::new(crate::page_store::MemDevice::new(PAGES));
     let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
@@ -442,7 +444,7 @@ fn offline_rebuild_opens_a_device_full_of_lost_pages() {
         let write = |round: u64| {
             for i in 0..LBAS {
                 let mut tx = db.begin();
-                tx.l2p_remap(0, i, lv(40_000 + i * 4000 + round), None);
+                tx.l2p_remap(0, i, block(i, round), None);
                 tx.commit_with_outcomes().unwrap();
             }
             db.flush().unwrap();
@@ -451,7 +453,7 @@ fn offline_rebuild_opens_a_device_full_of_lost_pages() {
         // Lost: taken, and in no list when this is published. The last flush
         // finds a few pages, the condense of the open needs one for each block.
         let left = PAGES - db.page_store.high_water() + db.page_store.free_list_len() as u64;
-        let lost = db.page_store.allocate_batch(left as usize - 5000).unwrap();
+        let lost = db.page_store.allocate_batch(left as usize - 2500).unwrap();
         let mut page = crate::page::Page::new(crate::page::PageHeader::new(
             crate::page::PageType::PagedLeaf,
             1,
@@ -481,7 +483,7 @@ fn offline_rebuild_opens_a_device_full_of_lost_pages() {
     assert!(db.audit_refcounts(8).unwrap().is_clean());
     assert!(unallocatable_pages(&db).is_empty());
     for lba in 0..LBAS {
-        assert_eq!(db.get(0, lba).unwrap(), Some(lv(40_000 + lba * 4000 + 1)));
+        assert_eq!(db.get(0, lba).unwrap(), Some(block(lba, 1)));
     }
 }
 

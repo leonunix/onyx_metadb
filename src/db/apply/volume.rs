@@ -24,8 +24,7 @@ pub(in crate::db) fn apply_create_volume(
 
 /// Build the new volume's shard group for a clone. Each source root
 /// becomes the initial root of a fresh [`PagedL2p`]; empty source
-/// shards (`NULL_PAGE` root) get a freshly-allocated empty leaf so the
-/// tree is always operable.
+/// shards (`NULL_PAGE` root) get an empty tree of their own.
 pub(in crate::db) fn build_clone_volume_shards(
     src_shard_roots: &[PageId],
     page_store: &Arc<PageStore>,
@@ -37,15 +36,11 @@ pub(in crate::db) fn build_clone_volume_shards(
     let mut shards = Vec::with_capacity(src_shard_roots.len());
     let mut actual_roots = Vec::with_capacity(src_shard_roots.len());
     for (shard_idx, &root) in src_shard_roots.iter().enumerate() {
+        let keys = L2pKeys::new(shard_idx, src_shard_roots.len());
         let tree = if root == crate::types::NULL_PAGE {
-            PagedL2p::create_with_cache(page_store.clone(), page_cache.clone(), created_lsn)?
+            PagedL2p::create_with_cache(page_store.clone(), page_cache.clone(), keys, created_lsn)?
         } else {
-            PagedL2p::open_with_cache(
-                page_store.clone(),
-                page_cache.clone(),
-                root,
-                created_lsn + 1,
-            )?
+            super::helpers::open_l2p_tree(page_store, page_cache, root, keys, created_lsn + 1)?
         };
         actual_roots.push(tree.root());
         shards.push(super::helpers::make_l2p_shard(

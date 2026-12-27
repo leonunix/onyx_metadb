@@ -690,7 +690,8 @@ impl CuckooHash {
                 page_table.len()
             )));
         }
-        // approx_len is recomputed lazily (`recount`).
+        // Whoever walks the table after this (the index fills its filter) counts
+        // the entries and calls `set_len`.
         Ok(Self::with_inner(
             page_store,
             page_cache,
@@ -738,6 +739,10 @@ impl CuckooHash {
     /// callers that need an exact figure should use [`recount`].
     pub fn approx_len(&self) -> u64 {
         self.inner.lock().approx_len
+    }
+
+    pub(crate) fn set_len(&self, entries: u64) {
+        self.inner.lock().approx_len = entries;
     }
 
     /// Whether anything was installed since the map was last written (or the
@@ -1246,7 +1251,7 @@ impl CuckooHash {
                 count += read_bitmap(&page).count_ones() as u64;
             }
         }
-        self.inner.lock().approx_len = count;
+        self.set_len(count);
         Ok(count)
     }
 

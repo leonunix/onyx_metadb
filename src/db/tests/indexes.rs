@@ -247,6 +247,52 @@ fn scan_l2p_reachable_parallel_covers_volumes_and_snapshots() {
     }
 }
 
+/// What a half-dropped snapshot has given up is in use no more, to the LBA: a restart that
+/// still counts it keeps those blocks for nothing. A snapshot that has the same pages and
+/// was not dropped needs all of them.
+#[test]
+fn scan_l2p_reachable_parallel_leaves_out_what_a_snapshot_gave_up() {
+    let val = |n: u64| {
+        let mut value = L2pValue::ZERO;
+        value.0[..8].copy_from_slice(&n.to_be_bytes());
+        value
+    };
+    let lbas: Vec<u64> = (0..2_000).chain((0..400).map(|i| 40_000 + i * 9_973)).collect();
+    let mut ends = vec![0, 1, 130, 511, 512, 700, 40_000, 524_288, 524_289, 1_200_000];
+    ends.push(Lba::MAX);
+    for kept in [false, true] {
+        let (_d, db) = mk_db();
+        for &lba in &lbas {
+            db.insert(0, lba, val(1_000_000_000 + lba)).unwrap();
+        }
+        let dropped = db.take_snapshot(0).unwrap();
+        if kept {
+            db.take_snapshot(0).unwrap();
+        }
+        for &lba in &lbas {
+            db.insert(0, lba, val(2_000_000_000 + lba)).unwrap();
+        }
+        db.flush().unwrap();
+        for &end in &ends {
+            db.manifest_state.lock().manifest.release_snapshot_below(dropped, end).unwrap();
+            let mut want: Vec<u64> = lbas.iter().map(|lba| 2_000_000_000 + lba).collect();
+            let held = lbas.iter().filter(|&&lba| kept || lba >= end);
+            want.extend(held.map(|lba| 1_000_000_000 + lba));
+            want.sort_unstable();
+            let seen = std::sync::Mutex::new(Vec::new());
+            db.scan_l2p_reachable_parallel(3, |value| {
+                seen.lock().unwrap().push(value.head_pba());
+                Ok(())
+            })
+            .unwrap();
+            let mut seen = seen.into_inner().unwrap();
+            seen.sort_unstable();
+            seen.dedup();
+            assert!(seen == want, "below {end}, kept {kept}: {} of {}", seen.len(), want.len());
+        }
+    }
+}
+
 /// An error from the visitor stops the scan and is returned.
 #[test]
 fn scan_l2p_reachable_parallel_returns_the_visitor_error() {

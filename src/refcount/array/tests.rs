@@ -1,14 +1,56 @@
 use super::*;
 use crate::metrics::MetaMetrics;
+use std::collections::BTreeMap;
 use tempfile::TempDir;
 
-fn make_array() -> (TempDir, PagedRefcountArray) {
+/// Blocks this far apart never share a page.
+const GROUP: u64 = GROUP_PBAS as u64;
+
+struct Fixture {
+    _dir: TempDir,
+    cache: Arc<PageCache>,
+    metrics: Arc<MetaMetrics>,
+    a: PagedRefcountArray,
+}
+
+fn fixture() -> Fixture {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("pages");
-    let page_store = Arc::new(PageStore::create(&path).unwrap());
-    let page_cache = Arc::new(PageCache::new(page_store.clone(), 64 * 1024 * 1024));
-    let array = PagedRefcountArray::create(page_store, page_cache).unwrap();
-    (dir, array)
+    let page_store = Arc::new(PageStore::create(&dir.path().join("pages")).unwrap());
+    let metrics = Arc::new(MetaMetrics::new());
+    page_store.attach_metrics(metrics.clone());
+    let cache = Arc::new(PageCache::new(page_store.clone(), 64 * 1024 * 1024));
+    let a = PagedRefcountArray::create(page_store, cache.clone(), RcKeys::WHOLE).unwrap();
+    Fixture { _dir: dir, cache, metrics, a }
+}
+
+impl Fixture {
+    fn reopen(&self, root: PageId) -> Result<PagedRefcountArray> {
+        PagedRefcountArray::open(
+            self.a.page_store.clone(),
+            self.a.page_cache.clone(),
+            RcKeys::WHOLE,
+            root,
+        )
+    }
+
+    fn evict_all(&self) {
+        for pid in self.pids() {
+            self.cache.invalidate(pid);
+        }
+    }
+
+    fn pids(&self) -> Vec<PageId> {
+        pages_of(&self.a.inner.lock().table, HOLE).map(|(_, pid)| pid).collect()
+    }
+
+    fn reachable(&self, root: PageId) -> HashSet<PageId> {
+        let mut pids = HashSet::new();
+        walk_pages(&self.a.page_store, RcKeys::WHOLE, root, |pid| {
+            assert!(pids.insert(pid), "page {pid} is in the table twice");
+        })
+        .unwrap();
+        pids
+    }
 }
 
 fn pending(delta: i64, lsn: Lsn) -> Pending {
@@ -18,629 +60,338 @@ fn pending(delta: i64, lsn: Lsn) -> Pending {
     }
 }
 
+fn fold(a: &PagedRefcountArray, deltas: &[(Pba, i64, Lsn)]) -> StagedDeltas {
+    a.stage_deltas(&mut to_pending(deltas), false).unwrap()
+}
+
+fn fold_and_write(a: &PagedRefcountArray, deltas: &[(Pba, i64, Lsn)]) {
+    a.apply_deltas(to_pending(deltas)).unwrap();
+}
+
+fn to_pending(deltas: &[(Pba, i64, Lsn)]) -> Vec<(Pba, Pending)> {
+    deltas.iter().map(|&(pba, delta, lsn)| (pba, pending(delta, lsn))).collect()
+}
+
 #[test]
-fn empty_array_returns_zero_for_any_pba() {
-    let (_dir, a) = make_array();
-    assert_eq!(a.get(0).unwrap(), RcEntry::ZERO);
-    assert_eq!(a.get(99_999).unwrap(), RcEntry::ZERO);
+fn an_empty_array_counts_nothing() {
+    let Fixture { a, .. } = &fixture();
+    assert_eq!(a.get(0).unwrap(), 0);
+    assert_eq!(a.get(99_999_999).unwrap(), 0);
+    assert_eq!(a.page_lsn(7).unwrap(), 0);
     assert_eq!(a.allocated_data_pages(), 0);
+    assert_eq!(a.pba_end(), 0);
 }
 
 #[test]
-fn apply_deltas_persists_one_entry() {
-    let (_dir, a) = make_array();
-    a.apply_deltas(vec![(7, pending(1, 100))]).unwrap();
-    let e = a.get(7).unwrap();
-    assert_eq!(
-        e,
-        RcEntry {
-            rc: 1,
-            birth_lsn: 100
-        }
-    );
-    assert_eq!(a.allocated_data_pages(), 1);
-    assert_eq!(a.page_lsn(7).unwrap(), 100);
-}
-
-#[test]
-fn apply_deltas_groups_same_page_into_one_io() {
-    let (_dir, a) = make_array();
-    // All 3 PBAs land in page_idx=0
-    a.apply_deltas(vec![
-        (1, pending(1, 100)),
-        (2, pending(2, 101)),
-        (3, pending(5, 102)),
-    ])
-    .unwrap();
-    assert_eq!(a.get(1).unwrap().rc, 1);
-    assert_eq!(a.get(2).unwrap().rc, 2);
-    assert_eq!(a.get(3).unwrap().rc, 5);
-    assert_eq!(a.allocated_data_pages(), 1);
-}
-
-#[test]
-fn apply_deltas_spans_multiple_pages() {
-    let (_dir, a) = make_array();
-    let pba_p0 = 5;
-    let pba_p1 = (ENTRIES_PER_PAGE + 7) as Pba;
-    let pba_p3 = (ENTRIES_PER_PAGE * 3 + 1) as Pba;
-    a.apply_deltas(vec![
-        (pba_p0, pending(1, 100)),
-        (pba_p1, pending(1, 101)),
-        (pba_p3, pending(1, 102)),
-    ])
-    .unwrap();
-    assert_eq!(a.get(pba_p0).unwrap().rc, 1);
-    assert_eq!(a.get(pba_p1).unwrap().rc, 1);
-    assert_eq!(a.get(pba_p3).unwrap().rc, 1);
-    // page_idx 2 is a hole; page_table grows to 4 but only 3 data pages are allocated.
-    assert_eq!(a.allocated_data_pages(), 3);
-}
-
-#[test]
-fn checkpoint_stage_batches_existing_page_cache_misses() {
-    const PAGE_COUNT: usize = 8;
-
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("pages");
-    let page_store = Arc::new(PageStore::create(&path).unwrap());
-    let metrics = Arc::new(MetaMetrics::new());
-    page_store.attach_metrics(metrics.clone());
-    let page_cache = Arc::new(PageCache::new(page_store.clone(), 64 * 1024 * 1024));
-    let array = PagedRefcountArray::create(page_store, page_cache.clone()).unwrap();
-    let pbas: Vec<Pba> = (0..PAGE_COUNT)
-        .map(|page_idx| (page_idx * ENTRIES_PER_PAGE + 7) as Pba)
-        .collect();
-
-    array
-        .apply_deltas(
-            pbas.iter()
-                .copied()
-                .map(|pba| (pba, pending(1, 100)))
-                .collect(),
-        )
-        .unwrap();
-    let page_ids = array.inner.lock().page_table.clone();
-    for page_id in page_ids {
-        page_cache.invalidate(page_id);
-    }
-
-    let before = metrics.snapshot();
-    let staged = array
-        .stage_deltas_in_memory(
-            pbas.iter()
-                .copied()
-                .map(|pba| (pba, pending(1, 200)))
-                .collect(),
-            false,
-        )
-        .unwrap();
-    let after = metrics.snapshot();
-
-    assert_eq!(after.meta_io_read_calls - before.meta_io_read_calls, 1);
-    assert_eq!(
-        after.meta_io_read_ops - before.meta_io_read_ops,
-        PAGE_COUNT as u64
-    );
-    array.write_staged_pages(&staged).unwrap();
-    for pba in pbas {
-        assert_eq!(array.get(pba).unwrap().rc, 2);
-        assert_eq!(array.page_lsn(pba).unwrap(), 200);
-    }
-}
-
-#[test]
-fn checkpoint_stage_bounds_base_page_read_batches() {
-    const PAGE_COUNT: usize = STAGE_BASE_READ_BATCH_PAGES + 1;
-
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("pages");
-    let page_store = Arc::new(PageStore::create(&path).unwrap());
-    let metrics = Arc::new(MetaMetrics::new());
-    page_store.attach_metrics(metrics.clone());
-    let page_cache = Arc::new(PageCache::new(page_store.clone(), 64 * 1024 * 1024));
-    let array = PagedRefcountArray::create(page_store, page_cache.clone()).unwrap();
-    let pbas: Vec<Pba> = (0..PAGE_COUNT)
-        .map(|page_idx| (page_idx * ENTRIES_PER_PAGE + 7) as Pba)
-        .collect();
-
-    array
-        .apply_deltas(
-            pbas.iter()
-                .copied()
-                .map(|pba| (pba, pending(1, 100)))
-                .collect(),
-        )
-        .unwrap();
-    for page_id in array.inner.lock().page_table.clone() {
-        page_cache.invalidate(page_id);
-    }
-
-    let before = metrics.snapshot();
-    let staged = array
-        .stage_deltas_in_memory(
-            pbas.iter()
-                .copied()
-                .map(|pba| (pba, pending(1, 200)))
-                .collect(),
-            false,
-        )
-        .unwrap();
-    let after = metrics.snapshot();
-
-    assert_eq!(after.meta_io_read_calls - before.meta_io_read_calls, 2);
-    assert_eq!(
-        after.meta_io_read_ops - before.meta_io_read_ops,
-        PAGE_COUNT as u64
-    );
-    array.write_staged_pages(&staged).unwrap();
-    assert_eq!(array.get(pbas[0]).unwrap().rc, 2);
-    assert_eq!(array.get(*pbas.last().unwrap()).unwrap().rc, 2);
-}
-
-#[test]
-fn checkpoint_stage_preserves_rollback_deltas_while_grouping_pages() {
-    let (_dir, array) = make_array();
-    let p0 = 7;
-    let p1 = (ENTRIES_PER_PAGE + 9) as Pba;
-    array
-        .apply_deltas(vec![(p0, pending(1, 100)), (p1, pending(2, 100))])
-        .unwrap();
-
-    // Same-PBA entries model the all-slot recovery fold. Their relative order
-    // must survive page grouping, and the caller must retain every entry for a
-    // possible checkpoint abort.
-    let mut deltas = vec![
-        (p1, pending(1, 201)),
-        (p0, pending(1, 200)),
-        (p0, pending(-1, 202)),
-    ];
-    let staged = array
-        .stage_deltas_in_memory_preserving(&mut deltas, false, &[])
-        .unwrap();
-
-    assert_eq!(deltas.len(), 3);
-    assert_eq!(deltas[0].0, p0);
-    assert_eq!(deltas[1].0, p0);
-    assert_eq!(deltas[0].1.last_lsn, 200);
-    assert_eq!(deltas[1].1.last_lsn, 202);
-    array.write_staged_pages(&staged).unwrap();
-    assert_eq!(array.get(p0).unwrap().rc, 1);
-    assert_eq!(array.get(p1).unwrap().rc, 3);
-}
-
-#[test]
-fn batch_get_returns_entries_and_page_generations_in_input_order() {
-    let (_dir, a) = make_array();
-    let p0 = 5;
-    let p1 = (ENTRIES_PER_PAGE + 7) as Pba;
-    a.apply_deltas(vec![(p0, pending(2, 100)), (p1, pending(3, 200))])
-        .unwrap();
-
-    let got = a.get_many_with_page_lsn(&[p1, 99_999, p0, p1]).unwrap();
-    assert_eq!(got[0].0.rc, 3);
-    assert_eq!(got[0].1, 200);
-    assert_eq!(got[1], (RcEntry::ZERO, 0));
-    assert_eq!(got[2].0.rc, 2);
-    assert_eq!(got[2].1, 100);
-    assert_eq!(got[3], got[0]);
-}
-
-#[test]
-fn sorted_batch_get_preserves_contiguous_slots_from_the_same_page() {
-    let (_dir, a) = make_array();
-    let p0 = 5;
-    let p0_next = 6;
-    let p1 = (ENTRIES_PER_PAGE + 7) as Pba;
-    a.apply_deltas(vec![
-        (p0, pending(2, 100)),
-        (p0_next, pending(4, 101)),
-        (p1, pending(3, 200)),
-    ])
-    .unwrap();
-
-    let got = a.get_many_with_page_lsn(&[p0, p0_next, p1]).unwrap();
-    assert_eq!(got[0].0.rc, 2);
-    assert_eq!(got[0].1, 101);
-    assert_eq!(got[1].0.rc, 4);
-    assert_eq!(got[1].1, 101);
-    assert_eq!(got[2].0.rc, 3);
-    assert_eq!(got[2].1, 200);
-}
-
-#[test]
-fn sorted_batch_get_handles_page_boundaries_holes_and_reverse_pid_order() {
-    let (_dir, a) = make_array();
-    let p0 = 5;
-    let p0_last = (ENTRIES_PER_PAGE - 1) as Pba;
-    let p1 = (ENTRIES_PER_PAGE + 7) as Pba;
-    let hole = (ENTRIES_PER_PAGE * 2 + 9) as Pba;
-    let p3 = (ENTRIES_PER_PAGE * 3 + 11) as Pba;
-
-    // Allocate the high logical page first so physical PageId order is the
-    // reverse of logical page order.
-    a.apply_deltas(vec![(p3, pending(5, 300))]).unwrap();
-    a.apply_deltas(vec![
-        (p0, pending(2, 100)),
-        (p0_last, pending(4, 101)),
-        (p1, pending(3, 200)),
-    ])
-    .unwrap();
-
-    let got = a
-        .get_many_with_page_lsn(&[p0, p0_last, p1, hole, p3])
-        .unwrap();
-    assert_eq!(got[0].0.rc, 2);
-    assert_eq!(got[0].1, 101);
-    assert_eq!(got[1].0.rc, 4);
-    assert_eq!(got[1].1, 101);
-    assert_eq!(got[2].0.rc, 3);
-    assert_eq!(got[2].1, 200);
-    assert_eq!(got[3], (RcEntry::ZERO, 0));
-    assert_eq!(got[4].0.rc, 5);
-    assert_eq!(got[4].1, 300);
-}
-
-#[test]
-fn round_trip_via_open() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("pages");
-    let meta_page_id;
-    {
-        let page_store = Arc::new(PageStore::create(&path).unwrap());
-        let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-        let a = PagedRefcountArray::create(page_store.clone(), page_cache).unwrap();
-        a.apply_deltas(vec![
-            (10, pending(3, 100)),
-            ((ENTRIES_PER_PAGE * 2 + 5) as Pba, pending(7, 200)),
-        ])
-        .unwrap();
-        a.flush_meta().unwrap();
-        meta_page_id = a.meta_page_id();
-    }
-    // Reopen
-    let page_store = Arc::new(PageStore::open(&path).unwrap());
-    let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-    let a = PagedRefcountArray::open(page_store, page_cache, meta_page_id).unwrap();
-    assert_eq!(
-        a.get(10).unwrap(),
-        RcEntry {
-            rc: 3,
-            birth_lsn: 100
-        }
-    );
-    assert_eq!(
-        a.get((ENTRIES_PER_PAGE * 2 + 5) as Pba).unwrap(),
-        RcEntry {
-            rc: 7,
-            birth_lsn: 200
-        }
-    );
-    assert_eq!(a.get(0).unwrap(), RcEntry::ZERO);
+fn blocks_close_to_each_other_share_a_page_and_its_lsn() {
+    let Fixture { a, .. } = &fixture();
+    let near = GROUP - 1;
+    fold_and_write(a, &[(1, 1, 100), (2, 2, 101), (near, 5, 102), (GROUP, 1, 50)]);
+    assert_eq!([1, 2, 3, near, GROUP].map(|pba| a.get(pba).unwrap()), [1, 2, 0, 5, 1]);
+    assert_eq!([1, 3, near, GROUP].map(|pba| a.page_lsn(pba).unwrap()), [102, 102, 102, 50]);
     assert_eq!(a.allocated_data_pages(), 2);
+    assert_eq!(a.pba_end(), GROUP * 2);
 }
 
 #[test]
-fn iter_live_skips_zero_slots() {
-    let (_dir, a) = make_array();
-    a.apply_deltas(vec![
-        (1, pending(5, 1)),
-        (3, pending(0, 0)), // no-op, stays zero
-        (7, pending(9, 2)),
-    ])
-    .unwrap();
-    let live = a.iter_live().unwrap();
-    assert_eq!(live.len(), 2);
-    assert_eq!(
-        live[0],
-        (
-            1,
-            RcEntry {
-                rc: 5,
-                birth_lsn: 1
-            }
-        )
-    );
-    assert_eq!(
-        live[1],
-        (
-            7,
-            RcEntry {
-                rc: 9,
-                birth_lsn: 2
-            }
-        )
-    );
+fn a_hole_between_pages_costs_no_page() {
+    let Fixture { a, .. } = &fixture();
+    fold_and_write(a, &[(5, 1, 100), (GROUP + 7, 1, 101), (GROUP * 3 + 1, 1, 102)]);
+    assert_eq!(a.allocated_data_pages(), 3);
+    assert_eq!(a.get(GROUP * 2).unwrap(), 0);
 }
 
 #[test]
-fn page_idx_beyond_the_map_root_grows_a_level() {
-    // A page_idx past the root's fan-out must grow the map a level instead of
-    // failing, and still round-trip.
-    let (_dir, a) = make_array();
-    let big_pba = ((crate::page_map::ROOT_FANOUT + 1) * ENTRIES_PER_PAGE) as Pba;
-    a.apply_deltas(vec![(big_pba, pending(1, 1))]).unwrap();
+fn a_fold_reads_its_pages_in_bounded_batches() {
+    for (pages, calls) in [(8, 1), (FOLD_BATCH_GROUPS + 1, 2)] {
+        let f = fixture();
+        let deltas = |lsn| -> Vec<_> {
+            (0..pages as u64).map(|page| (page * GROUP + 7, 1, lsn)).collect()
+        };
+        fold_and_write(&f.a, &deltas(100));
+        f.evict_all();
+
+        let before = f.metrics.snapshot();
+        let staged = fold(&f.a, &deltas(200));
+        let after = f.metrics.snapshot();
+        assert_eq!(after.meta_io_read_calls - before.meta_io_read_calls, calls);
+        assert_eq!(after.meta_io_read_ops - before.meta_io_read_ops, pages as u64);
+        assert_eq!(staged.max_lsn, 200);
+        f.a.write_staged_pages(&staged).unwrap();
+        for (pba, ..) in [deltas(0)[0], deltas(0)[pages - 1]] {
+            assert_eq!(f.a.get_with_page_lsn(pba).unwrap(), (2, 200));
+        }
+    }
+}
+
+#[test]
+fn a_fold_keeps_the_deltas_and_the_order_of_those_for_one_block() {
+    let Fixture { a, .. } = &fixture();
+    let (p0, p1) = (7, GROUP + 9);
+    fold_and_write(a, &[(p0, 1, 100), (p1, 2, 100)]);
+
+    // A condense has several deltas for a block, and an abort wants them back.
+    let mut deltas = to_pending(&[(p1, 1, 201), (p0, 1, 200), (p0, -1, 202)]);
+    let staged = a.stage_deltas(&mut deltas, false).unwrap();
+    assert_eq!(deltas, to_pending(&[(p0, 1, 200), (p0, -1, 202), (p1, 1, 201)]));
+    a.write_staged_pages(&staged).unwrap();
+    assert_eq!([p0, p1].map(|pba| a.get(pba).unwrap()), [1, 3]);
+}
+
+#[test]
+fn a_delta_that_the_page_has_already_is_skipped_unless_forced() {
+    let Fixture { a, .. } = &fixture();
+    fold_and_write(a, &[(7, 1, 100)]);
+    let staged = fold(a, &[(7, 1, 100), (8, 1, 99)]);
+    assert!(staged.is_empty(), "nothing has changed, so there is nothing to write");
+    assert_eq!([7, 8].map(|pba| a.get(pba).unwrap()), [1, 0]);
+
+    a.stage_deltas(&mut to_pending(&[(7, 1, 100)]), true).unwrap();
+    assert_eq!(a.get(7).unwrap(), 2);
+}
+
+#[test]
+fn a_page_without_a_count_above_zero_is_kept_for_its_lsn() {
+    let Fixture { a, .. } = &fixture();
+    fold_and_write(a, &[(7, 1, 100)]);
+    fold_and_write(a, &[(7, -1, 200)]);
+    assert_eq!(a.get_with_page_lsn(7).unwrap(), (0, 200));
+    assert_eq!(a.allocated_data_pages(), 1);
+}
+
+#[test]
+fn many_gets_answer_in_the_order_asked() {
+    let f = &fixture();
+    let (p0, p0_last, p1, hole, p3) =
+        (5, GROUP - 1, GROUP + 7, GROUP * 2 + 9, GROUP * 3 + 11);
+    // The page of the highest blocks first, and one page not written yet.
+    fold_and_write(&f.a, &[(p3, 5, 300)]);
+    fold_and_write(&f.a, &[(p0, 2, 100), (p0_last, 4, 101)]);
+    f.evict_all();
+    let staged = fold(&f.a, &[(p1, 3, 200), (p1 + 1, 6, 201)]);
+    f.cache.invalidate(staged.at.new[0].pid);
+
+    let sorted = [
+        (p0, (2, 101)),
+        (p0_last, (4, 101)),
+        (p1, (3, 201)),
+        (p1 + 1, (6, 201)),
+        (hole, (0, 0)),
+        (p3, (5, 300)),
+        (GROUP * 50, (0, 0)),
+    ];
+    for asked in [&[0, 1, 2, 3, 4, 5, 6][..], &[2, 6, 0, 2, 5, 4, 1, 3]] {
+        let pbas: Vec<Pba> = asked.iter().map(|&i| sorted[i].0).collect();
+        let want: Vec<_> = asked.iter().map(|&i| sorted[i].1).collect();
+        assert_eq!(f.a.get_many_with_page_lsn(&pbas).unwrap(), want);
+    }
+}
+
+#[test]
+fn a_shard_only_answers_for_its_own_blocks() {
+    let dir = TempDir::new().unwrap();
+    let page_store = Arc::new(PageStore::create(&dir.path().join("pages")).unwrap());
+    let cache = Arc::new(PageCache::new(page_store.clone(), 64 * 1024 * 1024));
+    let keys = RcKeys::new(2, 4);
+    let a = PagedRefcountArray::create(page_store.clone(), cache.clone(), keys).unwrap();
+    let mut own: Vec<Pba> = Vec::new();
+    for group in 0..64 {
+        let pba = group * GROUP + 3;
+        if RcKeys::route(pba, 4) == 2 {
+            fold_and_write(&a, &[(pba, 1, 10)]);
+            own.push(pba);
+        } else {
+            assert!(a.get(pba).is_err());
+            assert!(a.get_many_with_page_lsn(&[pba]).is_err());
+            assert!(a.apply_deltas(vec![(pba, pending(1, 10))]).is_err());
+        }
+    }
+    assert_eq!(a.iter_live().unwrap(), own.iter().map(|&pba| (pba, 1)).collect::<Vec<_>>());
+    assert_eq!(a.pba_end(), (own.last().unwrap() / GROUP + 1) * GROUP);
+
     a.flush_meta().unwrap();
-    assert_eq!(a.get(big_pba).unwrap().rc, 1);
-    let reopened =
-        PagedRefcountArray::open(a.page_store.clone(), a.page_cache.clone(), a.meta_page_id())
-            .unwrap();
-    assert_eq!(reopened.get(big_pba).unwrap().rc, 1);
+    let root = a.meta_page_id();
+    let open = |keys| PagedRefcountArray::open(page_store.clone(), cache.clone(), keys, root);
+    assert_eq!(open(keys).unwrap().get(own[0]).unwrap(), 1);
+    assert!(open(RcKeys::new(3, 4)).is_err());
+    assert!(open(RcKeys::new(2, 8)).is_err());
 }
 
 #[test]
-fn referenced_page_ids_include_map_and_non_hole_data_pages() {
-    let (_dir, a) = make_array();
-    let pbas = [7, ((crate::page_map::ROOT_FANOUT + 1) * ENTRIES_PER_PAGE + 3) as Pba];
-    a.apply_deltas(pbas.into_iter().map(|pba| (pba, pending(1, 1))).collect())
-        .unwrap();
-    a.flush_meta().unwrap();
-
-    let inner = a.inner.lock();
-    let mut expected: std::collections::HashSet<PageId> =
-        inner.map.referenced_pids().into_iter().collect();
-    expected.extend(inner.page_table.iter().copied().filter(|pid| *pid != 0));
-    drop(inner);
-
-    let actual: std::collections::HashSet<PageId> =
-        PagedRefcountArray::referenced_page_ids(&a.page_store, a.meta_page_id())
-            .unwrap()
-            .into_iter()
-            .collect();
-    assert_eq!(actual, expected);
+fn the_table_outgrows_the_map_root() {
+    let f = &fixture();
+    let far = ((crate::page_map::ROOT_FANOUT + 1) * SLOT_PBAS) as Pba;
+    fold_and_write(&f.a, &[(7, 1, 1), (far, 1, 1)]);
+    f.a.flush_meta().unwrap();
+    assert_eq!(f.reopen(f.a.meta_page_id()).unwrap().get(far).unwrap(), 1);
+    let listed = PagedRefcountArray::referenced_page_ids(&f.a.page_store, f.a.meta_page_id());
+    let listed: HashSet<PageId> = listed.unwrap().into_iter().collect();
+    assert_eq!(listed, f.reachable(f.a.meta_page_id()));
+    assert!(f.pids().iter().all(|pid| listed.contains(pid)));
 }
 
 #[test]
-fn a_fold_never_rewrites_a_published_page() {
-    let (_dir, a) = make_array();
-    a.apply_deltas(vec![(7, pending(1, 1)), (900, pending(2, 2))]).unwrap();
+fn a_fold_leaves_the_published_pages_alone() {
+    let f = &fixture();
+    let a = &f.a;
+    fold_and_write(a, &[(7, 1, 1), (GROUP, 2, 2)]);
     a.flush_meta().unwrap();
     let root = a.meta_page_id();
     a.published(root);
-    let published: std::collections::HashSet<PageId> =
-        PagedRefcountArray::referenced_page_ids(&a.page_store, root)
-            .unwrap()
-            .into_iter()
-            .collect();
+    let published = f.reachable(root);
 
-    let staged = a
-        .stage_deltas_in_memory(vec![(7, pending(1, 3)), (900, pending(-1, 4))], false)
-        .unwrap();
-    for page in &staged.pages {
-        assert!(!published.contains(&page.page_id), "fold rewrote published pid");
-        assert!(published.contains(&page.replaced), "COW names the replaced pid");
-    }
+    let staged = fold(a, &[(7, 1, 3), (GROUP, -1, 4)]);
+    assert!(staged.at.new.iter().all(|at| !published.contains(&at.pid)));
+    assert!(staged.at.old.iter().all(|at| published.contains(&at.pid)));
     a.write_staged_pages(&staged).unwrap();
     let map = a.build_map().unwrap().expect("table changed");
-    for (pid, _) in map.sealed() {
-        assert!(!published.contains(pid), "map rewrote a published node");
-    }
-    // The published root still reads the pre-fold ledger.
-    let old = PagedRefcountArray::open(a.page_store.clone(), a.page_cache.clone(), root).unwrap();
-    assert_eq!(old.get(7).unwrap().rc, 1);
-    assert_eq!(old.get(900).unwrap().rc, 2);
+    assert!(map.sealed().iter().all(|(pid, _)| !published.contains(pid)));
+    let old = f.reopen(root).unwrap();
+    assert_eq!([7, GROUP].map(|pba| old.get(pba).unwrap()), [1, 2]);
 
     a.page_store.write_sealed_page_runs(map.sealed().to_vec()).unwrap();
     a.install_map(map);
     let new_root = a.meta_page_id();
-    let released: std::collections::HashSet<PageId> =
-        a.published(new_root).into_iter().collect();
-    assert!(!released.is_empty());
-    assert!(released.is_subset(&published), "only published pids are released");
-    let new = PagedRefcountArray::open(a.page_store.clone(), a.page_cache.clone(), new_root)
-        .unwrap();
-    assert_eq!(new.get(7).unwrap().rc, 2);
-    assert_eq!(new.get(900).unwrap().rc, 1);
+    let kept = f.reachable(new_root);
+    let released: HashSet<PageId> = a.published(new_root).into_iter().collect();
+    assert_eq!(released, published.difference(&kept).copied().collect());
+    let new = f.reopen(new_root).unwrap();
+    assert_eq!([7, GROUP].map(|pba| new.get(pba).unwrap()), [2, 1]);
 }
 
 #[test]
-fn abort_of_a_cow_fold_restores_the_published_page() {
-    let (_dir, a) = make_array();
-    a.apply_deltas(vec![(7, pending(1, 1))]).unwrap();
+fn a_fold_can_be_taken_back() {
+    let f = &fixture();
+    let a = &f.a;
+    fold_and_write(a, &[(7, 1, 1)]);
     a.flush_meta().unwrap();
     a.published(a.meta_page_id());
-    let before = a.inner.lock().page_table.clone();
-    let staged = a
-        .stage_deltas_in_memory(vec![(7, pending(4, 3))], false)
-        .unwrap();
-    assert_eq!(a.get(7).unwrap().rc, 5);
-    a.abort_staged_deltas(&staged, 0);
-    assert_eq!(a.inner.lock().page_table, before);
-    assert_eq!(a.get(7).unwrap().rc, 1);
+    let before = a.inner.lock().table.clone();
+    let staged = fold(a, &[(7, 4, 3), (GROUP, 1, 3)]);
+    assert_eq!([7, GROUP].map(|pba| a.get(pba).unwrap()), [5, 1]);
+    a.revert(&staged.at);
+    assert_eq!(a.inner.lock().table[..before.len()], before);
+    assert_eq!([7, GROUP].map(|pba| a.get_with_page_lsn(pba).unwrap()), [(1, 1), (0, 0)]);
+    assert_eq!(a.allocated_data_pages(), 1);
+    assert_eq!(a.staged_overlay_len(), 0);
+    assert!(a.pending_superseded(a.meta_page_id()).is_empty());
 }
 
 #[test]
-fn reapply_idempotency_via_page_lsn_skip_is_callers_job() {
-    // The array itself does not skip — replay-skip is enforced
-    // by the caller (RcShard::stage / commit apply path) reading
-    // page_lsn() and comparing against op LSN. Here we just
-    // confirm the page_lsn machinery works.
-    let (_dir, a) = make_array();
-    a.apply_deltas(vec![(0, pending(1, 100))]).unwrap();
-    assert_eq!(a.page_lsn(0).unwrap(), 100);
-    a.apply_deltas(vec![(0, pending(1, 200))]).unwrap();
-    assert_eq!(a.page_lsn(0).unwrap(), 200);
-    assert_eq!(a.get(0).unwrap().rc, 2);
-}
-
-// ---- dirty-staged overlay (the 2026-06-11 rc_authoritative case) ----
-//
-// `stage_deltas_in_memory` publishes the pid in `page_table` and seeds
-// the shared LRU, but the disk write happens later (the flush's
-// `write_sealed_page_runs` batch). These tests simulate the window's
-// LRU eviction with `page_cache.invalidate` and assert reads are served
-// from the staged overlay instead of falling through to disk (which,
-// for a fresh page, holds unwritten zeros -> PageMagicMismatch).
-
-fn make_array_with_cache() -> (TempDir, Arc<PageCache>, PagedRefcountArray) {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("pages");
-    let page_store = Arc::new(PageStore::create(&path).unwrap());
-    let page_cache = Arc::new(PageCache::new(page_store.clone(), 64 * 1024 * 1024));
-    let array = PagedRefcountArray::create(page_store, page_cache.clone()).unwrap();
-    (dir, page_cache, array)
-}
-
-#[test]
-fn staged_fresh_page_survives_cache_eviction() {
-    let (_dir, cache, a) = make_array_with_cache();
-    let staged = a
-        .stage_deltas_in_memory(vec![(7, pending(1, 100))], false)
-        .unwrap();
-    assert_eq!(staged.pages.len(), 1);
-    assert!(staged.pages[0].is_fresh);
-    // Simulate LRU eviction before the page bytes are durable.
-    cache.invalidate(staged.pages[0].page_id);
-    // Pre-overlay this read fell through to disk and failed with
-    // PageMagicMismatch(0x0): the fresh pid's backing was never written.
-    let e = a.get(7).unwrap();
-    assert_eq!(e.rc, 1);
-    assert_eq!(e.birth_lsn, 100);
-    assert_eq!(a.page_lsn(7).unwrap(), 100);
-}
-
-#[test]
-fn sorted_batch_get_mixes_cache_miss_hole_and_staged_overlay() {
-    let (_dir, cache, a) = make_array_with_cache();
-    let durable_pba = 7;
-    let hole_pba = (ENTRIES_PER_PAGE + 3) as Pba;
-    let staged_pba = (ENTRIES_PER_PAGE * 2 + 5) as Pba;
-    let staged_next = staged_pba + 1;
-
-    a.apply_deltas(vec![(durable_pba, pending(2, 100))])
-        .unwrap();
-    let durable_pid = a.inner.lock().page_table[0];
-    cache.invalidate(durable_pid);
-    let staged = a
-        .stage_deltas_in_memory(
-            vec![
-                (staged_pba, pending(3, 200)),
-                (staged_next, pending(4, 201)),
-            ],
-            false,
-        )
-        .unwrap();
-    cache.invalidate(staged.pages[0].page_id);
-
-    let got = a
-        .get_many_sorted_with_page_lsn(&[durable_pba, hole_pba, staged_pba, staged_next])
-        .unwrap();
-    assert_eq!(got[0].0.rc, 2);
-    assert_eq!(got[0].1, 100);
-    assert_eq!(got[1], (RcEntry::ZERO, 0));
-    assert_eq!(got[2].0.rc, 3);
-    assert_eq!(got[2].1, 201);
-    assert_eq!(got[3].0.rc, 4);
-    assert_eq!(got[3].1, 201);
-}
-
-#[test]
-fn staged_existing_page_eviction_reads_post_fold_not_disk_stale() {
-    let (_dir, cache, a) = make_array_with_cache();
-    // Durable base: rc=1 on disk.
-    a.apply_deltas(vec![(7, pending(1, 100))]).unwrap();
-    // Second fold staged but NOT yet written.
-    let staged = a
-        .stage_deltas_in_memory(vec![(7, pending(1, 200))], false)
-        .unwrap();
-    assert!(!staged.pages[0].is_fresh);
-    cache.invalidate(staged.pages[0].page_id);
-    // Pre-overlay this read returned the PRE-fold disk content (rc=1):
-    // a silent under-count once the caller's delta slot was cleared.
-    assert_eq!(a.get(7).unwrap().rc, 2);
-    assert_eq!(a.page_lsn(7).unwrap(), 200);
-}
-
-#[test]
-fn clear_staged_after_write_falls_back_to_disk_truth() {
-    let (_dir, cache, a) = make_array_with_cache();
-    let staged = a
-        .stage_deltas_in_memory(vec![(7, pending(3, 100))], false)
-        .unwrap();
-    a.write_staged_pages(&staged).unwrap(); // clears the overlay
-    cache.invalidate(staged.pages[0].page_id);
-    // Overlay is gone; this read must come from disk and still be the
-    // staged content (the write made it durable).
-    assert_eq!(a.get(7).unwrap().rc, 3);
-    assert!(a.inner.lock().staged_overlay.is_empty());
-}
-
-#[test]
-fn clear_staged_is_ptr_eq_gated_against_newer_restage() {
-    let (_dir, _cache, a) = make_array_with_cache();
-    let first = a
-        .stage_deltas_in_memory(vec![(7, pending(1, 100))], false)
-        .unwrap();
-    // Re-stage the same page (newer fold) before the first clear runs.
-    let second = a
-        .stage_deltas_in_memory(vec![(8, pending(1, 200))], false)
-        .unwrap();
-    assert_eq!(first.pages[0].page_id, second.pages[0].page_id);
-    // A stale clear for the FIRST fold must not drop the SECOND fold's
-    // overlay entry.
-    a.clear_staged(&first);
-    assert!(!a.inner.lock().staged_overlay.is_empty());
-    a.clear_staged(&second);
-    assert!(a.inner.lock().staged_overlay.is_empty());
-}
-
-#[test]
-fn abort_removes_overlay_before_freeing_fresh_pid() {
-    let (_dir, cache, a) = make_array_with_cache();
-    let staged = a
-        .stage_deltas_in_memory(vec![(7, pending(1, 100))], false)
-        .unwrap();
-    let pid = staged.pages[0].page_id;
-    a.abort_staged_deltas(&staged, 100);
-    assert!(a.inner.lock().staged_overlay.is_empty());
-    // page_table entry reset: reads resolve to ZERO, no overlay shadow.
-    assert_eq!(a.get(7).unwrap(), RcEntry::ZERO);
-    cache.invalidate(pid);
-    assert_eq!(a.get(7).unwrap(), RcEntry::ZERO);
-}
-
-#[test]
-fn restage_after_eviction_uses_staged_base_not_disk() {
-    let (_dir, cache, a) = make_array_with_cache();
-    // Fold 1 staged (slot 7), never written, then evicted from the LRU.
-    let first = a
-        .stage_deltas_in_memory(vec![(7, pending(1, 100))], false)
-        .unwrap();
-    cache.invalidate(first.pages[0].page_id);
-    // Fold 2 on the same page (slot 8) must base itself on fold 1's
-    // staged content (overlay), not the unwritten disk page.
-    let second = a
-        .stage_deltas_in_memory(vec![(8, pending(1, 200))], false)
-        .unwrap();
-    assert_eq!(first.pages[0].page_id, second.pages[0].page_id);
-    assert_eq!(a.get(7).unwrap().rc, 1);
-    assert_eq!(a.get(8).unwrap().rc, 1);
-    // iter_live also serves from the overlay.
-    let live = a.iter_live().unwrap();
-    assert_eq!(live.len(), 2);
-}
-
-#[test]
-fn warmup_data_pages_makes_refcount_reads_cache_resident() {
-    let (_dir, cache, a) = make_array_with_cache();
-    let far_pba = (ENTRIES_PER_PAGE * 2) as u64;
-    a.apply_deltas(vec![(7, pending(1, 100)), (far_pba, pending(2, 101))])
-        .unwrap();
-    let page_ids: Vec<PageId> = a
-        .inner
-        .lock()
-        .page_table
-        .iter()
-        .copied()
-        .filter(|pid| *pid != 0)
-        .collect();
-    for pid in &page_ids {
-        cache.invalidate(*pid);
+fn a_page_that_is_not_written_yet_can_leave_the_cache() {
+    let f = &fixture();
+    fold_and_write(&f.a, &[(7, 1, 100)]);
+    let staged = fold(&f.a, &[(7, 1, 200), (GROUP, 1, 200)]);
+    for at in &staged.at.new {
+        f.cache.invalidate(at.pid);
     }
+    assert_eq!([7, GROUP].map(|pba| f.a.get_with_page_lsn(pba).unwrap()), [(2, 200), (1, 200)]);
+    assert_eq!(f.a.iter_live().unwrap(), [(7, 2), (GROUP, 1)]);
 
-    assert_eq!(a.warmup_data_pages().unwrap(), page_ids.len() as u64);
-    let misses_after_warm = cache.stats().misses;
-    assert_eq!(a.get(7).unwrap().rc, 1);
-    assert_eq!(a.get(far_pba).unwrap().rc, 2);
-    assert_eq!(cache.stats().misses, misses_after_warm);
+    // The next fold has to start from it, too.
+    let next = fold(&f.a, &[(8, 1, 300)]);
+    f.cache.invalidate(next.at.new[0].pid);
+    assert_eq!([7, 8].map(|pba| f.a.get(pba).unwrap()), [2, 1]);
+
+    // Clearing the first fold leaves the page of the second one.
+    f.a.write_staged_pages(&staged).unwrap();
+    assert_eq!(f.a.staged_overlay_len(), 1);
+    f.a.write_staged_pages(&next).unwrap();
+    assert_eq!(f.a.staged_overlay_len(), 0);
+    f.evict_all();
+    assert_eq!([7, 8, GROUP].map(|pba| f.a.get(pba).unwrap()), [2, 1, 1]);
+}
+
+#[test]
+fn warming_up_brings_every_page_into_the_cache() {
+    let f = &fixture();
+    fold_and_write(&f.a, &[(7, 1, 100), (GROUP * 2, 2, 101)]);
+    f.evict_all();
+    assert_eq!(f.a.warmup_data_pages().unwrap(), 2);
+    let misses = f.cache.stats().misses;
+    assert_eq!([7, GROUP * 2].map(|pba| f.a.get(pba).unwrap()), [1, 2]);
+    assert_eq!(f.cache.stats().misses, misses);
+}
+
+/// Pages must split where counts are high and join where they are not any more,
+/// and whatever happens in between, no page may be lost or freed twice.
+#[test]
+fn random_folds_agree_with_a_model() {
+    std::thread::scope(|scope| {
+        for seed in 0..8 {
+            scope.spawn(move || random_folds(seed));
+        }
+    });
+}
+
+fn random_folds(seed: u64) {
+    use rand::{Rng, SeedableRng};
+    const GROUPS: u64 = 3;
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let f = fixture();
+    let a = &f.a;
+    a.published(a.meta_page_id());
+    let mut model: BTreeMap<Pba, u32> = BTreeMap::new();
+    let (mut split, mut joined) = (0, 0);
+    let mut lsn = 0;
+    for step in 0..60 {
+        // Up for a while, then down.
+        let up = step % 30 < 18;
+        let mut next = model.clone();
+        let mut deltas = Vec::new();
+        for _ in 0..rng.gen_range(1..40) {
+            let from = rng.gen_range(0..GROUPS * GROUP);
+            let len = match rng.gen_range(0..5) {
+                0 if up => rng.gen_range(1..9000),
+                0 => rng.gen_range(1..GROUP * 2),
+                _ => rng.gen_range(1..80),
+            };
+            lsn += 1;
+            let most = [1, 3, 200, 70_000][rng.gen_range(0..4)];
+            for pba in from..(from + len).min(GROUPS * GROUP) {
+                let count = next.entry(pba).or_insert(0);
+                let delta = if up { rng.gen_range(0..=most) } else { -i64::from(*count) };
+                *count = (i64::from(*count) + delta) as u32;
+                if delta != 0 {
+                    deltas.push((pba, pending(delta, lsn)));
+                }
+            }
+        }
+        next.retain(|_, count| *count > 0);
+
+        let staged = a.stage_deltas(&mut deltas, false).unwrap();
+        assert_eq!(a.iter_live().unwrap(), Vec::from_iter(next.clone()), "{seed}/{step}");
+        if rng.gen_bool(0.2) {
+            // As if the write had failed.
+            a.revert(&staged.at);
+            assert_eq!(a.iter_live().unwrap(), Vec::from_iter(model.clone()), "{seed}/{step}");
+            continue;
+        }
+        model = next;
+        a.write_staged_pages(&staged).unwrap();
+        split += usize::from(staged.at.new.len() > staged.at.old.len() + GROUPS as usize);
+        joined += usize::from(staged.at.new.len() < staged.at.old.len());
+        if rng.gen_bool(0.5) {
+            let before = f.reachable(a.meta_page_id());
+            a.flush_meta().unwrap();
+            let root = a.meta_page_id();
+            let after = f.reachable(root);
+            let released = a.published(root);
+            assert!(released.iter().all(|pid| !after.contains(pid)));
+            assert!(before.difference(&after).all(|pid| released.contains(pid)));
+            a.free_released(&released, lsn);
+            assert_eq!(after.len(), a.allocated_data_pages() + map_pages(a));
+            assert_eq!(f.reopen(root).unwrap().iter_live().unwrap(), Vec::from_iter(model.clone()));
+        }
+        let pbas: Vec<Pba> = (0..200).map(|_| rng.gen_range(0..GROUPS * GROUP)).collect();
+        for (pba, (count, _)) in pbas.iter().zip(a.get_many_with_page_lsn(&pbas).unwrap()) {
+            assert_eq!(count, model.get(pba).copied().unwrap_or(0), "{seed}/{step}: {pba}");
+        }
+    }
+    assert!(split > 0 && joined > 0, "{seed}: {split} splits, {joined} joins");
+}
+
+fn map_pages(a: &PagedRefcountArray) -> usize {
+    a.inner.lock().map.referenced_pids().len()
 }

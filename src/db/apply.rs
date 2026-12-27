@@ -39,8 +39,7 @@ pub(super) fn publish_l2p_read_view(shard: &L2pShard, tree: &PagedL2p) {
 /// [`apply_l2p_remap`] / [`apply_l2p_range_delete`] consult it to gate
 /// decref decisions:
 ///
-/// 1. Fast filter: if `old_pba.birth_lsn > min(snap.created_lsn)`,
-///    no live snap can pin this content → decref.
+/// 1. Fast filter: a mapping born after a snapshot cannot be in it.
 /// 2. Otherwise read each snap's L2P at `(V, lba)`; suppress decref
 ///    iff any snap has that lba mapping to `old_pba`.
 ///
@@ -338,45 +337,12 @@ pub(super) fn apply_op_bare(
     }
 }
 
-pub(super) fn refcount_routing(shards: &[Shard]) -> crate::refcount::RefcountRouting {
-    let first = shards
-        .first()
-        .expect("refcount shard routing requires at least one shard");
-    debug_assert!(shards.iter().all(|shard| shard.routing == first.routing));
-    first.routing
-}
-
 pub(super) fn shard_for_key(shards: &[Shard], key: u64) -> usize {
-    refcount_routing(shards).shard_for_pba(key, shards.len())
-}
-
-/// Read `pba`'s `birth_lsn` from the refcount shard. Returns `Some` if
-/// the entry is live (rc > 0); `None` if rc == 0. Used by snap-pin
-/// fast filters in [`apply_l2p_remap`] / [`apply_l2p_range_delete`].
-///
-/// The 0→1 birth_lsn stamp is what powers the birth/death LSN
-/// suppression: a pba's birth_lsn equals the lsn of the op that
-/// revived it from rc=0, so snapshots whose `created_lsn >= birth_lsn`
-/// can be ruled out as having pinned this pba's content.
-pub(super) fn lookup_birth_lsn(refcount_shards: &[Shard], pba: Pba) -> Result<Option<Lsn>> {
-    let sid = shard_for_key(refcount_shards, pba);
-    let entry = refcount_shards[sid].rc.get_entry(pba)?;
-    Ok(if entry.rc > 0 {
-        Some(entry.birth_lsn)
-    } else {
-        None
-    })
+    crate::refcount::RcKeys::route(key, shards.len())
 }
 
 pub(super) fn shard_for_key_l2p(shards: &[L2pShard], key: u64) -> usize {
-    // Keep one compact L2P leaf (128 consecutive LBAs) in one shard. The old
-    // hash(lba) router scattered a single 128 KiB/256 KiB user read across
-    // almost every shard, so read-side multi_get had to walk 16 independent
-    // trees before issuing the LV3 reads. Hashing leaf_idx preserves random
-    // write distribution while making spatially-local reads and remap batches
-    // shard-local.
-    let leaf_idx = key >> crate::paged::format::LEAF_SHIFT;
-    (xxh3_64(&leaf_idx.to_be_bytes()) as usize) % shards.len()
+    crate::paged::L2pKeys::route(key, shards.len())
 }
 
 /// Returns true if the batch contains any op whose apply has manifest

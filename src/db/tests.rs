@@ -208,7 +208,10 @@ fn apply_lane_prioritizes_ready_wal_work_with_bounded_maintenance() {
     expected.push(90);
     expected.extend(65..=66);
     assert_eq!(*order.lock().unwrap(), expected);
-    assert_eq!(lane.last_applied_lsn(), 66);
+    // It counts as applied a moment after its closure returns.
+    while lane.last_applied_lsn() < 66 {
+        std::thread::yield_now();
+    }
 }
 
 mod batch;

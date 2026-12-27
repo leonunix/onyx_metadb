@@ -454,21 +454,21 @@ impl ModelRemapOutcome {
 pub fn onyx_l2p_value(pba: Pba, salt: u64) -> L2pValue {
     let mut bytes = [0u8; crate::paged::format::LEAF_VALUE_SIZE];
     bytes[..8].copy_from_slice(&pba.to_be_bytes());
-    bytes[8..16].copy_from_slice(&salt.to_be_bytes());
-    bytes[16..20].copy_from_slice(&(salt as u32).wrapping_mul(0x9E37_79B9).to_be_bytes());
-    bytes[20..22].copy_from_slice(&((salt as u16) & 0x0fff).to_be_bytes());
-    bytes[22..24].copy_from_slice(&(((salt >> 16) as u16) & 0x0fff).to_be_bytes());
-    bytes[24..28].copy_from_slice(&(salt as u32 ^ 0xA5A5_5A5A).to_be_bytes());
+    let mix = salt.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+    let blocks = 1 + mix[0] as u16 % 32;
+    bytes[8] = mix[1];
+    bytes[9..13].copy_from_slice(&(salt as u32 % (1 << 20)).to_be_bytes());
+    bytes[13..17].copy_from_slice(&(u32::from(blocks) * 4096).to_be_bytes());
+    bytes[17..19].copy_from_slice(&blocks.to_be_bytes());
+    bytes[19..21].copy_from_slice(&(mix[2] as u16).to_be_bytes());
+    bytes[21..25].copy_from_slice(&mix[3..7]);
+    bytes[25..27].copy_from_slice(&(salt as u16 % 4096).to_be_bytes());
     // Bit 1 of byte 27 is the Onyx-side "is_zero" flag — when set, the
     // L2P entry represents a zero-fill marker and `apply_l2p_remap`
     // skips incref/decref. The reference model in this file doesn't
     // model that flag (these proptests exercise non-zero remaps), so
     // mask it off so refcount semantics match the model.
-    bytes[27] &= !0x02;
-    // The leaf codec stores the unit's size as its number of 4 KiB blocks.
-    let blocks = 1 + (salt >> 32) as u16 % 32;
-    bytes[13..17].copy_from_slice(&(u32::from(blocks) * 4096).to_be_bytes());
-    bytes[17..19].copy_from_slice(&blocks.to_be_bytes());
+    bytes[27] = mix[7] & !0x02;
     L2pValue(bytes)
 }
 

@@ -27,7 +27,7 @@ use crate::types::{Pba, VolumeOrdinal};
 /// (big-endian, matching the `head_pba` contract). The shared `v(n)`
 /// helper would put `n` into byte 0, yielding `(n as u64) << 56` —
 /// fine for value-equality assertions but ruinous for the refcount
-/// array which sizes its page-table to `pba / 336 + 1` and would
+/// array which sizes its page table by the highest block and would
 /// try to allocate hundreds of petabytes on resize. Tests that drive
 /// the rc path must use `lv(pba)` instead.
 fn lv(pba: Pba) -> L2pValue {

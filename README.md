@@ -9,8 +9,8 @@ gets its own structure under a single shared WAL:
 
 | Workload | Access pattern | Structure |
 |----------|----------------|-----------|
-| L2P (LBA → `L2pValue`) | per-volume, dense int keys, point + range, snapshot / clone, multi-writer | Per-volume paged COW radix tree |
-| Refcount (PBA → u32) | uniform-random keys, point read / incref / decref, no snapshots | Per-shard paged-array + delta map (apply lane drains delta into pages at commit boundaries) |
+| L2P (LBA → `L2pValue`) | per-volume, dense int keys, point + range, snapshot / clone, multi-writer | Per-volume paged COW radix tree; a leaf covers 128 to 512 LBAs, encoded by column |
+| Refcount (PBA → u32) | uniform-random keys, point read / incref / decref, no snapshots | Per-shard paged array + delta map; a page has 2–3 bits per count where most are 0 or 1, and covers up to 16384 blocks |
 | Dedup index (SHA-256 → 27 B entry) | global, uniform-random keys, point lookups dominate, append-heavy | On-disk cuckoo (4 slots / bucket) with a four-tier cache (L0 fingerprint set, L1 hot LRU, shared `PageCache`, on-disk pages) |
 | Dedup reverse (PBA → set of hashes) | one access pattern: prefix-scan-by-PBA on refcount drop | Paged radix + overflow chains (no SST scan) |
 
@@ -118,9 +118,8 @@ onyx_metadb::set_page_pool_enabled(false);             // every Page back on a f
 onyx_metadb::set_page_pool_max_free_bytes(512 << 20);
 let pool = onyx_metadb::page_pool_stats();             // takes / fresh / releases / overflow / bypass
 
-// L2P leaf: overwrite rewrites its dead unit in place instead of compacting (default on; flips live)
-onyx_metadb::set_leaf_unit_reuse_enabled(false);       // compact on every full-dict overwrite
-let leaf = onyx_metadb::leaf_unit_stats();             // in_place_reuses / compactions
+// L2P leaf: sequence numbers raised to their leaf's base, the live ones being 2^32 or more apart
+let raised = onyx_metadb::seq_clamps();
 
 // multi_get: probe the L2P buffer once per slot per shard batch (default on; flips live)
 onyx_metadb::set_read_batch_enabled(false);            // per-LBA probe, up to 3 slot locks each
@@ -137,10 +136,6 @@ let runs = onyx_metadb::parallel_seal_runs();          // checkpoints whose seal
 db.set_rc_freed_sink(Arc::new(|freed: Vec<(Pba, L2pValue)>| { /* retire */ }));
 onyx_metadb::set_rc_async_enabled(false);
 let ra = db.rc_async_stats();                          // commits / outstanding / lag / waits
-
-// Condense: build the rewritten rc pages before the shard's fold lock (default off)
-onyx_metadb::set_condense_build_outside_fold_enabled(true); // or Config::rc_condense_build_outside_fold
-let runs = onyx_metadb::condense_builds_outside_fold();
 ```
 
 ## Layout
@@ -158,7 +153,9 @@ src/
                     L2P / refcount / dedup shard roots + heads, checkpoint LSN,
                     chained meta pages
   paged/            Paged COW radix tree used for L2P
-  paged_meta.rs     Page-IO + COW reuse layer (refcount array, paged_reverse)
+  places.rs         Tables with pages of different sizes (L2P leaves, refcounts)
+  shard_keys.rs     Which shard has a key, and its dense number there
+  page_map.rs       Page tables as COW radix trees (refcount, dedup_index)
   paged_reverse/    dedup_reverse paged-array + overflow chains
   refcount/         PBA refcount: per-shard paged array + DeltaMap, apply lane
   dedup/            dedup_index: L0 fingerprint set, L1 hot LRU, on-disk cuckoo

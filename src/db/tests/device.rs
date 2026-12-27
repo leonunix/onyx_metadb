@@ -700,9 +700,12 @@ fn device_unpublished_refcount_fold_is_invisible_after_reopen() {
     let dir = TempDir::new().unwrap();
     let (page_dev, journal_dev, db) = mk_db_on_device(&dir, 8192, 512);
     make_interior_free_pages(&db, 200);
+    let keys = crate::refcount::RcKeys::new(0, db.refcount_shards.len());
+    let slot = |slot: usize| keys.global((slot * crate::refcount::SLOT_PBAS) as u64);
+    let pba = slot(0);
     db.refcount_shards[0]
         .rc
-        .stage_unskippable(0, 0, 1, 1)
+        .stage_unskippable(0, pba, 1, 1)
         .unwrap();
     db.flush().unwrap();
     let manifest_n = crate::manifest::ManifestStore::load_latest(&db.page_store)
@@ -718,14 +721,14 @@ fn device_unpublished_refcount_fold_is_invisible_after_reopen() {
 
     // Cold folds (interior + frontier pages), written but never published.
     let rc = &db.refcount_shards[0].rc;
-    let pba_interior = crate::refcount::ENTRIES_PER_PAGE as Pba;
+    let pba_interior = slot(crate::refcount::GROUP_PBAS / crate::refcount::SLOT_PBAS);
     rc.stage_unskippable(0, pba_interior, 1, 2).unwrap();
-    rc.stage_unskippable(0, 0, 1, 2).unwrap();
+    rc.stage_unskippable(0, pba, 1, 2).unwrap();
     rc.flush().unwrap();
     while db.page_store.free_list_len() > 0 {
         let _ = db.page_store.allocate().unwrap();
     }
-    let pba_frontier = ((crate::page_map::ROOT_FANOUT + 1) * crate::refcount::ENTRIES_PER_PAGE) as Pba;
+    let pba_frontier = slot(crate::page_map::ROOT_FANOUT + 1);
     rc.stage_unskippable(0, pba_frontier, 1, 3).unwrap();
     rc.flush().unwrap();
     db.page_store.sync().unwrap();
@@ -740,7 +743,7 @@ fn device_unpublished_refcount_fold_is_invisible_after_reopen() {
     )
     .unwrap();
     assert_eq!(db.manifest().refcount_shard_roots[0], root);
-    assert_eq!(db.refcount_shards[0].rc.get(0).unwrap(), 1, "published value");
+    assert_eq!(db.refcount_shards[0].rc.get(pba).unwrap(), 1, "published value");
     assert_eq!(db.refcount_shards[0].rc.get(pba_interior).unwrap(), 0);
     assert_eq!(db.refcount_shards[0].rc.get(pba_frontier).unwrap(), 0);
     for _ in 0..db.page_store.free_list_len() + 8 {

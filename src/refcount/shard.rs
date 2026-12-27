@@ -17,7 +17,7 @@
 //! folding only the Syncing slot closes that, and bounds each fold to one
 //! BFG (killing the unbounded force-drain commit spike).
 //!
-//! ## Read path (`get` / `lookup_entry`)
+//! ## Read path (`get` / `lookup`)
 //!
 //! refcount is *cumulative*, so the effective rc = on-disk array base +
 //! the SUM of pending deltas across all of the ring's slots (unlike L2P's
@@ -86,11 +86,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use super::RcEntry;
-use super::array::{
-    ENTRIES_PER_PAGE, PagedRefcountArray, STAGE_BASE_READ_BATCH_PAGES, StagedDeltas, StagedPageMeta,
-};
+use super::array::{FOLD_BATCH_GROUPS, FoldedPages, PagedRefcountArray, StagedDeltas};
 use super::delta::{DeltaMap, Pending};
+use super::page::RcKeys;
 use super::segment_dir::SegmentDescriptor;
 use crate::cache::PageCache;
 use crate::error::{MetaDbError, Result};
@@ -141,23 +139,20 @@ fn scan_active_locked_pending(
     slots: &[parking_lot::MutexGuard<'_, DeltaMap>],
     mut active_slots: u16,
     pba: Pba,
-) -> (i64, Lsn, bool) {
-    let mut net = 0i64;
-    let mut max_lsn = 0u64;
-    let mut any = false;
+) -> Option<i64> {
+    let mut net = None;
     while active_slots != 0 {
         let slot_idx = active_slots.trailing_zeros() as usize;
         active_slots &= active_slots - 1;
-        let slot = &slots[slot_idx];
-        if let Some(pending) = slot.get(pba) {
-            net += pending.delta;
-            max_lsn = max_lsn.max(pending.last_lsn);
-            any = true;
+        if let Some(pending) = slots[slot_idx].get(pba) {
+            net = Some(net.unwrap_or(0) + pending.delta);
         }
     }
-    (net, max_lsn, any)
+    net
 }
 
+/// `pending` and `overlay` are what the slots and the overlay have for the
+/// block, `None` if nothing: a net of 0 is not nothing.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn merge_staged_action(
@@ -166,12 +161,10 @@ fn merge_staged_action(
     delta: i64,
     lsn: Lsn,
     replay_skip: bool,
-    base: RcEntry,
+    base: u32,
     page_lsn: Lsn,
-    net: i64,
-    max_lsn: Lsn,
-    any: bool,
-    overlay: (i64, Lsn, bool),
+    pending: Option<i64>,
+    overlay: Option<i64>,
     context: &'static str,
     zero_decref_is_noop: bool,
 ) -> Result<(u32, u32)> {
@@ -179,27 +172,24 @@ fn merge_staged_action(
     // The caller sampled `overlay` INSIDE its fold-read window (verdict b), so a
     // concurrent persist checkpoint's publish-before-clear cannot double-count
     // it against the still-held slot deltas.
-    let (overlay_net, overlay_lsn, overlay_any) = overlay;
-    let net = net + overlay_net;
-    let max_lsn = max_lsn.max(overlay_lsn);
-    let any = any || overlay_any;
-    if replay_skip && !any && page_lsn >= lsn {
-        return Ok((base.rc, base.rc));
+    if replay_skip && pending.is_none() && overlay.is_none() && page_lsn >= lsn {
+        return Ok((base, base));
     }
     // The caller holds a fold-epoch-validated base plus every slot guard, so
     // this is a coherent mutation sample. Unlike a plain get, an underflow here
     // is not a publish-before-clear tear and must not be hidden by a read floor.
-    let merged_prev = super::apply_delta_pure(base, net, max_lsn)?;
-    if zero_decref_is_noop && delta < 0 && merged_prev.rc == 0 {
+    let net = pending.unwrap_or(0) + overlay.unwrap_or(0);
+    let prev = super::apply_delta_pure(base, net)?;
+    if zero_decref_is_noop && delta < 0 && prev == 0 {
         return Ok((0, 0));
     }
-    let (post, skipped) = super::apply_delta_or_skip(merged_prev, delta, lsn)?;
+    let (post, skipped) = super::apply_delta_or_skip(prev, delta)?;
     if skipped {
-        super::note_decref_underflow_skip(delta, lsn, merged_prev.rc, context);
-        return Ok((merged_prev.rc, merged_prev.rc));
+        super::note_decref_underflow_skip(delta, lsn, prev, context);
+        return Ok((prev, prev));
     }
     open.merge(pba, delta, lsn);
-    Ok((merged_prev.rc, post.rc))
+    Ok((prev, post))
 }
 
 /// Number of BFG ring slots. Single source of truth is the BFG state machine's
@@ -225,25 +215,62 @@ fn all_slot_indices() -> Vec<usize> {
     (0..BFG_SLOTS).collect()
 }
 
-static CONDENSE_BUILD_OUTSIDE_FOLD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static CONDENSE_BUILDS_OUTSIDE_FOLD: AtomicU64 = AtomicU64::new(0);
-
-pub fn condense_build_outside_fold_enabled() -> bool {
-    CONDENSE_BUILD_OUTSIDE_FOLD.load(Ordering::Relaxed)
+/// What a fold drained must be in the slot still: it is frozen. Checked before
+/// publishing, so that a violated BFG invariant cannot make us drop a newer or
+/// unrelated delta.
+fn expect_frozen(slot: &DeltaMap, drained: &[(Pba, Pending)]) -> Result<()> {
+    match drained.iter().find(|(pba, pending)| slot.get(*pba) != Some(*pending)) {
+        None => Ok(()),
+        Some((pba, _)) => Err(MetaDbError::Corruption(format!(
+            "refcount slot changed during its checkpoint, block {pba}"
+        ))),
+    }
 }
 
-/// Build a condense's pages before taking `fold_lock.write()` instead of under
-/// it (onyx IPC `metadb-condense-outside`). Default OFF until the box A/B.
-/// Read per condense, so it flips inside one process.
-pub fn set_condense_build_outside_fold_enabled(enabled: bool) {
-    CONDENSE_BUILD_OUTSIDE_FOLD.store(enabled, Ordering::Relaxed);
-}
-
-/// Condenses whose pages were built outside the fold lock — the switch's
-/// self-proof.
-pub fn condense_builds_outside_fold() -> u64 {
-    CONDENSE_BUILDS_OUTSIDE_FOLD.load(Ordering::Relaxed)
+/// Encode `drained` as a delta run to measure it.
+fn shadow_run(
+    bfg: Bfg,
+    shard_id: u32,
+    covered_lsn_max: Lsn,
+    drained: &[(Pba, Pending)],
+) -> RcDeltaShadowStats {
+    let started = Instant::now();
+    let us = |since: Instant| u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let covered_lsn_min = drained.iter().map(|(_, p)| p.last_lsn).min().unwrap_or(0);
+    let context =
+        super::delta_run::DeltaRunContext::new(shard_id, bfg, covered_lsn_min, covered_lsn_max);
+    match super::delta_run::measure_shadow_run_with_context(context, drained) {
+        Ok(measured) => {
+            let encode_us = us(started).saturating_sub(measured.verify_us);
+            RcDeltaShadowStats {
+                runs: 1,
+                records: measured.records,
+                pages: measured.pages,
+                payload_bytes: measured.payload_bytes,
+                encode_us,
+                max_encode_us: encode_us,
+                verify_us: measured.verify_us,
+                max_verify_us: measured.verify_us,
+                errors: 0,
+            }
+        }
+        Err(err) => {
+            let encode_us = us(started);
+            tracing::warn!(
+                shard_id,
+                bfg,
+                covered_lsn_max,
+                error = %err,
+                "refcount delta-run shadow encoding failed; continuing authoritative checkpoint"
+            );
+            RcDeltaShadowStats {
+                encode_us,
+                max_encode_us: encode_us,
+                errors: 1,
+                ..RcDeltaShadowStats::default()
+            }
+        }
+    }
 }
 
 struct FoldEpochGuard<'a> {
@@ -263,8 +290,8 @@ struct StageBatchTestHook {
     lookup_count: std::sync::atomic::AtomicUsize,
 }
 
-/// Parks a condense after it built its pages outside `fold_lock`, before it
-/// takes the lock to publish them.
+/// Parks a condense after it built its pages, before it takes `fold_lock` to
+/// publish them.
 #[cfg(test)]
 struct CondenseBuildTestHook {
     built: std::sync::Barrier,
@@ -314,12 +341,12 @@ impl StreamingCheckpointTestHook {
 
     fn capture_staged(&self, staged: &StagedDeltas, overlay_pages: usize) {
         self.max_chunk_pages
-            .fetch_max(staged.pages.len(), Ordering::Relaxed);
+            .fetch_max(staged.len(), Ordering::Relaxed);
         self.max_overlay_pages
             .fetch_max(overlay_pages, Ordering::Relaxed);
         self.page_weaks
             .lock()
-            .extend(staged.pages.iter().map(|page| Arc::downgrade(&page.sealed)));
+            .extend(staged.sealed.iter().map(Arc::downgrade));
     }
 
     fn after_chunk(&self) {
@@ -366,20 +393,16 @@ pub struct RcShard {
     /// but the GC reclaim Gate-1 treats rc==0 as proof to IRREVERSIBLY free
     /// the PBA (Gate-2 blockmap reverify is skipped under
     /// `rc_authoritative_reclaim`) → premature free → reuse → read CRC.
-    /// The fold takes this in write mode across the in-memory stage + publish +
-    /// clear (durable page writes still happen later); the consistent read and
+    /// The fold takes this in write mode across publish + clear (it builds the
+    /// new pages before, and they are written later); the consistent read and
     /// `stage_batch` and single-item `stage` validation take it in read mode.
     /// The cheap single-item `get` path does not touch it.
     fold_lock: parking_lot::RwLock<()>,
-    /// Held by every fold that rewrites base pages, across its whole
-    /// build → install, so a condense that builds outside `fold_lock` cannot
-    /// interleave with another fold of this shard (the pages it builds are a
-    /// function of the bases it read). Lock order: `fold_build` → `fold_lock`;
+    /// Held by every fold across its whole build → publish: folds build outside
+    /// `fold_lock`, and must not interleave (the pages they build are a
+    /// function of the bases they read). Lock order: `fold_build` → `fold_lock`;
     /// commit staging and reads never take it.
     fold_build: Mutex<()>,
-    /// This shard's own `rc_condense_build_outside_fold` (OR-ed with the
-    /// process-wide switch).
-    condense_outside: std::sync::atomic::AtomicBool,
     /// Sequence for representation moves between `delta_slots` and `array`.
     /// `stage_batch` reads base pages without slot locks, then validates this
     /// under `fold_lock.read()` before accepting the matching slot snapshot.
@@ -426,20 +449,19 @@ pub struct RcShard {
 /// sealed pages for the global write batch; production streaming checkpoints
 /// keep only compact page metadata after writing each bounded chunk. Both carry
 /// the page-table snapshots needed by `paged_meta::write_chain`.
+#[derive(Default)]
 pub struct RcCheckpoint {
     pub(super) staged: StagedDeltas,
     /// Streaming hot-path pages after their write CQEs completed. Only compact
     /// allocation metadata remains; page payload Arcs were dropped per chunk.
-    streamed_pages: Vec<StagedPageMeta>,
+    streamed: FoldedPages,
     /// Time this shard checkpoint spent waiting to acquire `fold_lock.write()`.
     /// The lifecycle sums this value across selected shards for one checkpoint.
     fold_lock_wait_us: u64,
-    /// Time spent folding array/slot state, excluding streaming page writes.
-    /// Starts only after `fold_lock.write()` has been acquired.
+    /// Time `fold_lock.write()` was held: publishing the pages, clearing the slot.
     fold_service_us: u64,
     streaming_write_stats: RcStreamingWriteStats,
     delta_shadow_stats: RcDeltaShadowStats,
-    streaming: bool,
     /// The slot's drained entries + which slot they came from — restored
     /// by `abort_checkpoint` so a retry redoes the fold.
     drained_deltas: Vec<(Pba, Pending)>,
@@ -549,7 +571,7 @@ impl RcStreamingWriteStats {
 impl RcCheckpoint {
     /// Empty checkpoint — fast path when nothing was drained / staged.
     pub fn is_empty(&self) -> bool {
-        self.staged.is_empty() && self.streamed_pages.is_empty()
+        self.staged.is_empty() && self.streamed.new.is_empty()
     }
 
     /// Append sealed pages to a shared write-out vec; lifecycle.rs uses
@@ -594,14 +616,14 @@ impl RcCheckpoint {
             .map_or_else(Vec::new, |c| c.segment_pages())
     }
 
-    /// Number of freshly-allocated data pages this checkpoint produced.
+    /// By how many pages the shard has grown.
     pub fn fresh_pages_count(&self) -> usize {
-        self.staged.pages.iter().filter(|p| p.is_fresh).count()
-            + self.streamed_pages.iter().filter(|p| p.is_fresh).count()
+        let replaced = self.staged.at.old.len() + self.streamed.old.len();
+        self.data_pages_count().saturating_sub(replaced)
     }
 
     pub fn data_pages_count(&self) -> usize {
-        self.staged.pages.len() + self.streamed_pages.len()
+        self.staged.len() + self.streamed.new.len()
     }
 
     pub(crate) fn streaming_write_stats(&self) -> RcStreamingWriteStats {
@@ -620,42 +642,22 @@ impl RcCheckpoint {
         self.fold_service_us
     }
 
+    /// The pages this checkpoint wrote or is going to write.
     #[cfg(test)]
-    pub(crate) fn fresh_page_ids(&self) -> Vec<(usize, PageId)> {
-        self.staged
-            .pages
-            .iter()
-            .filter(|p| p.is_fresh)
-            .map(|p| (p.page_idx, p.page_id))
-            .chain(
-                self.streamed_pages
-                    .iter()
-                    .filter(|p| p.is_fresh)
-                    .map(|p| (p.page_idx, p.page_id)),
-            )
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn touched_existing_page_ids(&self) -> Vec<PageId> {
-        self.staged
-            .pages
-            .iter()
-            .filter(|p| !p.is_fresh)
-            .map(|p| p.page_id)
-            .chain(
-                self.streamed_pages
-                    .iter()
-                    .filter(|p| !p.is_fresh)
-                    .map(|p| p.page_id),
-            )
-            .collect()
+    pub(crate) fn new_page_ids(&self) -> Vec<PageId> {
+        let new = self.staged.at.new.iter().chain(&self.streamed.new);
+        new.map(|at| at.pid).collect()
     }
 }
 
 impl RcShard {
-    pub fn create(page_store: Arc<PageStore>, page_cache: Arc<PageCache>) -> Result<Self> {
-        let array = PagedRefcountArray::create(page_store, page_cache)?;
+    /// The shard that is responsible for the blocks in `keys`.
+    pub fn create(
+        page_store: Arc<PageStore>,
+        page_cache: Arc<PageCache>,
+        keys: RcKeys,
+    ) -> Result<Self> {
+        let array = PagedRefcountArray::create(page_store, page_cache, keys)?;
         Ok(Self::new_with_array(array))
     }
 
@@ -663,9 +665,10 @@ impl RcShard {
     pub fn open(
         page_store: Arc<PageStore>,
         page_cache: Arc<PageCache>,
+        keys: RcKeys,
         meta_page_id: PageId,
     ) -> Result<Self> {
-        let array = PagedRefcountArray::open(page_store, page_cache, meta_page_id)?;
+        let array = PagedRefcountArray::open(page_store, page_cache, keys, meta_page_id)?;
         Ok(Self::new_with_array(array))
     }
 
@@ -675,7 +678,6 @@ impl RcShard {
             array,
             fold_lock: parking_lot::RwLock::new(()),
             fold_build: Mutex::new(()),
-            condense_outside: std::sync::atomic::AtomicBool::new(false),
             fold_epoch: AtomicU64::new(0),
             durable_segment_dir_head: AtomicU64::new(NULL_PAGE),
             segment_dir_chain: Mutex::new(Vec::new()),
@@ -713,10 +715,6 @@ impl RcShard {
     /// v27: record the directory chain a commit published (or a cold condense
     /// installed, for the caller's commit to publish), keeping
     /// [`Self::durable_segment_dir_head`] (`== chain[0]`) in sync.
-    pub(crate) fn set_condense_build_outside_fold(&self, enabled: bool) {
-        self.condense_outside.store(enabled, Ordering::Relaxed);
-    }
-
     pub(crate) fn set_segment_dir_chain(&self, chain: Vec<PageId>) {
         let head = chain.first().copied().unwrap_or(NULL_PAGE);
         *self.segment_dir_chain.lock() = chain;
@@ -761,60 +759,41 @@ impl RcShard {
     /// Logical refcount. Sums pending across all of the ring's slots, falls
     /// back to the on-disk array, floors a transient underflow to 0.
     pub fn get(&self, pba: Pba) -> Result<u32> {
-        Ok(self.lookup_entry(pba)?.rc)
+        self.lookup(pba)
     }
 
     /// Batched hot-path lookup for PBAs routed to this shard. Each pending
     /// BFG slot is locked once and backing refcount pages are fetched through
     /// one cache multi-get.
     pub(crate) fn get_many(&self, pbas: &[Pba]) -> Result<Vec<u32>> {
-        let bases = self.array.get_many_with_page_lsn(pbas)?;
+        // In the order of `lookup`.
         let mut net = vec![0i64; pbas.len()];
-        let mut max_lsn = vec![0u64; pbas.len()];
-        let mut any = vec![false; pbas.len()];
         for slot in &self.delta_slots {
             let slot = slot.lock();
-            for (idx, &pba) in pbas.iter().enumerate() {
-                if let Some(pending) = slot.get(pba) {
-                    net[idx] += pending.delta;
-                    max_lsn[idx] = max_lsn[idx].max(pending.last_lsn);
-                    any[idx] = true;
-                }
+            for (net, &pba) in net.iter_mut().zip(pbas) {
+                *net += slot.get(pba).map_or(0, |pending| pending.delta);
             }
         }
-        // v27: add the un-condensed-segment overlay term. Unlike `lookup_entry`,
-        // `get_many` samples bases FIRST (up top), so a concurrent condense's
-        // publish-before-clear can transiently tear here — that is TOLERATED
-        // because `get_many` serves the reversible dedup path (a spurious rc tear
-        // just demotes a dedup hit to a fresh miss). Behind the emptiness
+        // v27: the un-condensed-segment overlay term. Gated on the emptiness
         // fast-path so a persist-off run takes no new lock.
         if !self.overlay_is_empty() {
             let overlay = self.segment_overlay.lock();
-            for (idx, &pba) in pbas.iter().enumerate() {
-                if let Some(pending) = overlay.get(pba) {
-                    net[idx] += pending.delta;
-                    max_lsn[idx] = max_lsn[idx].max(pending.last_lsn);
-                    any[idx] = true;
-                }
+            for (net, &pba) in net.iter_mut().zip(pbas) {
+                *net += overlay.get(pba).map_or(0, |pending| pending.delta);
             }
         }
-        bases
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (base, _))| {
-                if any[idx] {
-                    super::merge_read_or_floor(base, net[idx], max_lsn[idx]).map(|entry| entry.rc)
-                } else {
-                    Ok(base.rc)
-                }
-            })
-            .collect()
+        let bases = self.array.get_many_with_page_lsn(pbas)?;
+        let read = |((base, _), net)| super::merge_read_or_floor(base, net);
+        bases.into_iter().zip(net).map(read).collect()
     }
 
-    /// Full entry (rc + birth_lsn). Internal use only — public callers
-    /// usually want [`get`].
-    pub fn get_entry(&self, pba: Pba) -> Result<RcEntry> {
-        self.lookup_entry(pba)
+    /// `out[i] = rc(pbas[i])` for each `i` of `idxs`, all blocks of this shard.
+    pub(crate) fn get_many_into(&self, pbas: &[Pba], idxs: &[usize], out: &mut [u32]) -> Result<()> {
+        let wanted: Vec<Pba> = idxs.iter().map(|&i| pbas[i]).collect();
+        for (&i, count) in idxs.iter().zip(self.get_many(&wanted)?) {
+            out[i] = count;
+        }
+        Ok(())
     }
 
     /// Fold-consistent refcount read. Unlike [`get`] (which can straddle a
@@ -828,7 +807,7 @@ impl RcShard {
     /// dedup hot path.
     pub fn get_consistent(&self, pba: Pba) -> Result<u32> {
         let _read = self.fold_lock.read();
-        Ok(self.lookup_entry(pba)?.rc)
+        self.lookup(pba)
     }
 
     /// Batched fold-consistent read for PBAs that all route to THIS shard.
@@ -843,32 +822,7 @@ impl RcShard {
     /// observes one coherent `array.base ⊕ Σ pending` fold state.
     pub fn get_consistent_into(&self, pbas: &[Pba], idxs: &[usize], out: &mut [u32]) -> Result<()> {
         let _read = self.fold_lock.read();
-        for &idx in idxs {
-            out[idx] = self.lookup_entry(pbas[idx])?.rc;
-        }
-        Ok(())
-    }
-
-    /// Sum the pending deltas for `pba` across all of the ring's slots. Returns
-    /// `(net_delta, max_lsn, any)`. Each slot is read under a brief
-    /// individual lock — never holding two at once.
-    fn sum_pending(&self, pba: Pba, skip: Option<usize>) -> (i64, Lsn, bool) {
-        let mut net: i64 = 0;
-        let mut max_lsn: Lsn = 0;
-        let mut any = false;
-        for (i, slot) in self.delta_slots.iter().enumerate() {
-            if Some(i) == skip {
-                continue;
-            }
-            if let Some(p) = slot.lock().get(pba) {
-                net += p.delta;
-                if p.last_lsn > max_lsn {
-                    max_lsn = p.last_lsn;
-                }
-                any = true;
-            }
-        }
-        (net, max_lsn, any)
+        self.get_many_into(pbas, idxs, out)
     }
 
     /// True when no un-condensed delta-run segments are in the overlay. A
@@ -879,37 +833,23 @@ impl RcShard {
         self.segment_overlay_len.load(Ordering::Relaxed) == 0
     }
 
-    /// Fold this PBA's un-condensed-segment overlay term onto an already-sampled
-    /// `(net, max_lsn, any)` pair from the pending slots. VALIDATED ORDERING RULE
-    /// (verdict a): an unlocked read must probe slots → overlay → base. A
-    /// concurrent persist checkpoint publishes into the overlay BEFORE clearing
-    /// the slot, so sampling slots first then overlay yields at-worst an
-    /// over-count (the safe direction, floored by `merge_read_or_floor`);
-    /// overlay-before-slots could DROP a delta.
-    #[inline]
-    fn add_overlay_read(&self, pba: Pba, net: i64, max_lsn: Lsn, any: bool) -> (i64, Lsn, bool) {
-        if self.overlay_is_empty() {
-            return (net, max_lsn, any);
+    /// refcount is cumulative: base + pending deltas in all slots and in the
+    /// overlay of un-condensed segments. VALIDATED ORDERING RULE (verdict a): an
+    /// unlocked read must probe slots → overlay → base. A concurrent checkpoint
+    /// publishes into the overlay or the base BEFORE clearing the slot, so
+    /// this yields at worst an over-count (the safe direction, floored by
+    /// `merge_read_or_floor`); any other order could DROP a delta. Never holds
+    /// two locks at once.
+    fn lookup(&self, pba: Pba) -> Result<u32> {
+        let pending = |slot: &Mutex<DeltaMap>| slot.lock().get(pba).map_or(0, |p| p.delta);
+        let mut net: i64 = self.delta_slots.iter().map(pending).sum();
+        if !self.overlay_is_empty() {
+            net += pending(&self.segment_overlay);
         }
-        match self.segment_overlay.lock().get(pba) {
-            Some(p) => (net + p.delta, max_lsn.max(p.last_lsn), true),
-            None => (net, max_lsn, any),
-        }
+        super::merge_read_or_floor(self.array.get(pba)?, net)
     }
 
-    fn lookup_entry(&self, pba: Pba) -> Result<RcEntry> {
-        // Probe order slots → overlay → base (verdict a). refcount is cumulative,
-        // so the effective rc = base ⊕ (Σ slot deltas + overlay net).
-        let (net, max_lsn, any) = self.sum_pending(pba, None);
-        let (net, max_lsn, any) = self.add_overlay_read(pba, net, max_lsn, any);
-        let base = self.array.get(pba)?;
-        if !any {
-            return Ok(base);
-        }
-        super::merge_read_or_floor(base, net, max_lsn)
-    }
-
-    /// Sample the overlay term `(net, lsn, any)` for each PBA. MUST be called by
+    /// Sample the overlay's net delta for each PBA. MUST be called by
     /// a mutation INSIDE its fold-read window (between `fold_epoch` validation
     /// and `drop(fold)`) so a concurrent persist checkpoint — which publishes
     /// into the overlay and clears the slot under `fold_lock.write()` — is atomic
@@ -917,29 +857,21 @@ impl RcShard {
     /// fold guard drops, would see the publish while the slot clear is still
     /// blocked on the held slot guards → double count → spurious underflow →
     /// poison commit). Behind the emptiness fast-path: persist-off ⇒ no lock.
-    fn sample_overlay_batch(&self, pbas: &[Pba]) -> Vec<(i64, Lsn, bool)> {
+    fn sample_overlay_batch(&self, pbas: &[Pba]) -> Vec<Option<i64>> {
         if self.overlay_is_empty() {
-            return vec![(0, 0, false); pbas.len()];
+            return vec![None; pbas.len()];
         }
         let overlay = self.segment_overlay.lock();
-        pbas.iter()
-            .map(|&pba| match overlay.get(pba) {
-                Some(p) => (p.delta, p.last_lsn, true),
-                None => (0, 0, false),
-            })
-            .collect()
+        pbas.iter().map(|&pba| overlay.get(pba).map(|p| p.delta)).collect()
     }
 
     /// Single-PBA companion of [`Self::sample_overlay_batch`]; same fold-window
     /// requirement.
-    fn sample_overlay_one(&self, pba: Pba) -> (i64, Lsn, bool) {
+    fn sample_overlay_one(&self, pba: Pba) -> Option<i64> {
         if self.overlay_is_empty() {
-            return (0, 0, false);
+            return None;
         }
-        match self.segment_overlay.lock().get(pba) {
-            Some(p) => (p.delta, p.last_lsn, true),
-            None => (0, 0, false),
-        }
+        self.segment_overlay.lock().get(pba).map(|p| p.delta)
     }
 
     /// Stage one op into the pending delta for `bfg`'s slot. Returns the
@@ -1050,7 +982,7 @@ impl RcShard {
         if sample_breakdown {
             for (action_idx, &(pba, delta)) in actions.iter().enumerate() {
                 let scan_started = Instant::now();
-                let (net, max_lsn, any) = scan_active_locked_pending(&slots, active_slots, pba);
+                let pending = scan_active_locked_pending(&slots, active_slots, pba);
                 pending_slot_scan += scan_started.elapsed();
 
                 let (base, page_lsn) = bases[action_idx];
@@ -1063,9 +995,7 @@ impl RcShard {
                     true,
                     base,
                     page_lsn,
-                    net,
-                    max_lsn,
-                    any,
+                    pending,
                     overlay_samples[action_idx],
                     "stage_batch",
                     false,
@@ -1075,7 +1005,7 @@ impl RcShard {
             }
         } else {
             for (action_idx, &(pba, delta)) in actions.iter().enumerate() {
-                let (net, max_lsn, any) = scan_active_locked_pending(&slots, active_slots, pba);
+                let pending = scan_active_locked_pending(&slots, active_slots, pba);
                 let (base, page_lsn) = bases[action_idx];
                 out.push(merge_staged_action(
                     &mut slots[open_idx],
@@ -1085,9 +1015,7 @@ impl RcShard {
                     true,
                     base,
                     page_lsn,
-                    net,
-                    max_lsn,
-                    any,
+                    pending,
                     overlay_samples[action_idx],
                     "stage_batch",
                     false,
@@ -1180,7 +1108,7 @@ impl RcShard {
             // v27: sample the overlay INSIDE the fold-read window (verdict b).
             let overlay_sample = self.sample_overlay_one(pba);
             drop(fold);
-            let (net, max_lsn, any) = scan_active_locked_pending(&slots, ALL_SLOT_MASK, pba);
+            let pending = scan_active_locked_pending(&slots, ALL_SLOT_MASK, pba);
             return merge_staged_action(
                 &mut slots[open_idx],
                 pba,
@@ -1189,9 +1117,7 @@ impl RcShard {
                 replay_skip,
                 base,
                 page_lsn,
-                net,
-                max_lsn,
-                any,
+                pending,
                 overlay_sample,
                 "stage",
                 zero_decref_is_noop,
@@ -1205,7 +1131,7 @@ impl RcShard {
     /// this BFG's deltas), so the flush's `wal_checkpoint.max(prev)`
     /// durable_seq is correct — no separate watermark to record.
     pub fn begin_checkpoint(&self, bfg: Bfg) -> Result<RcCheckpoint> {
-        self.checkpoint_slots(&[slot_index(bfg)], false, &[])
+        self.checkpoint_slots(&[slot_index(bfg)], false)
     }
 
     /// v27 DURABLE persist checkpoint. Instead of folding the frozen Syncing
@@ -1229,7 +1155,6 @@ impl RcShard {
     pub(crate) fn begin_checkpoint_streaming_persist(
         &self,
         bfg: Bfg,
-        routing_version: u32,
         shard_id: u32,
         covered_lsn_max: Lsn,
     ) -> Result<RcCheckpoint> {
@@ -1241,7 +1166,7 @@ impl RcShard {
             slot.iter().map(|(pba, pending)| (*pba, *pending)).collect()
         };
         if drained.is_empty() {
-            return Ok(self.empty_persist_checkpoint(restore_slot));
+            return Ok(RcCheckpoint { restore_slot, ..Default::default() });
         }
         drained.sort_by_key(|(pba, _)| *pba);
         let covered_lsn_min = drained
@@ -1262,8 +1187,7 @@ impl RcShard {
         );
 
         // 2. Encode + allocate pids + write segment pages OUTSIDE fold_lock.
-        let context = super::delta_run::DeltaRunContext::for_manifest_routing(
-            routing_version,
+        let context = super::delta_run::DeltaRunContext::new(
             shard_id,
             bfg,
             covered_lsn_min,
@@ -1284,31 +1208,9 @@ impl RcShard {
 
         // 3. Under fold_lock.write() + epoch: validate → publish overlay →
         //    append descriptor → clear slot (publish-before-clear).
-        let fold_lock_wait_started = Instant::now();
-        let fold = self.fold_lock.write();
-        let fold_lock_wait_us = fold_lock_wait_started
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u64::MAX)) as u64;
-        let fold_started = Instant::now();
-        let epoch_guard = FoldEpochGuard {
-            epoch: &self.fold_epoch,
-        };
-        let publish_result: Result<()> = (|| {
-            // The Syncing slot is frozen (no concurrent inserts). Validate the
-            // exact snapshot before mutating anything so a violated BFG
-            // invariant frees the segment pages instead of corrupting state.
-            {
-                let slot = self.delta_slots[restore_slot].lock();
-                for &(pba, pending) in &drained {
-                    if slot.get(pba) != Some(pending) {
-                        return Err(MetaDbError::Corruption(format!(
-                            "persist refcount checkpoint slot changed for pba {pba}"
-                        )));
-                    }
-                }
-            }
-            // Publish: merge drained into the overlay (reads see it now).
+        let (published, fold_lock_wait_us, fold_service_us) = self.publish_fold(|| {
+            let mut slot = self.delta_slots[restore_slot].lock();
+            expect_frozen(&slot, &drained)?;
             {
                 let mut overlay = self.segment_overlay.lock();
                 for &(pba, pending) in &drained {
@@ -1317,94 +1219,44 @@ impl RcShard {
                 self.segment_overlay_len
                     .store(overlay.len(), Ordering::Release);
             }
-            // Append the descriptor to the in-memory directory mirror.
             self.segment_descriptors.lock().push(descriptor.clone());
-            // Clear: exact-remove from the (validated, frozen) slot.
-            {
-                let mut slot = self.delta_slots[restore_slot].lock();
-                for &(pba, pending) in &drained {
-                    if slot.remove(pba) != Some(pending) {
-                        // Cannot happen after a passing validation on a frozen
-                        // slot; treat as corruption.
-                        return Err(MetaDbError::Corruption(format!(
-                            "persist refcount checkpoint failed exact removal for pba {pba}"
-                        )));
-                    }
-                }
+            for (pba, _) in &drained {
+                slot.remove(*pba);
             }
             Ok(())
-        })();
-        drop(epoch_guard);
-        drop(fold);
-        let fold_service_us = fold_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-
-        if let Err(err) = publish_result {
-            // Validation happens before the overlay/descriptor/slot mutations, so
-            // on this (defensive) error nothing in-memory changed — just free the
-            // durable segment pages we wrote in step 2.
+        });
+        if let Err(err) = published {
             self.array.free_segment_pages(&descriptor.data_pids);
             return Err(err);
         }
 
         Ok(RcCheckpoint {
-            staged: StagedDeltas {
-                pages: Vec::new(),
-                max_lsn: 0,
-            },
-            streamed_pages: Vec::new(),
             fold_lock_wait_us,
             fold_service_us,
-            streaming_write_stats: RcStreamingWriteStats::default(),
-            delta_shadow_stats: RcDeltaShadowStats::default(),
-            streaming: true,
             drained_deltas: drained,
             restore_slot,
             segment: Some(descriptor),
-            condensed: None,
+            ..Default::default()
         })
-    }
-
-    /// Empty persist checkpoint — nothing drained this cycle. The base array +
-    /// segment directory are untouched.
-    fn empty_persist_checkpoint(&self, restore_slot: usize) -> RcCheckpoint {
-        RcCheckpoint {
-            staged: StagedDeltas {
-                pages: Vec::new(),
-                max_lsn: 0,
-            },
-            streamed_pages: Vec::new(),
-            fold_lock_wait_us: 0,
-            fold_service_us: 0,
-            streaming_write_stats: RcStreamingWriteStats::default(),
-            delta_shadow_stats: RcDeltaShadowStats::default(),
-            streaming: true,
-            drained_deltas: Vec::new(),
-            restore_slot,
-            segment: None,
-            condensed: None,
-        }
     }
 
     /// v27 (S3) DURABLE condense: fold every un-condensed segment + the drained
     /// target slot(s) back into the base array and empty the segment directory.
-    /// The segments are re-read from disk oldest→newest (their run order is
-    /// authoritative — the merged overlay is LOSSY across zero-crossings) and
-    /// concatenated ahead of the drained slot deltas into ONE
-    /// `stage_deltas_in_memory_preserving`. Base publish → overlay clear → slot
+    /// The segments are re-read from disk oldest→newest and concatenated ahead
+    /// of the drained slot deltas into ONE fold: the LSN of each delta tells
+    /// whether its page has it already. Base publish → overlay clear → slot
     /// clear → descriptor clear happen atomically under one `fold_lock.write()` +
     /// epoch so `get_consistent` never straddles. `slots` is the frozen Syncing
     /// slot (hot) or all of the ring's slots (cold / open-replay).
     ///
-    /// The stage is ALWAYS `force=false` (replay-skip on): a crash between the
-    /// base fold and the manifest commit leaves the segments still anchored by
-    /// the OLD manifest, so open re-condenses — but the folded base pages now
-    /// carry `generation >= record.last_lsn`, so the replay-skip drops the
-    /// already-applied records (idempotent). A `force=true` fold would re-apply
-    /// them → double count. There are no force-increfs in persist mode (snapshot
-    /// roots flow through the BFG slot into segments), so `force=false` loses
-    /// nothing.
+    /// The pages are built before `fold_lock` is taken: every commit's RC stage
+    /// on this shard waits for it, and a condense can rewrite the whole table.
+    /// Its inputs — the durable segments and the frozen Syncing slot — are
+    /// immutable, and `fold_build` keeps every other fold of this shard out. A
+    /// build error moves nothing.
+    ///
+    /// The fold is ALWAYS `force=false` (replay-skip on).
     pub(crate) fn condense(&self, slots: &[usize]) -> Result<RcCheckpoint> {
-        const FORCE: bool = false;
         let _fold_build = self.fold_build.lock();
         let restore_slot = slots[0];
         // Read every segment page oldest→newest OUTSIDE fold_lock; decode + concat
@@ -1424,94 +1276,62 @@ impl RcShard {
         if records.is_empty() {
             // No segments and empty slots — nothing to fold; the stable directory
             // head is already empty (the flush skips a rewrite for this cycle).
-            return Ok(self.empty_condense_checkpoint(restore_slot));
+            return Ok(RcCheckpoint {
+                restore_slot,
+                condensed: Some(CondenseState { descriptors: Vec::new() }),
+                ..Default::default()
+            });
         }
 
-        // A condense rewrites the whole table (~2 s per shard on the box), and
-        // every commit's RC stage on this shard waits for `fold_lock` behind
-        // it. Its inputs — the durable segments and the frozen Syncing slot —
-        // are immutable, and `fold_build` keeps every other fold of this shard
-        // out, so the pages can be built before the lock; only publishing them
-        // and the clears below need it. A build error moves nothing.
-        let prebuilt = if condense_build_outside_fold_enabled()
-            || self.condense_outside.load(Ordering::Relaxed)
-        {
-            Some(self.array.build_staged_deltas(&mut records, FORCE, &[])?)
-        } else {
-            None
-        };
+        let staged = self.array.build_staged_deltas(&mut records, false)?;
         #[cfg(test)]
-        if prebuilt.is_some()
-            && let Some(hook) = self.condense_build_test_hook.lock().clone()
-        {
+        if let Some(hook) = self.condense_build_test_hook.lock().clone() {
             hook.built.wait();
             hook.resume.wait();
         }
 
-        // Fold under one fold_lock.write()+epoch: base publish → overlay clear →
-        // slot clear → descriptor clear (atomic vs `get_consistent`).
-        let fold_lock_wait_started = Instant::now();
-        let fold = self.fold_lock.write();
-        let fold_lock_wait_us = fold_lock_wait_started
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u64::MAX)) as u64;
-        let fold_started = Instant::now();
-        let epoch_guard = FoldEpochGuard {
-            epoch: &self.fold_epoch,
-        };
-        let outside = prebuilt.is_some();
-        let staged = match prebuilt {
-            Some(staged) => {
-                self.array.publish_staged_deltas(&staged);
-                staged
-            }
-            None => match self
-                .array
-                .stage_deltas_in_memory_preserving(&mut records, FORCE, &[])
-            {
-                Ok(staged) => staged,
-                Err(err) => {
-                    // No in-memory move happened yet (overlay / slots /
-                    // descriptors untouched); release the fold and propagate.
-                    drop(epoch_guard);
-                    drop(fold);
-                    return Err(err);
-                }
-            },
-        };
-        // Base is published into the array's staged_overlay. Now drop the segment
-        // overlay + descriptors + slots — every segment delta is folded into base.
-        {
-            let mut overlay = self.segment_overlay.lock();
-            *overlay = DeltaMap::new();
+        // Base publish → overlay clear → slot clear → descriptor clear, atomic
+        // vs `get_consistent`.
+        let ((), fold_lock_wait_us, fold_service_us) = self.publish_fold(|| {
+            self.array.publish_staged_deltas(&staged);
+            *self.segment_overlay.lock() = DeltaMap::new();
             self.segment_overlay_len.store(0, Ordering::Release);
-        }
-        self.segment_descriptors.lock().clear();
-        for &i in slots {
-            *self.delta_slots[i].lock() = DeltaMap::new();
-        }
-        drop(epoch_guard);
-        drop(fold);
-        let fold_service_us = fold_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        if outside {
-            self.array.seed_staged_deltas(&staged);
-            CONDENSE_BUILDS_OUTSIDE_FOLD.fetch_add(1, Ordering::Relaxed);
-        }
+            self.segment_descriptors.lock().clear();
+            for &i in slots {
+                *self.delta_slots[i].lock() = DeltaMap::new();
+            }
+        });
+        self.array.seed_staged_deltas(&staged);
 
         Ok(RcCheckpoint {
             staged,
-            streamed_pages: Vec::new(),
             fold_lock_wait_us,
             fold_service_us,
-            streaming_write_stats: RcStreamingWriteStats::default(),
-            delta_shadow_stats: RcDeltaShadowStats::default(),
-            streaming: false,
             drained_deltas: drained_slots,
             restore_slot,
-            segment: None,
             condensed: Some(CondenseState { descriptors }),
+            ..Default::default()
         })
+    }
+
+    /// Move deltas between the slots, the overlay and the base: `publish` runs
+    /// under `fold_lock.write()` and with a new epoch after it, so that nobody
+    /// takes a mixture for a consistent view. Also returns how long the lock
+    /// took to get and how long it was held, in µs.
+    fn publish_fold<T>(&self, publish: impl FnOnce() -> T) -> (T, u64, u64) {
+        let us = |since: Instant| u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let waiting = Instant::now();
+        let fold = self.fold_lock.write();
+        let wait_us = us(waiting);
+        let holding = Instant::now();
+        // Dropped before `fold`: readers can never validate a partially-moved view.
+        let epoch_guard = FoldEpochGuard {
+            epoch: &self.fold_epoch,
+        };
+        let published = publish();
+        drop(epoch_guard);
+        drop(fold);
+        (published, wait_us, us(holding))
     }
 
     /// v27 (S3): seed the shard's un-condensed segment state from the manifest
@@ -1593,72 +1413,27 @@ impl RcShard {
         Ok((free_pages, max_lsn))
     }
 
-    /// Condense with nothing to fold — still empties any stale directory head.
-    fn empty_condense_checkpoint(&self, restore_slot: usize) -> RcCheckpoint {
-        RcCheckpoint {
-            staged: StagedDeltas {
-                pages: Vec::new(),
-                max_lsn: 0,
-            },
-            streamed_pages: Vec::new(),
-            fold_lock_wait_us: 0,
-            fold_service_us: 0,
-            streaming_write_stats: RcStreamingWriteStats::default(),
-            delta_shadow_stats: RcDeltaShadowStats::default(),
-            streaming: false,
-            drained_deltas: Vec::new(),
-            restore_slot,
-            segment: None,
-            condensed: Some(CondenseState {
-                descriptors: Vec::new(),
-            }),
-        }
-    }
-
     /// Production threads-on refcount checkpoint. The frozen Syncing slot is
-    /// folded in bounded data-page chunks. Each chunk performs the in-memory
-    /// publish + exact slot removal under `fold_lock.write()`, then writes its
-    /// sealed pages outside the lock and drops every payload Arc as soon as the
-    /// write CQEs complete. The checkpoint retained by the manifest phase is
-    /// compact metadata only.
-    pub(crate) fn begin_checkpoint_streaming(&self, bfg: Bfg) -> Result<RcCheckpoint> {
-        self.begin_checkpoint_streaming_shadow(bfg, 26, u32::MAX, 0, false)
-    }
-
-    pub(crate) fn begin_checkpoint_streaming_shadow(
+    /// folded in bounded chunks. Each chunk is built, then published and removed
+    /// from the slot under `fold_lock.write()`, then written outside the lock,
+    /// and its pages are dropped as soon as the write CQEs complete. The
+    /// checkpoint retained by the manifest phase is compact metadata only.
+    ///
+    /// `shadow` (shard id, highest LSN of the BFG) has the slot encoded as a
+    /// delta run as well, only to measure it.
+    pub(crate) fn begin_checkpoint_streaming(
         &self,
         bfg: Bfg,
-        routing_version: u32,
-        shard_id: u32,
-        covered_lsn_max: Lsn,
-        delta_shadow_enabled: bool,
+        shadow: Option<(u32, Lsn)>,
     ) -> Result<RcCheckpoint> {
-        self.begin_checkpoint_streaming_capped_shadow(
-            bfg,
-            STAGE_BASE_READ_BATCH_PAGES,
-            routing_version,
-            shard_id,
-            covered_lsn_max,
-            delta_shadow_enabled,
-        )
+        self.begin_checkpoint_streaming_capped(bfg, FOLD_BATCH_GROUPS, shadow)
     }
 
     fn begin_checkpoint_streaming_capped(
         &self,
         bfg: Bfg,
-        max_unique_pages: usize,
-    ) -> Result<RcCheckpoint> {
-        self.begin_checkpoint_streaming_capped_shadow(bfg, max_unique_pages, 26, u32::MAX, 0, false)
-    }
-
-    fn begin_checkpoint_streaming_capped_shadow(
-        &self,
-        bfg: Bfg,
-        max_unique_pages: usize,
-        routing_version: u32,
-        shard_id: u32,
-        covered_lsn_max: Lsn,
-        delta_shadow_enabled: bool,
+        max_chunk_groups: usize,
+        shadow: Option<(u32, Lsn)>,
     ) -> Result<RcCheckpoint> {
         let _fold_build = self.fold_build.lock();
         let restore_slot = slot_index(bfg);
@@ -1666,183 +1441,69 @@ impl RcShard {
             let slot = self.delta_slots[restore_slot].lock();
             slot.iter().map(|(pba, pending)| (*pba, *pending)).collect()
         };
+        drained.sort_unstable_by_key(|(pba, _)| *pba);
+        let mut ckpt = RcCheckpoint { restore_slot, ..Default::default() };
         if drained.is_empty() {
-            return Ok(RcCheckpoint {
-                staged: StagedDeltas {
-                    pages: Vec::new(),
-                    max_lsn: 0,
-                },
-                streamed_pages: Vec::new(),
-                fold_lock_wait_us: 0,
-                fold_service_us: 0,
-                streaming_write_stats: RcStreamingWriteStats::default(),
-                delta_shadow_stats: RcDeltaShadowStats::default(),
-                streaming: true,
-                drained_deltas: Vec::new(),
-                restore_slot,
-                segment: None,
-                condensed: None,
-            });
+            return Ok(ckpt);
         }
-
-        let delta_shadow_stats = if delta_shadow_enabled {
-            let started = Instant::now();
-            // Exact key ordering is part of the candidate format. Its cost is
-            // deliberately included in encode_us. The disabled path below
-            // retains the legacy page-index-only sort verbatim.
-            drained.sort_by_key(|(pba, _)| *pba);
-            let covered_lsn_min = drained
-                .iter()
-                .map(|(_, pending)| pending.last_lsn)
-                .min()
-                .unwrap_or(0);
-            let context = super::delta_run::DeltaRunContext::for_manifest_routing(
-                routing_version,
-                shard_id,
-                bfg,
-                covered_lsn_min,
-                covered_lsn_max,
-            );
-            match super::delta_run::measure_shadow_run_with_context(context, &drained) {
-                Ok(measured) => {
-                    let total_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                    let encode_us = total_us.saturating_sub(measured.verify_us);
-                    RcDeltaShadowStats {
-                        runs: 1,
-                        records: measured.records,
-                        pages: measured.pages,
-                        payload_bytes: measured.payload_bytes,
-                        encode_us,
-                        max_encode_us: encode_us,
-                        verify_us: measured.verify_us,
-                        max_verify_us: measured.verify_us,
-                        errors: 0,
-                    }
-                }
-                Err(err) => {
-                    let encode_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                    tracing::warn!(
-                        shard_id,
-                        bfg,
-                        covered_lsn_max,
-                        error = %err,
-                        "refcount delta-run shadow encoding failed; continuing authoritative checkpoint"
-                    );
-                    RcDeltaShadowStats {
-                        encode_us,
-                        max_encode_us: encode_us,
-                        errors: 1,
-                        ..RcDeltaShadowStats::default()
-                    }
-                }
+        if let Some((shard_id, covered_lsn_max)) = shadow {
+            ckpt.delta_shadow_stats = shadow_run(bfg, shard_id, covered_lsn_max, &drained);
+        }
+        match self.stream_fold(&mut drained, max_chunk_groups, &mut ckpt) {
+            Ok(()) => {
+                ckpt.drained_deltas = drained;
+                Ok(ckpt)
             }
-        } else {
-            drained.sort_by_key(|(pba, _)| (*pba as usize) / ENTRIES_PER_PAGE);
-            RcDeltaShadowStats::default()
-        };
-        let max_unique_pages = max_unique_pages.max(1);
-        let mut cursor = 0;
-        let mut streamed_pages = Vec::new();
-        let mut fold_lock_wait_us = 0u64;
-        let mut fold_service_us = 0u64;
-        let mut streaming_write_stats = RcStreamingWriteStats::default();
+            Err(err) => {
+                // Back to where it was: chunks that were published took their
+                // deltas out of the slot, the others did not.
+                self.publish_fold(|| {
+                    self.array.revert(&ckpt.streamed);
+                    let mut slot = self.delta_slots[restore_slot].lock();
+                    for &(pba, pending) in &drained {
+                        if slot.get(pba).is_none() {
+                            slot.merge_pending(pba, pending);
+                        }
+                    }
+                });
+                Err(err)
+            }
+        }
+    }
 
+    fn stream_fold(
+        &self,
+        drained: &mut [(Pba, Pending)],
+        max_chunk_groups: usize,
+        ckpt: &mut RcCheckpoint,
+    ) -> Result<()> {
         #[cfg(test)]
         let test_hook = self.streaming_checkpoint_test_hook.lock().clone();
 
-        while cursor < drained.len() {
-            let mut end = cursor;
-            let mut page_count = 0;
-            while end < drained.len() && page_count < max_unique_pages {
-                let page_idx = (drained[end].0 as usize) / ENTRIES_PER_PAGE;
-                page_count += 1;
-                end += 1;
-                while end < drained.len()
-                    && (drained[end].0 as usize) / ENTRIES_PER_PAGE == page_idx
-                {
-                    end += 1;
+        let mut rest = drained;
+        while !rest.is_empty() {
+            let groups = rest.chunk_by(|a, b| a.0 / RcKeys::GROUP == b.0 / RcKeys::GROUP);
+            let len = groups.take(max_chunk_groups.max(1)).map(<[_]>::len).sum();
+            let (chunk, after) = rest.split_at_mut(len);
+            rest = after;
+
+            let staged = self.array.build_staged_deltas(chunk, false)?;
+            let (published, wait_us, service_us) = self.publish_fold(|| {
+                let mut slot = self.delta_slots[ckpt.restore_slot].lock();
+                expect_frozen(&slot, chunk)?;
+                self.array.publish_staged_deltas(&staged);
+                for (pba, _) in &*chunk {
+                    slot.remove(*pba);
                 }
+                Ok(())
+            });
+            ckpt.fold_lock_wait_us += wait_us;
+            ckpt.fold_service_us += service_us;
+            if let Err(err) = published {
+                self.array.discard_staged_deltas(&staged);
+                return Err(err);
             }
-
-            let fold_lock_wait_started = Instant::now();
-            let fold = self.fold_lock.write();
-            fold_lock_wait_us = fold_lock_wait_us.saturating_add(
-                fold_lock_wait_started
-                    .elapsed()
-                    .as_micros()
-                    .min(u128::from(u64::MAX)) as u64,
-            );
-            let fold_started = Instant::now();
-            let epoch_guard = FoldEpochGuard {
-                epoch: &self.fold_epoch,
-            };
-
-            let staged_result = (|| {
-                // The Syncing slot is frozen. Validate the exact snapshot before
-                // publishing so a violated BFG invariant cannot make us delete a
-                // newer or unrelated pending delta.
-                {
-                    let slot = self.delta_slots[restore_slot].lock();
-                    for &(pba, pending) in &drained[cursor..end] {
-                        if slot.get(pba) != Some(pending) {
-                            return Err(MetaDbError::Corruption(format!(
-                                "streaming refcount checkpoint slot changed for pba {pba}"
-                            )));
-                        }
-                    }
-                }
-
-                // `stage_deltas_in_memory_preserving` is failure-atomic for this
-                // chunk: on error it removes every overlay/fresh reservation it
-                // published. The slot is still intact until the call succeeds.
-                let staged = self.array.stage_deltas_in_memory_preserving(
-                    &mut drained[cursor..end],
-                    false,
-                    &[],
-                )?;
-
-                let mut slot = self.delta_slots[restore_slot].lock();
-                let mut removed = Vec::with_capacity(end - cursor);
-                for &(pba, pending) in &drained[cursor..end] {
-                    match slot.remove(pba) {
-                        Some(actual) if actual == pending => removed.push((pba, actual)),
-                        actual => {
-                            if let Some(actual) = actual {
-                                slot.merge_pending(pba, actual);
-                            }
-                            for (removed_pba, removed_pending) in removed {
-                                slot.merge_pending(removed_pba, removed_pending);
-                            }
-                            drop(slot);
-                            self.array.abort_staged_deltas(&staged, 0);
-                            return Err(MetaDbError::Corruption(format!(
-                                "streaming refcount checkpoint failed exact removal for pba {pba}"
-                            )));
-                        }
-                    }
-                }
-                drop(slot);
-                Ok(staged)
-            })();
-            drop(epoch_guard);
-            drop(fold);
-            fold_service_us =
-                fold_service_us.saturating_add(
-                    fold_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
-                );
-
-            let staged = match staged_result {
-                Ok(staged) => staged,
-                Err(err) => {
-                    self.abort_partial_streamed_fresh_pages(
-                        restore_slot,
-                        &drained,
-                        &streamed_pages,
-                    );
-                    return Err(err);
-                }
-            };
-
+            self.array.seed_staged_deltas(&staged);
             #[cfg(test)]
             if let Some(hook) = &test_hook {
                 hook.capture_staged(&staged, self.array.staged_overlay_len());
@@ -1851,155 +1512,44 @@ impl RcShard {
             // PageStore waits for all write CQEs before returning. Keep the
             // overlay through that wait, then remove it so this chunk's Arcs
             // can be dropped before the next chunk is built.
-            // On write error this chunk has already been published and removed
-            // from the frozen slot. It is deliberately not reconstructed in
-            // place: the enclosing sync cycle poisons persistence, and every
-            // subsequent non-empty commit/forced sync fails until restart.
-            // Recovery starts from the prior manifest and replays the WAL.
-            // The still-published overlay retains at most this bounded chunk.
             let write_started = Instant::now();
+            let mut written = Ok(());
             #[cfg(test)]
-            let write_result = match &test_hook {
-                Some(hook) => hook
-                    .before_write()
-                    .and_then(|()| self.array.write_staged_page_runs(&staged)),
-                None => self.array.write_staged_page_runs(&staged),
-            };
-            #[cfg(not(test))]
-            let write_result = self.array.write_staged_page_runs(&staged);
-            if let Err(err) = write_result {
-                streamed_pages.extend(staged.compact_pages());
-                self.abort_partial_streamed_fresh_pages(restore_slot, &drained, &streamed_pages);
-                return Err(err);
+            if let Some(hook) = &test_hook {
+                written = hook.before_write();
             }
-            streaming_write_stats.record_chunk(staged.pages.len(), write_started.elapsed());
-            let compact = staged.compact_pages();
-            self.array.clear_staged(&staged);
-            streamed_pages.extend(compact);
-            drop(staged);
+            if written.is_ok() {
+                written = self.array.write_staged_page_runs(&staged);
+            }
+            if written.is_ok() {
+                ckpt.streaming_write_stats
+                    .record_chunk(staged.len(), write_started.elapsed());
+                self.array.clear_staged(&staged);
+            }
+            ckpt.streamed.append(staged.at);
+            written?;
 
             #[cfg(test)]
             if let Some(hook) = &test_hook {
+                drop(staged.sealed);
                 hook.after_chunk();
             }
-
-            cursor = end;
         }
-
-        Ok(RcCheckpoint {
-            staged: StagedDeltas {
-                pages: Vec::new(),
-                max_lsn: 0,
-            },
-            streamed_pages,
-            fold_lock_wait_us,
-            fold_service_us,
-            streaming_write_stats,
-            delta_shadow_stats,
-            streaming: true,
-            drained_deltas: drained,
-            restore_slot,
-            segment: None,
-            condensed: None,
-        })
-    }
-
-    /// A streaming sample can fail after earlier chunks completed their data
-    /// writes but before the page map was built. Fresh-hole and COW pages are
-    /// unreachable from the published map: detach + free them and restore
-    /// their deltas to the frozen slot. A private page rewritten in place keeps
-    /// its folded bytes (and its deltas stay consumed).
-    fn abort_partial_streamed_fresh_pages(
-        &self,
-        restore_slot: usize,
-        drained: &[(Pba, Pending)],
-        pages: &[StagedPageMeta],
-    ) {
-        let mut fresh_page_idxs: Vec<usize> = pages
-            .iter()
-            .filter(|page| page.revertible())
-            .map(|page| page.page_idx)
-            .collect();
-        if fresh_page_idxs.is_empty() {
-            return;
-        }
-        fresh_page_idxs.sort_unstable();
-        fresh_page_idxs.dedup();
-
-        let fold = self.fold_lock.write();
-        let epoch_guard = FoldEpochGuard {
-            epoch: &self.fold_epoch,
-        };
-        self.array.abort_streamed_fresh_pages(pages, 0);
-        let mut slot = self.delta_slots[restore_slot].lock();
-        for &(pba, pending) in drained {
-            let page_idx = (pba as usize) / ENTRIES_PER_PAGE;
-            if fresh_page_idxs.binary_search(&page_idx).is_ok() && slot.get(pba).is_none() {
-                slot.merge_pending(pba, pending);
-            }
-        }
-        drop(slot);
-        drop(epoch_guard);
-        drop(fold);
-    }
-
-    /// Like [`Self::begin_checkpoint`] but additionally force-increfs
-    /// `force_increfs` (an unconditional `+1` that always applies and does
-    /// NOT raise any data page's generation). Used by the L2P-page-rc fold for
-    /// snapshot-root increfs: the incref rides this cycle's page-rc checkpoint,
-    /// durable atomically with the manifest commit that records the
-    /// `SnapshotEntry`. See
-    /// [`PagedRefcountArray::stage_deltas_in_memory_with_force_increfs`].
-    pub fn begin_checkpoint_with_increfs(
-        &self,
-        bfg: Bfg,
-        force_increfs: &[Pba],
-    ) -> Result<RcCheckpoint> {
-        self.checkpoint_slots(&[slot_index(bfg)], false, force_increfs)
+        Ok(())
     }
 
     /// Fold every slot. Used by the threads-OFF inline flush and by
     /// recovery's post-replay path (rc analogue of
     /// `force_compact_l2p_buffers`). `force` bypasses the per-fold
     /// replay-skip — `true` only on the cold `RcShard::flush` lifecycle
-    /// path (see [`PagedRefcountArray::stage_deltas_in_memory_force`]);
-    /// the hot run_sync_cycle drainer passes `false`.
+    /// path; the hot run_sync_cycle drainer passes `false`.
     pub fn begin_checkpoint_all_slots(&self, force: bool) -> Result<RcCheckpoint> {
-        self.checkpoint_slots(&all_slot_indices(), force, &[])
+        self.checkpoint_slots(&all_slot_indices(), force)
     }
 
-    /// All-slot fold (threads-OFF inline flush) that also force-increfs
-    /// `force_increfs` — the threads-off analogue of
-    /// [`Self::begin_checkpoint_with_increfs`].
-    pub fn begin_checkpoint_all_slots_with_increfs(
-        &self,
-        force: bool,
-        force_increfs: &[Pba],
-    ) -> Result<RcCheckpoint> {
-        self.checkpoint_slots(&all_slot_indices(), force, force_increfs)
-    }
-
-    /// Shared fold body (publish-before-clear). `force_increfs` is the
-    /// unconditional-`+1` set (snapshot-root incref) folded alongside the
-    /// drained slot deltas — see [`Self::begin_checkpoint_with_increfs`].
-    fn checkpoint_slots(
-        &self,
-        slots: &[usize],
-        force: bool,
-        force_increfs: &[Pba],
-    ) -> Result<RcCheckpoint> {
+    /// Shared fold body (publish-before-clear).
+    fn checkpoint_slots(&self, slots: &[usize], force: bool) -> Result<RcCheckpoint> {
         let _fold_build = self.fold_build.lock();
-        // v27 (verdict e pt 1): force-increfs (the snapshot-root incref) must
-        // never ride a persist-mode fold — in persist mode snapshot roots flow
-        // through `stage_unskippable` into the BFG slot and then into segments,
-        // so a non-empty `force_increfs` here means a caller mixed the two paths.
-        // Guard on segment presence (only non-empty under persist).
-        debug_assert!(
-            force_increfs.is_empty()
-                || (self.segment_overlay_len.load(Ordering::Relaxed) == 0
-                    && self.durable_segment_dir_head.load(Ordering::Relaxed) == NULL_PAGE),
-            "force-increfs are unsupported in persist mode (snapshot roots ride the BFG slot)"
-        );
         // Snapshot (clone) the slot contents — publish-before-clear: we
         // fold into the array first and clear the slot only after, so a
         // concurrent cumulative read can transiently over-count but never
@@ -2008,82 +1558,31 @@ impl RcShard {
         let mut drained: Vec<(Pba, Pending)> = Vec::new();
         for &i in slots {
             let slot = self.delta_slots[i].lock();
-            for (pba, pending) in slot.iter() {
-                drained.push((*pba, *pending));
-            }
+            drained.extend(slot.iter().map(|(pba, pending)| (*pba, *pending)));
+        }
+        if drained.is_empty() {
+            return Ok(RcCheckpoint { restore_slot, ..Default::default() });
         }
 
-        if drained.is_empty() && force_increfs.is_empty() {
-            return Ok(RcCheckpoint {
-                staged: StagedDeltas {
-                    pages: Vec::new(),
-                    max_lsn: 0,
-                },
-                streamed_pages: Vec::new(),
-                fold_lock_wait_us: 0,
-                fold_service_us: 0,
-                streaming_write_stats: RcStreamingWriteStats::default(),
-                delta_shadow_stats: RcDeltaShadowStats::default(),
-                streaming: false,
-                drained_deltas: Vec::new(),
-                restore_slot,
-                segment: None,
-                condensed: None,
-            });
-        }
-
-        // The [publish, clear] span below is the only window where the
-        // array and the slots disagree (array folded, slot not yet cleared).
-        // Hold `fold_lock` in write mode across it so a concurrent
-        // `get_consistent` can never observe that torn state (the cheap `get`
-        // still can, by design — see the field doc). Durable page writes happen
-        // later, outside this lock. Building staged pages may still need base
-        // reads, which is why `stage_batch` never holds the read side across its
-        // own base-page lookup.
-        let fold_lock_wait_started = Instant::now();
-        let fold = self.fold_lock.write();
-        let fold_lock_wait_us = fold_lock_wait_started
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u64::MAX)) as u64;
-        let fold_started = Instant::now();
-        // Declared after `fold`, so `?` paths bump the epoch before releasing
-        // the write guard. Readers can never validate a partially-moved view.
-        let epoch_guard = FoldEpochGuard {
-            epoch: &self.fold_epoch,
-        };
-
-        // Fold + publish into the array (cache + page_table) WITHOUT
-        // clearing the slots yet. `force` (cold lifecycle flush) applies
-        // every delta despite the per-page replay-skip generation guard;
-        // `force_increfs` is the always-apply / no-gen-bump snapshot incref.
-        let staged =
-            self.array
-                .stage_deltas_in_memory_preserving(&mut drained, force, force_increfs)?;
-
-        // Publish is visible now; clear the folded slots. They are frozen
-        // (Syncing / threads-off quiesce) so a fresh `DeltaMap` discards
-        // exactly what we folded with no risk of dropping a concurrent
+        let staged = self.array.build_staged_deltas(&mut drained, force)?;
+        // Between publish and clear the array and the slots disagree. The slots
+        // are frozen (Syncing / threads-off quiesce), so a fresh `DeltaMap`
+        // discards exactly what we folded with no risk of dropping a concurrent
         // insert.
-        for &i in slots {
-            *self.delta_slots[i].lock() = DeltaMap::new();
-        }
-        drop(epoch_guard);
-        drop(fold);
-        let fold_service_us = fold_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-
+        let ((), fold_lock_wait_us, fold_service_us) = self.publish_fold(|| {
+            self.array.publish_staged_deltas(&staged);
+            for &i in slots {
+                *self.delta_slots[i].lock() = DeltaMap::new();
+            }
+        });
+        self.array.seed_staged_deltas(&staged);
         Ok(RcCheckpoint {
             staged,
-            streamed_pages: Vec::new(),
             fold_lock_wait_us,
             fold_service_us,
-            streaming_write_stats: RcStreamingWriteStats::default(),
-            delta_shadow_stats: RcDeltaShadowStats::default(),
-            streaming: false,
             drained_deltas: drained,
             restore_slot,
-            segment: None,
-            condensed: None,
+            ..Default::default()
         })
     }
 
@@ -2117,10 +1616,13 @@ impl RcShard {
         self.array.pending_superseded(root)
     }
 
-    /// Upper bound on the fresh pages a condense of this shard allocates: its
-    /// data pages (a sparse table's holes cost nothing).
+    /// About how many fresh pages a condense of this shard allocates: its data pages
+    /// again, and as many more as the counts to fold in would fill at worst if they are
+    /// new and next to each other. Each of them could split a page as well, but the
+    /// caller keeps far more in reserve than that takes.
     pub(crate) fn condense_page_estimate(&self) -> usize {
         self.array.allocated_data_pages()
+            + self.segment_overlay_entries().div_ceil(crate::refcount::page::SLOT_PBAS)
     }
 
     /// [`Self::published`] + free the released pids (best-effort: a failed
@@ -2159,157 +1661,70 @@ impl RcShard {
         self.array.clear_staged(&ckpt.staged);
     }
 
-    /// Roll back a checkpoint only while the global page write has not started.
-    /// Cold checkpoints retain their page Arcs and restore every delta.
-    /// Streaming checkpoints have already completed their data-page writes,
-    /// but their stable meta-chain is still old at this phase: existing pages
-    /// remain folded, while unreachable fresh pages can be freed and restored
-    /// from compact metadata. Post-write errors must retain authority instead.
-    pub fn abort_checkpoint(&self, ckpt: RcCheckpoint, free_lsn: Lsn) {
+    /// Take a checkpoint back, only while its manifest is not being written:
+    /// post-publish errors must retain authority instead. All pages and segments
+    /// it replaces are intact, so every delta returns to the slot, for a retry.
+    pub fn abort_checkpoint(&self, ckpt: RcCheckpoint) {
         let _fold_build = self.fold_build.lock();
-        // v27 condense abort (pre-manifest only). Un-stage the base fold, rebuild
-        // the segment overlay from the still-durable segments (they were never
-        // freed — the old directory head is still the committed one), restore the
-        // descriptor mirror + slot. Best-effort re-read: a read failure here is
-        // recovered by the crash/restart replay (old manifest still anchors the
-        // segments), so it degrades rather than corrupts.
-        if let Some(condense) = ckpt.condensed.as_ref() {
-            let fold = self.fold_lock.write();
-            let epoch_guard = FoldEpochGuard {
-                epoch: &self.fold_epoch,
-            };
-            self.array.abort_staged_deltas(&ckpt.staged, free_lsn);
-            {
-                let mut overlay = self.segment_overlay.lock();
-                *overlay = DeltaMap::new();
-                for seg in &condense.descriptors {
-                    match self.array.read_segment_pages(&seg.data_pids) {
-                        Ok(pages) => {
-                            for (pid, page) in seg.data_pids.iter().zip(pages.iter()) {
-                                match super::delta_run::decode_run_page(page, *pid) {
-                                    Ok(decoded) => {
-                                        for (pba, pending) in decoded.records {
-                                            overlay.merge_pending(pba, pending);
-                                        }
-                                    }
-                                    Err(err) => tracing::warn!(
-                                        page_id = *pid,
-                                        error = %err,
-                                        "condense abort: segment decode failed; overlay rebuild degraded (crash replay recovers)"
-                                    ),
-                                }
-                            }
-                        }
-                        Err(err) => tracing::warn!(
-                            error = %err,
-                            "condense abort: segment read failed; overlay rebuild degraded (crash replay recovers)"
-                        ),
-                    }
-                }
-                self.segment_overlay_len
-                    .store(overlay.len(), Ordering::Release);
+        self.publish_fold(|| {
+            self.array.revert(&ckpt.staged.at);
+            self.array.revert(&ckpt.streamed);
+            if let Some(condense) = &ckpt.condensed {
+                self.unfold_segments(&condense.descriptors);
             }
-            *self.segment_descriptors.lock() = condense.descriptors.clone();
-            {
-                let mut slot = self.delta_slots[ckpt.restore_slot].lock();
-                for &(pba, pending) in &ckpt.drained_deltas {
-                    slot.merge_pending(pba, pending);
-                }
+            if let Some(segment) = &ckpt.segment {
+                self.withdraw_segment(segment, &ckpt.drained_deltas);
             }
-            drop(epoch_guard);
-            drop(fold);
-            return;
-        }
-        // v27 persist checkpoint abort (pre-manifest only — a post-manifest
-        // failure retains authority under the sync-poison contract, exactly like
-        // the base streaming path). Reverse the overlay publish, pop the
-        // descriptor, restore the slot, and free the durable segment data pages.
-        if let Some(segment) = ckpt.segment.as_ref() {
-            let fold = self.fold_lock.write();
-            let epoch_guard = FoldEpochGuard {
-                epoch: &self.fold_epoch,
-            };
-            // Un-publish: subtract the drained deltas (exact net reversal; a
-            // stale-high overlay last_lsn is benign — birth_lsn has no live
-            // production reader). Prune a PBA this abort drove back to net 0 so
-            // the overlay stays clean.
-            {
-                let mut overlay = self.segment_overlay.lock();
-                for &(pba, pending) in &ckpt.drained_deltas {
-                    overlay.merge_pending(
-                        pba,
-                        Pending {
-                            delta: -pending.delta,
-                            last_lsn: 0,
-                        },
-                    );
-                    if overlay.get(pba).map(|p| p.delta) == Some(0) {
-                        overlay.remove(pba);
-                    }
-                }
-                self.segment_overlay_len
-                    .store(overlay.len(), Ordering::Release);
-            }
-            // Pop the descriptor this checkpoint appended (the last one — one
-            // checkpoint per flush per shard, aborted before any successor).
-            {
-                let mut descriptors = self.segment_descriptors.lock();
-                if descriptors
-                    .last()
-                    .is_some_and(|d| d.data_pids == segment.data_pids)
-                {
-                    descriptors.pop();
-                } else {
-                    descriptors.retain(|d| d.data_pids != segment.data_pids);
-                }
-            }
-            // Restore the slot so a retry re-appends the segment.
-            {
-                let mut slot = self.delta_slots[ckpt.restore_slot].lock();
-                for &(pba, pending) in &ckpt.drained_deltas {
-                    slot.merge_pending(pba, pending);
-                }
-            }
-            drop(epoch_guard);
-            drop(fold);
-            // Free the durable segment data pages (written pre-fold in step 2).
-            self.array.free_segment_pages(&segment.data_pids);
-            return;
-        }
-        if ckpt.is_empty() {
-            return;
-        }
-        let fold = self.fold_lock.write();
-        let epoch_guard = FoldEpochGuard {
-            epoch: &self.fold_epoch,
-        };
-        self.array.abort_staged_deltas(&ckpt.staged, free_lsn);
-        if ckpt.streaming {
-            self.array
-                .abort_streamed_fresh_pages(&ckpt.streamed_pages, free_lsn);
-        }
-        let fresh_page_idxs: Vec<usize> = if ckpt.streaming {
-            ckpt.streamed_pages
-                .iter()
-                .filter(|page| page.revertible())
-                .map(|page| page.page_idx)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut slot = self.delta_slots[ckpt.restore_slot].lock();
-        for (pba, pending) in ckpt.drained_deltas {
-            if !ckpt.streaming
-                || fresh_page_idxs
-                    .binary_search(&((pba as usize) / ENTRIES_PER_PAGE))
-                    .is_ok()
-            {
+            let mut slot = self.delta_slots[ckpt.restore_slot].lock();
+            for &(pba, pending) in &ckpt.drained_deltas {
                 slot.merge_pending(pba, pending);
             }
+        });
+        if let Some(segment) = &ckpt.segment {
+            self.array.free_segment_pages(&segment.data_pids);
         }
-        drop(slot);
-        drop(epoch_guard);
-        drop(fold);
+    }
+
+    /// Undo a condense: the segments count again. They are read from disk, where
+    /// they still are. Best effort: a read failure here is recovered by the
+    /// crash/restart replay (the published manifest still anchors the segments),
+    /// so it degrades rather than corrupts.
+    fn unfold_segments(&self, segments: &[SegmentDescriptor]) {
+        let mut overlay = self.segment_overlay.lock();
+        *overlay = DeltaMap::new();
+        for segment in segments {
+            match self.read_segments(std::slice::from_ref(segment)) {
+                Ok(records) => {
+                    for (pba, pending) in records {
+                        overlay.merge_pending(pba, pending);
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "condense abort: segment read failed; overlay rebuild degraded (crash replay recovers)"
+                ),
+            }
+        }
+        self.segment_overlay_len
+            .store(overlay.len(), Ordering::Release);
+        *self.segment_descriptors.lock() = segments.to_vec();
+    }
+
+    /// Undo the publication of `segment`, whose records are `drained`: an exact
+    /// net reversal. A block this drives back to net 0 leaves the overlay.
+    fn withdraw_segment(&self, segment: &SegmentDescriptor, drained: &[(Pba, Pending)]) {
+        let mut overlay = self.segment_overlay.lock();
+        for &(pba, Pending { delta, .. }) in drained {
+            overlay.merge(pba, -delta, 0);
+            if overlay.get(pba).is_some_and(|pending| pending.delta == 0) {
+                overlay.remove(pba);
+            }
+        }
+        self.segment_overlay_len
+            .store(overlay.len(), Ordering::Release);
+        self.segment_descriptors
+            .lock()
+            .retain(|other| other.data_pids != segment.data_pids);
     }
 
     /// Synchronous flush for non-checkpoint callers (cold path). Folds
@@ -2355,7 +1770,7 @@ impl RcShard {
         // can still be rolled back; past the map build the in-memory authority
         // is retained and the enclosing operation fails closed.
         if let Err(err) = self.array.write_staged_pages(&ckpt.staged) {
-            self.abort_checkpoint(ckpt, 0);
+            self.abort_checkpoint(ckpt);
             return Err(err);
         }
         let map = match self.build_map() {
@@ -2380,14 +1795,14 @@ impl RcShard {
     }
 
     /// Iterate every live entry. Forces a flush first.
-    pub fn iter_live_flushed(&self) -> Result<Vec<(Pba, RcEntry)>> {
+    pub fn iter_live_flushed(&self) -> Result<Vec<(Pba, u32)>> {
         self.flush()?;
         self.array.iter_live()
     }
 
     /// Iterate every live entry already present in the backing array.
     /// The caller is responsible for checkpointing / draining first.
-    pub fn iter_live(&self) -> Result<Vec<(Pba, RcEntry)>> {
+    pub fn iter_live(&self) -> Result<Vec<(Pba, u32)>> {
         self.array.iter_live()
     }
 
@@ -2395,7 +1810,7 @@ impl RcShard {
     pub(crate) fn for_each_live_parallel(
         &self,
         threads: usize,
-        visit: impl Fn(Pba, RcEntry) + Sync,
+        visit: impl Fn(Pba, u32) + Sync,
     ) -> Result<()> {
         self.array.for_each_live_parallel(threads, visit)
     }

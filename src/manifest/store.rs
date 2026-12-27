@@ -181,15 +181,24 @@ impl ManifestStore {
     /// page store. Returns `Ok(None)` if neither slot carries a decodable
     /// manifest page.
     pub fn load_latest(page_store: &PageStore) -> Result<Option<LoadedManifest>> {
+        Ok(Self::load_newest_valid(page_store).ok())
+    }
+
+    /// `Err`: why the newest of the slots cannot be used, `None` when there is
+    /// no manifest at all.
+    fn load_newest_valid(
+        page_store: &PageStore,
+    ) -> std::result::Result<LoadedManifest, Option<MetaDbError>> {
         let mut candidates = [MANIFEST_PAGE_A, MANIFEST_PAGE_B]
             .into_iter()
             .filter_map(|slot| load_slot_header(page_store, slot).map(|sequence| (slot, sequence)))
             .collect::<Vec<_>>();
         candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1));
 
+        let mut newest_unusable = None;
         for (slot, sequence) in candidates {
             match load_slot_body(page_store, slot, sequence) {
-                Ok(loaded) => return Ok(Some(loaded)),
+                Ok(loaded) => return Ok(loaded),
                 Err(err) => {
                     tracing::warn!(
                         slot,
@@ -197,10 +206,11 @@ impl ManifestStore {
                         error = %err,
                         "metadb manifest slot body failed to decode"
                     );
+                    newest_unusable.get_or_insert(err);
                 }
             }
         }
-        Ok(None)
+        Err(newest_unusable)
     }
 
     fn new_seeded(
@@ -247,11 +257,13 @@ impl ManifestStore {
         page_cache: Arc<PageCache>,
         faults: Arc<FaultController>,
     ) -> Result<(Self, Manifest)> {
-        let Some(loaded) = Self::load_latest(&page_store)? else {
-            return Err(MetaDbError::Corruption(
-                "no valid manifest slot found in existing database".into(),
-            ));
-        };
+        // A database of another version fails on both slots: say so, rather than
+        // that there is no manifest.
+        let loaded = Self::load_newest_valid(&page_store).map_err(|unusable| {
+            unusable.unwrap_or_else(|| {
+                MetaDbError::Corruption("no valid manifest slot found in existing database".into())
+            })
+        })?;
         let store = Self::new_seeded(page_store, page_cache, faults, &loaded);
         Ok((store, loaded.manifest))
     }

@@ -16,7 +16,6 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use xxhash_rust::xxh3::xxh3_64;
 
 use crate::apply_gate::ApplyGate;
 use crate::cache::{PageCache, PageCacheStats};
@@ -24,14 +23,13 @@ use crate::config::Config;
 use crate::dedup_types::{DedupValue, Hash8};
 use crate::error::{MetaDbError, Result};
 use crate::manifest::{
-    MANIFEST_BODY_VERSION, Manifest, ManifestStore, SnapshotEntry, VolumeEntry,
+    Manifest, ManifestStore, SnapshotEntry, VolumeEntry,
     write_snapshot_roots_page,
 };
 use crate::metrics::{MetaMetrics, MetaMetricsSnapshot};
 use crate::op::WalOp;
 use crate::page_store::PageStore;
-use crate::paged::PagedL2p;
-use crate::paged::{DiffEntry, L2pValue};
+use crate::paged::{DiffEntry, L2pKeys, L2pValue, PagedL2p};
 use crate::testing::faults::{FaultController, FaultPoint};
 use crate::tx::{ApplyOutcome, FreedMappings, OnFreed, Transaction};
 use crate::types::{FIRST_DATA_PAGE, Lba, Lsn, PageId, Pba, SnapshotId, VolumeOrdinal};
@@ -402,6 +400,7 @@ pub struct Db {
     /// path asks the quiesce worker to roll it. This turns checkpoint cadence
     /// into a work bound; the timer remains the idle/low-rate fallback.
     pub(crate) bfg_l2p_work_limit: usize,
+    given_up: chunked::GivenUp,
     /// Cached copy of `Config::rc_authoritative_reclaim`. When `true`, every
     /// L2P remap increfs its new head_pba so refcount is the authoritative
     /// live-reference count (reclaim = `rc==0`, no full-volume reverify scan).
@@ -1360,7 +1359,6 @@ fn record_lane_burst(inner: &ApplyLaneInner, burst: u64) {
 
 struct Shard {
     rc: Arc<crate::refcount::RcShard>,
-    routing: crate::refcount::RefcountRouting,
     apply_lane: ApplyLane,
     /// Highest LSN whose effects on this shard are durable on disk.
     /// Initialized at open from `manifest.checkpoint_lsn`. Bumped
@@ -2154,7 +2152,6 @@ impl Db {
                 .iter()
                 .map(|shard| shard.rc.clone())
                 .collect(),
-            refcount_routing: self.refcount_routing(),
             faults: self.faults.clone(),
             metrics: self.metrics.clone(),
             emit_freepbas: self.lineage_gc_emit_freepbas,

@@ -135,8 +135,8 @@ old_pba 类似从 `L2pPrev` 的头 8 字节取。**metadb 此处放弃 "L2pValue
    value 比较**，head_pba 一致但 salt/其他字段不同算两条 distinct tuple）。
 
    实现两段式：
-   - **快筛**：rc 树拿 `pba.birth_lsn`；若 `birth_lsn > min(snap.created_lsn for snap of V)`
-     → 该 pba 的内容在所有活快照之后才出生，必然不在任何快照 L2P 里 → 不 pin。
+   - **快筛**：旧映射自己带着 `birth_lsn`（L2P value 尾部）；若它大于某个快照的 `created_lsn`，
+     说明是在那个快照之后才写的，不可能在里面 → 不 pin。
    - **精确比对**：通过 `paged_tree.get_at(snap_root, lba)` 走每个活快照的 L2P 取值，与
      `target_value` 比对（`==` 全 28B）。snap 读用同一 shard 的 PagedL2p 实例，无额外锁。
 
@@ -324,7 +324,7 @@ metadb 的 apply 不做 dedup / 合并这些 decref —— 逐条 op 独立决�
 现行规则（精确，audit 一致性"任何时刻"成立，不限于 drop 之后）：
 
 - 写路径在 `apply_gate.read` + L2P shard mutex 下：
-  - **快筛**：`pba.birth_lsn > min(snap.created_lsn for snap of V)` → 不 pin。
+  - **快筛**：旧映射的 `birth_lsn` > 快照的 `created_lsn` → 不 pin。
   - **精确**：每个活快照 `S of V`，读 `S.l2p[V][lba]`，与 target value 全 28B 比较。
 - decref 仅当 (V, lba, old_value) 不被任何活快照持有；incref 仅当 (V, lba, new_value)
   不被任何活快照持有。
@@ -339,12 +339,11 @@ metadb 的 apply 不做 dedup / 合并这些 decref —— 逐条 op 独立决�
   do_incref = live_gains_new && !snap_pins_new
   ```
 
-`pba.birth_lsn` 在 rc 0→1 转换时记 op 的 `lsn`，rc≥1 改动时保持不变；rc→0 时连同
-entry 一起从 rc 树删除（下一次 0→1 重新打 birth_lsn）。replay 幂等：每条 WAL op 的
-`lsn` 一致，birth_lsn 决策可重现。
+`birth_lsn` 是写入这条映射的 op 的 `lsn`，跟着 L2P value 走。refcount 只存计数
+（2026-12-27 起；以前每个块还存一份 `birth_lsn`，占 12 字节里的 8 字节，没有代码读它）。
 
 `SnapshotEntry.created_lsn = take_snapshot 时刻的 last_applied_lsn`（WAL lsn 空间），
-和 `pba.birth_lsn` 同空间，可以直接 `<=` 比较。Manifest body version 7 起生效。
+和映射的 `birth_lsn` 同空间，可以直接 `<=` 比较。Manifest body version 7 起生效。
 
 ### 4.5 drop_snapshot 和 dedup hit 的序列化
 

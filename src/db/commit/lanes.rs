@@ -7,19 +7,12 @@ mod replay;
 
 pub(super) use l2p::SnapPins;
 
-/// Hash a PBA to a refcount shard index. Mirrors the routing math used
-/// by `shard_for_key` in `apply.rs` and by the dedup apply lane's
-/// inlined `rc_shard_for` closure. The planner and the apply lanes
-/// MUST agree on this routing — divergence is a deadlock / underflow
-/// hazard (planner says shard X is in the footprint, apply touches
-/// shard Y → concurrent commit on Y races).
+/// The refcount shard of `pba`. The planner and the apply lanes must agree on
+/// it: if the planner has shard X in the footprint and the apply touches Y, a
+/// concurrent commit on Y races with it.
 #[inline]
-pub(super) fn rc_shard_for_routing(
-    routing: crate::refcount::RefcountRouting,
-    pba: Pba,
-    num_shards: usize,
-) -> usize {
-    routing.shard_for_pba(pba, num_shards)
+pub(super) fn rc_shard_of_pba(pba: Pba, num_shards: usize) -> usize {
+    crate::refcount::RcKeys::route(pba, num_shards)
 }
 
 /// What the commit thread holds across its RC stages. An rc-async commit hands
@@ -27,15 +20,6 @@ pub(super) fn rc_shard_for_routing(
 pub(super) struct RcAsyncHolds<'a> {
     pub(super) bfg: &'a crate::bfg::BfgGuard<'a>,
     pub(super) gate: &'a crate::apply_gate::ReadGuard<'a>,
-}
-
-#[cfg(test)]
-pub(super) fn rc_shard_of_pba(pba: Pba, num_shards: usize) -> usize {
-    rc_shard_for_routing(
-        crate::refcount::RefcountRouting::PageAffine,
-        pba,
-        num_shards,
-    )
 }
 
 impl Db {
@@ -74,14 +58,13 @@ impl Db {
         // commit also touching rc[Y] races → underflow on the
         // non-atomic read-then-stage in `stage_rc_decref_if_live`.
         let num_rc_shards = self.refcount_shards.len();
-        let refcount_routing = self.refcount_routing();
         let mut rc_shards_touched: Vec<bool> = vec![false; num_rc_shards];
         let mut l2p_guard_rc_shards_touched: Vec<bool> = vec![false; num_rc_shards];
         let mut dedup_rc_shards_touched: Vec<bool> = vec![false; num_rc_shards];
         let mark_dedup_rc = |pba: Pba,
                              rc_shards_touched: &mut Vec<bool>,
                              dedup_rc_shards_touched: &mut Vec<bool>| {
-            let sid = rc_shard_for_routing(refcount_routing, pba, num_rc_shards);
+            let sid = rc_shard_of_pba(pba, num_rc_shards);
             rc_shards_touched[sid] = true;
             dedup_rc_shards_touched[sid] = true;
         };
@@ -144,7 +127,7 @@ impl Db {
                     // Guarded L2pRemap reads rc[guard.0] inline in
                     // `apply_l2p_bucket` (lanes/l2p.rs:~280, ~540).
                     if let Some((gp, _)) = guard {
-                        let guard_sid = rc_shard_for_routing(refcount_routing, *gp, num_rc_shards);
+                        let guard_sid = rc_shard_of_pba(*gp, num_rc_shards);
                         rc_shards_touched[guard_sid] = true;
                         l2p_guard_rc_shards_touched[guard_sid] = true;
                     }
@@ -359,7 +342,6 @@ impl Db {
         let refcount_shards_arc: Arc<Vec<Arc<crate::refcount::RcShard>>> =
             Arc::new(self.refcount_shards.iter().map(|s| s.rc.clone()).collect());
         let rc_authoritative = self.rc_authoritative_reclaim;
-        let refcount_routing = self.refcount_routing();
         let mut snap_pins: HashMap<VolumeOrdinal, Option<SnapPins>> = HashMap::new();
         for ((vol_ord, sid), indices) in l2p_sorted {
             let volume = volumes
@@ -399,7 +381,6 @@ impl Db {
                         bfg,
                         apply_ops.as_slice(),
                         refcount_shards_arc.as_slice(),
-                        refcount_routing,
                         metrics.as_ref(),
                         rc_authoritative,
                         snapshot_wms,
@@ -666,7 +647,6 @@ impl Db {
         }
         let refcount_shards_arc: Arc<Vec<Arc<crate::refcount::RcShard>>> =
             Arc::new(self.refcount_shards.iter().map(|s| s.rc.clone()).collect());
-        let refcount_routing = self.refcount_routing();
         let mut leader: Option<(usize, PendingApplyWork)> = None;
         let mut followers = Vec::new();
         let mut dedup_indices = Vec::new();
@@ -710,7 +690,6 @@ impl Db {
                     Self::apply_dedup_indices_to(
                         dedup_index.as_ref(),
                         refcount_shards_arc.as_slice(),
-                        refcount_routing,
                         metrics.as_ref(),
                         ops.as_slice(),
                         dedup_indices,

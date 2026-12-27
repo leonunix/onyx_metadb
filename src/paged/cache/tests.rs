@@ -1,6 +1,8 @@
 use super::*;
 use crate::config::PAGE_SIZE;
-use crate::paged::format::{L2pValue, index_set_child, leaf_bit_set, leaf_set, leaf_value_at};
+use crate::paged::format::{SLOT_LBAS, index_set_child, leaf_get, leaf_write};
+use crate::paged::leaf::{Encoder, Mapping};
+use crate::paged::{L2pKeys, L2pValue};
 use tempfile::TempDir;
 
 fn mk_store() -> (TempDir, Arc<PageStore>) {
@@ -10,18 +12,18 @@ fn mk_store() -> (TempDir, Arc<PageStore>) {
 }
 
 fn v(byte: u8) -> L2pValue {
-    // v3 compact encoder requires unit_original_size = lba_count * 4096
-    // so it can drop on-disk lba_count and recover it on decode.
-    // The per-LBA seq trailer, the per-PBA birth_lsn (v4), and the
-    // per-PBA base_pba (v5) must fit a u32 delta off the leaf's
-    // bases, so use `byte` as a small u64 for each.
-    let mut x = [byte; crate::paged::format::LEAF_VALUE_SIZE];
-    x[0..8].copy_from_slice(&(byte as u64).to_be_bytes());
-    x[13..17].copy_from_slice(&4096u32.to_be_bytes());
-    x[17..19].copy_from_slice(&1u16.to_be_bytes());
-    x[28..36].copy_from_slice(&(byte as u64).to_be_bytes());
-    x[36..44].copy_from_slice(&(byte as u64).to_be_bytes());
-    L2pValue(x)
+    crate::testing::l2p_value(byte.into())
+}
+
+/// Make `page` a leaf with these mappings.
+fn fill(page: &mut Page, values: &[(usize, L2pValue)]) {
+    let mut mappings = [Mapping::NONE; SLOT_LBAS];
+    for (lba, value) in values {
+        mappings[*lba] = Mapping::parse(value).unwrap();
+    }
+    let mut payload = [0; crate::page::PAGE_PAYLOAD_SIZE];
+    Encoder::default().encode(&mappings, &mut payload).unwrap();
+    leaf_write(page, 1, values.len() as u16, &payload);
 }
 
 #[test]
@@ -29,7 +31,7 @@ fn alloc_leaf_and_index_tagged_correctly() {
     let (_d, ps) = mk_store();
     let mut buf = PageBuf::new(ps);
     let leaf = buf.alloc_leaf(1).unwrap();
-    let idx = buf.alloc_index(1, 2).unwrap();
+    let idx = buf.alloc_index(1, 2, L2pKeys::WHOLE).unwrap();
     assert_eq!(buf.read_level(leaf).unwrap(), 0);
     assert_eq!(buf.read_level(idx).unwrap(), 2);
 }
@@ -79,12 +81,12 @@ fn flush_persists_leaf_content() {
     let mut buf = PageBuf::new(ps.clone());
     let pid = buf.alloc_leaf(1).unwrap();
     let v = v(0x42);
-    leaf_set(buf.modify(pid, 1).unwrap(), 5, &v).unwrap();
+    fill(buf.modify(pid, 1).unwrap(), &[(5, v)]);
     buf.flush().unwrap();
 
     let mut buf2 = PageBuf::new(ps);
     let p = buf2.read(pid).unwrap();
-    assert!(leaf_bit_set(p, 5));
+    assert_eq!(leaf_get(p, 5).unwrap(), Some(v));
 }
 
 #[test]
@@ -93,7 +95,7 @@ fn install_flushed_snapshot_page_detaches_dirty_copy() {
     let mut buf = PageBuf::new(ps.clone());
     let pid = buf.alloc_leaf(1).unwrap();
     let v = v(0x42);
-    leaf_set(buf.modify(pid, 1).unwrap(), 5, &v).unwrap();
+    fill(buf.modify(pid, 1).unwrap(), &[(5, v)]);
 
     let flushed = buf.dirty_snapshot().write().unwrap();
     let mut sealed_pages = Vec::new();
@@ -109,7 +111,7 @@ fn install_flushed_snapshot_page_detaches_dirty_copy() {
     assert!(!buf.contains(pid));
     assert_eq!(buf.dirty_count(), 0);
     let page = buf.read(pid).unwrap();
-    assert!(leaf_bit_set(page, 5));
+    assert_eq!(leaf_get(page, 5).unwrap(), Some(v));
 }
 
 #[test]
@@ -119,10 +121,10 @@ fn install_flushed_snapshot_page_keeps_newer_dirty_copy() {
     let pid = buf.alloc_leaf(1).unwrap();
     let first = v(0x42);
     let second = v(0x24);
-    leaf_set(buf.modify(pid, 1).unwrap(), 5, &first).unwrap();
+    fill(buf.modify(pid, 1).unwrap(), &[(5, first)]);
 
     let snapshot = buf.dirty_snapshot();
-    leaf_set(buf.modify(pid, 2).unwrap(), 6, &second).unwrap();
+    fill(buf.modify(pid, 2).unwrap(), &[(5, first), (6, second)]);
     let flushed = snapshot.write().unwrap();
 
     assert_eq!(
@@ -132,8 +134,8 @@ fn install_flushed_snapshot_page_keeps_newer_dirty_copy() {
     assert!(buf.contains(pid));
     assert_eq!(buf.dirty_count(), 1);
     let page = buf.read(pid).unwrap();
-    assert_eq!(leaf_value_at(page, 5).unwrap(), Some(first));
-    assert_eq!(leaf_value_at(page, 6).unwrap(), Some(second));
+    assert_eq!(leaf_get(page, 5).unwrap(), Some(first));
+    assert_eq!(leaf_get(page, 6).unwrap(), Some(second));
 }
 
 #[test]
@@ -169,9 +171,9 @@ fn page_store_reclaim_requires_cache_invalidation_before_reuse() {
     let mut buf = PageBuf::with_cache(ps.clone(), page_cache.clone());
     let pid = buf.alloc_leaf(1).unwrap();
     let old = v(0x11);
-    leaf_set(buf.modify(pid, 1).unwrap(), 7, &old).unwrap();
+    fill(buf.modify(pid, 1).unwrap(), &[(7, old)]);
     buf.flush().unwrap();
-    assert_eq!(leaf_value_at(buf.read(pid).unwrap(), 7).unwrap(), Some(old));
+    assert_eq!(leaf_get(buf.read(pid).unwrap(), 7).unwrap(), Some(old));
 
     ps.free(pid, 2).unwrap();
     ps.try_reclaim().unwrap();
@@ -181,13 +183,13 @@ fn page_store_reclaim_requires_cache_invalidation_before_reuse() {
     let mut page = Page::zeroed();
     init_leaf(&mut page, 3);
     let new = v(0x22);
-    leaf_set(&mut page, 7, &new).unwrap();
+    fill(&mut page, &[(7, new)]);
     page.seal();
     ps.write_page(reused, &page).unwrap();
 
     let mut stale_buf = PageBuf::with_cache(ps.clone(), page_cache.clone());
     assert_eq!(
-        leaf_value_at(stale_buf.read(reused).unwrap(), 7).unwrap(),
+        leaf_get(stale_buf.read(reused).unwrap(), 7).unwrap(),
         Some(old),
         "PageStore-only reclaim leaves the shared cache stale"
     );
@@ -195,7 +197,7 @@ fn page_store_reclaim_requires_cache_invalidation_before_reuse() {
     page_cache.invalidate(reused);
     let mut fresh_buf = PageBuf::with_cache(ps, page_cache);
     assert_eq!(
-        leaf_value_at(fresh_buf.read(reused).unwrap(), 7).unwrap(),
+        leaf_get(fresh_buf.read(reused).unwrap(), 7).unwrap(),
         Some(new)
     );
 }
@@ -209,7 +211,7 @@ fn alloc_leaf_invalidates_reused_pinned_index_page() {
         PAGE_SIZE as u64,
     ));
     let mut buf = PageBuf::with_cache(ps.clone(), page_cache.clone());
-    let idx = buf.alloc_index(1, 1).unwrap();
+    let idx = buf.alloc_index(1, 1, L2pKeys::WHOLE).unwrap();
     buf.flush().unwrap();
     assert_eq!(buf.read_level(idx).unwrap(), 1);
     assert_eq!(page_cache.pinned_pages(), 1);
@@ -227,7 +229,7 @@ fn alloc_leaf_invalidates_reused_pinned_index_page() {
     );
     assert_eq!(buf.read_level(reused).unwrap(), 0);
     let v = v(0x33);
-    leaf_set(buf.modify(reused, 3).unwrap(), 7, &v).unwrap();
+    fill(buf.modify(reused, 3).unwrap(), &[(7, v)]);
     buf.flush().unwrap();
 
     // A fresh PageBuf reopen reads the leaf straight from disk. (Per-L2P-page
@@ -236,7 +238,7 @@ fn alloc_leaf_invalidates_reused_pinned_index_page() {
     let mut fresh = PageBuf::with_cache(ps, page_cache);
     assert_eq!(fresh.read_level(reused).unwrap(), 0);
     assert_eq!(
-        leaf_value_at(fresh.read(reused).unwrap(), 7).unwrap(),
+        leaf_get(fresh.read(reused).unwrap(), 7).unwrap(),
         Some(v)
     );
 }
@@ -246,7 +248,7 @@ fn checkpoint_install_invalidates_stale_leaf_cache_entry() {
     let (_d, ps) = mk_store();
     let page_cache = Arc::new(PageCache::new(ps.clone(), DEFAULT_PAGE_CACHE_BYTES));
     let mut old = Page::zeroed();
-    init_index(&mut old, 1, 1);
+    init_index(&mut old, 1, 1, L2pKeys::WHOLE);
     old.seal();
     ps.write_page(1, &old).unwrap();
     page_cache.insert(1, Arc::new(old));
@@ -256,7 +258,7 @@ fn checkpoint_install_invalidates_stale_leaf_cache_entry() {
     let leaf = buf.alloc_leaf(2).unwrap();
     assert_eq!(leaf, 1);
     let v = v(0x44);
-    leaf_set(buf.modify(leaf, 2).unwrap(), 9, &v).unwrap();
+    fill(buf.modify(leaf, 2).unwrap(), &[(9, v)]);
 
     let flushed = buf.dirty_snapshot().write().unwrap();
     let mut sealed_pages = Vec::new();
@@ -271,7 +273,7 @@ fn checkpoint_install_invalidates_stale_leaf_cache_entry() {
     let mut fresh = PageBuf::with_cache(buf.page_store.clone(), page_cache);
     assert_eq!(fresh.read_level(leaf).unwrap(), 0);
     assert_eq!(
-        leaf_value_at(fresh.read(leaf).unwrap(), 9).unwrap(),
+        leaf_get(fresh.read(leaf).unwrap(), 9).unwrap(),
         Some(v)
     );
 }
@@ -285,7 +287,7 @@ fn cow_clone_invalidates_reused_pinned_index_page() {
         PAGE_SIZE as u64,
     ));
     let mut buf = PageBuf::with_cache(ps.clone(), page_cache.clone());
-    let stale_idx = buf.alloc_index(1, 1).unwrap();
+    let stale_idx = buf.alloc_index(1, 1, L2pKeys::WHOLE).unwrap();
     let live_leaf = buf.alloc_leaf(1).unwrap();
     buf.flush().unwrap();
     assert_eq!(buf.read_level(stale_idx).unwrap(), 1);
@@ -309,4 +311,29 @@ fn cow_clone_invalidates_reused_pinned_index_page() {
 
     let mut fresh = PageBuf::with_cache(ps, page_cache);
     assert_eq!(fresh.read_level(new_leaf).unwrap(), 0);
+}
+
+/// The checkpoint records the pages of the window as free after a restart. One that went
+/// back to the page store may be part of that very checkpoint by then.
+#[test]
+fn a_page_given_back_leaves_the_batch_window() {
+    let (_d, ps) = mk_store();
+    let mut buf = PageBuf::new(ps.clone());
+    buf.alloc_leaf(1).unwrap();
+    let window = buf.begin_batch_window();
+    let reserved = LOCAL_ALLOC_RUN_PAGES - 1;
+    assert_eq!(window.lock().len(), reserved);
+
+    let pid = buf.alloc_leaf(2).unwrap();
+    assert!(window.lock().contains(&pid));
+    buf.free(pid, 2).unwrap();
+    assert!(!window.lock().contains(&pid));
+
+    // A new batch belongs to it as well.
+    for _ in 0..reserved {
+        buf.alloc_leaf(3).unwrap();
+    }
+    assert_eq!(window.lock().len(), reserved - 1 + LOCAL_ALLOC_RUN_PAGES);
+    buf.release_unused_allocations(4).unwrap();
+    assert_eq!(window.lock().len(), reserved);
 }

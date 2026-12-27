@@ -9,49 +9,6 @@ pub struct WarmupStats {
     pub skipped_budget: bool,
 }
 
-/// Owned range for multi-root scans. Mirrors `db::OwnedRange` (kept
-/// crate-private there) so we can accept it in `range_at` without
-/// reaching into `Db`'s private types.
-#[derive(Clone, Debug)]
-pub(super) struct OwnedRange {
-    start: Bound<u64>,
-    end: Bound<u64>,
-}
-
-impl OwnedRange {
-    pub(super) fn from_bounds<R: RangeBounds<u64>>(range: R) -> Self {
-        Self {
-            start: clone_bound(range.start_bound()),
-            end: clone_bound(range.end_bound()),
-        }
-    }
-}
-
-impl RangeBounds<u64> for OwnedRange {
-    fn start_bound(&self) -> Bound<&u64> {
-        ref_bound(&self.start)
-    }
-    fn end_bound(&self) -> Bound<&u64> {
-        ref_bound(&self.end)
-    }
-}
-
-fn clone_bound(b: Bound<&u64>) -> Bound<u64> {
-    match b {
-        Bound::Included(v) => Bound::Included(*v),
-        Bound::Excluded(v) => Bound::Excluded(*v),
-        Bound::Unbounded => Bound::Unbounded,
-    }
-}
-
-fn ref_bound(b: &Bound<u64>) -> Bound<&u64> {
-    match b {
-        Bound::Included(v) => Bound::Included(v),
-        Bound::Excluded(v) => Bound::Excluded(v),
-        Bound::Unbounded => Bound::Unbounded,
-    }
-}
-
 /// One entry in the delta between two subtrees. Emitted by
 /// [`PagedL2p::diff_subtrees`] and surfaced via `Db::diff`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

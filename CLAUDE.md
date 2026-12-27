@@ -26,10 +26,12 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 | wal | `src/wal/` | Append-only segment 文件 + group commit writer + recovery |
 | page_store | `src/page_store.rs` | 4 KiB page 分配/释放/读/写（Linux O_DIRECT），free list 打开时从 bitmap 读回（device）或重建（file），writeback worker（in-flight pid 保护） |
 | manifest | `src/manifest.rs` + `src/manifest/` | 双缓冲 manifest：volume entries（含 ordinal + drop pending）、shard roots、dedup level heads / shard heads、checkpoint_lsn、WAL tail |
-| paged | `src/paged/` | Paged COW radix tree（用于 L2P）；leaf compact codec、read view、index pin |
-| paged_meta | `src/paged_meta.rs` | 把 paged radix 复用给非-L2P 用途的薄壳（refcount array 复用 page IO + COW；legacy paged_reverse 也走这里） |
+| paged | `src/paged/` | Paged COW radix tree（用于 L2P）；按列编码的 leaf（`leaf.rs`，一页管 128~512 个 LBA）、read view、index pin |
+| places | `src/places.rs` | "一页管多少格"可变的表：页怎么拆、怎么并。L2P leaf 和 refcount 页共用 |
+| shard_keys | `src/shard_keys.rs` | 一个 key 归哪个 shard、在 shard 里排第几（连续编号，没有空洞） |
+| paged_meta | `src/paged_meta.rs` | 旧的串联 meta 页，只剩 cuckoo 的老格式和 paged_reverse 在用 |
 | paged_reverse | `src/paged_reverse/` | legacy dedup_reverse 的 paged-array + overflow 链；当前 onyx 主路径已退役持久 reverse，保留给旧实验/测试直至清理 |
-| refcount | `src/refcount/` | PBA refcount：per-shard paged array + DeltaMap，apply lane 在 commit 边界排干 delta |
+| refcount | `src/refcount/` | PBA refcount：per-shard paged array + DeltaMap，apply lane 在 commit 边界排干 delta。`page.rs` = 页格式（每 64 个计数取够用的位数），`group.rs` = 折叠时重写一组，`array.rs` = 页表 + 发布/回退 |
 | dedup | `src/dedup/` | dedup_index：4 tier（L0 cuckoo filter → L1 hot cache → page cache → on-disk cuckoo）+ apply lanes；`cuckoo.rs` / `index.rs` / `l1_cache.rs` / `sketch.rs`（L0 早期是 ref-counted fp set，已换成 16-bit cuckoo filter，饱和后 lossless 降级） |
 | dedup_types | `src/dedup_types.rs` | `Hash8`（xxh3_64，8 字节）/ `DedupValue`（27 字节，cuckoo 槽位 32 字节零 padding）/ 大小常量。短哈希 schema：pair 碰撞率 ~1.5e-8，需要 client（onyx）做字节验证；旧的 32-byte SHA-256 布局已退役 |
 | apply_gate | `src/apply_gate.rs` | commit apply 与 flush / snapshot 之间的 RwLock；commit 持 read，flush / snapshot / drop 持 write |
@@ -65,6 +67,8 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   按 footprint 排进 L2P / refcount lane，各 shard 在自己的 lane 上算出要释放的映射。快照的 `released_below`
   在 `complete_retained_dispatch` **之前**写进 `snap_info_cache`，之后的 commit 才不会漏减引用；写 manifest 要先放掉
   `apply_gate`（sync cycle 持 `manifest_state` 等读者），但在放 BFG guard 之前。树模式仍走 `lifecycle_step`（写门）。
+  **只有自己放掉的映射太多时才强制检查点**（`Db::gave_up`，同一个 BFG 里超过 `MAX_UNPUBLISHED` = 100 万条）。以前看的是
+  整个卷的 L2P 缓冲，忙的卷上每次 TRIM 都触发一次完整检查点，日志空间要晚几秒才放（2026-12-27 修）。
 - **带快照的卷也走 lane**：`apply_l2p_bucket_buffer` 用 `shard_snapshot_pins` 判断快照是否还持有新旧映射；只有树模式、
   非权威 refcount 和 replay 才退回串行。
 - **dedup_index 写路径 = BFG 分槽 staging + checkpoint 排空**（`dedup/staging.rs`、
@@ -83,11 +87,16 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 
 ### 分片
 
-- L2P 按 compact leaf 路由；refcount 路由由 manifest 版本持久化：v25 使用 legacy
-  `hash(PBA)`，v26 使用 `hash(PBA / 336)`，让一个 refcount array page 只归一个 shard。
-  分片数写死在 `Config::shards_per_partition`（默认 16），落在 manifest 里。打开 v25
-  后必须继续按 v25 路由并写回 v25，禁止无迁移静默升级。v26 的除数 336 是持久化
-  语义常量；未来改变 array page 格式必须升 manifest 路由版本并明确迁移策略。
+- L2P 和 refcount 都用 `ShardKeys`（`src/shard_keys.rs`）分片：连续的一组 key（L2P 512 个 LBA、refcount 16384 个块）
+  归同一个 shard，每 `shards` 组里每个 shard 恰好一组（次序打散），所以 shard 内部的编号是连续的，没有空洞，索引页和
+  页表都是满的。以前按哈希分，索引页平均只用了 15/256。分片数写死在 `Config::shards_per_partition`（默认 16）。
+- **一页管多大范围是可变的**（2026-12-27 起，`src/places.rs`）：L2P leaf 128/256/512 个 LBA，refcount 页
+  512~16384 个块，放不下就对半拆，要整体重写时才并回去。**页在用期间管的范围不变**（读旧版本的人靠这个），拆/并一律
+  写新 pid。refcount 页里 2~3 位一个计数（实测），以前是 12 字节。
+- **格式不迁移**：manifest 的 `OFF_LEAF_FORMAT`（= `paged::leaf::VERSION`）和每个 refcount shard 根页里的
+  版本 + shard 号对不上就拒绝打开，要重建 pool。改编码或分组方式必须升对应的版本号。
+- leaf 放不下的映射（单元超过 255 块、压缩后 ≥ 1 MiB 等，见 `leaf::Mapping::parse`）在 **commit 入口**就拒绝
+  （`check_values`）：到检查点才发现会把整个库停掉。onyx 那边 `OnyxConfig::validate` 限制单元大小。
 - dedup: `Config::dedup_shards`（默认 8）。**当前最优值**——见
   [memory: phase4_dedup_shards_results](dev:phase4)。`MAX_DEDUP_SHARDS = 64`。N=4
   是不稳定平衡点，不要默认。manifest v8 持久化 `dedup_shards` + per-shard heads。
@@ -107,7 +116,9 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   leaf-pin 当作既定优化路线：除非 metrics 显示 leaf miss / leaf read latency 已经成为
   主瓶颈，否则 leaf-pin 的生命周期复杂度通常大于收益。
 - dedup_index 多了一个 `cfg.dedup_l1_cache_entries` 控制 L1 hot LRU；`cfg.dedup_cuckoo_buckets`
-  按 unique-4K 工作集 sizing（每 bucket 4 slot，目标 load factor 0.5–0.7）。**桶数偏小
+  按 unique-4K 工作集 sizing（每 bucket 4 slot，目标 load factor 0.5–0.7）。存到 85 % 就不再收新条目
+  （`DedupIndex::has_room`）：再满下去每次插入都要连环挪页，检查点从 8 s 变成 46 s，放不下的条目还会让它指向的块永远
+  收不回来。条目数盘上不存，**打开时重建 L0 过滤器顺便数出来**；2026-12-27 之前重启后从 0 数起，这个限制等于没有。**桶数偏小
   会触发 `MAX_CUCKOO_CHAIN`**，writer 进 packed-slot retry，污染读 p99。
 
 ### WAL / recovery
@@ -122,6 +133,8 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   heir 的合并 dead list 和要释放的页（parked，已计入同一个 manifest 的 free bitmap）一起生效，
   没有大小上限，replay 无事可做。规划只持 `lifecycle_op_lock`，发布段持 `drop_gate.write()`，
   见 `src/db/drop.rs` 模块文档。
+- **扫描"L2P 还引用哪些块"要把删到一半的快照已经放掉的部分去掉**（`read_view.rs::leaf_parents(from)`，精确到 leaf 里的
+  位置）。只按索引页的粒度跳过会多算：一页索引现在管 52 万个 LBA，多算的块要到下次重启才收得回来。
 - **日志记录由 `for_each_chunk` / `lifecycle_step`（`src/db/chunked.rs`）限长**：先 append 后 reserve
   LSN；一条记录的效果必须全部 stage 进调用方所在的 BFG。
 
@@ -134,8 +147,7 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 - **没有任何 manifest 可达页被原地改写**（WAL-free 下这是崩溃一致性的唯一来源）：L2P 树、
   refcount 数据页 + 页表、v27 segment dir、cuckoo 数据页 + 页表全部 COW 到新 pid，根随
   manifest 发布，旧 pid 发布后才释放。refcount / cuckoo 的 `page_idx -> pid` 表是
-  `page_map.rs` 的 COW 基数树（root → node → data），每次只重写改动路径；老库的
-  'chained meta pages'（commit `38a19ca`）只在 open 时读一次，首个 checkpoint 迁成 page map。
+  `page_map.rs` 的 COW 基数树（root → node → data），每次只重写改动路径。
   崩溃矩阵测试：`tests/crash_consistency_matrix.rs`（每个 sync-cycle 故障点 × 重开后
   `Db::audit_refcounts` 必须干净）。
 - **持久 free-list bitmap（device 后端）= free ∪ deferred_free ∪ 本次 commit 不再引用、发布后才
@@ -166,7 +178,7 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   错误路径**不得释放**它引用的任何页（dedup guard `publishing()`、dead/live-list 段、L2P 保护），只恢复
   内存记录并 poison。只有 slot 写之前的错误才能按"未发布"回滚。
 - **condense 是 COW 的**（一次可重写整张 rc 表）：`flush` 按 device 余量准入 condense
-  （`(capacity − high_water + free − capacity/32) / 2`，按 `allocated_data_pages` 计价），超出的 shard 改
+  （`(capacity − high_water + free − capacity/32) / 2`，按 `condense_page_estimate` 计价），超出的 shard 改
   append segment，计数 `flush_rc_condense_deferred_headroom`。
 
 ### Snapshot 范围
@@ -176,6 +188,8 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 - **`rc_authoritative_reclaim` 下的计数规则**：`rc(pba)` = 指向它的不同
   `(volume, lba, value)` 个数（卷当前映射 ∪ 该卷各 snapshot，同一映射只算一次）+ dedup_index 条目数。
   clone 继承来的映射（与源 snapshot 在该 LBA 的 value 相同）算在源 snapshot 头上，clone 不重复计。
+  **比较两条映射一律用 `L2pValue::is_same_mapping`，不能用 `==`**：leaf 里 seq 相差超过 2^32 时旧的会被抬高
+  （9 万写/秒约 13 小时就到），卷和 snapshot 里的同一条映射 seq 就不一样了，用 `==` 会把还在用的块放掉（2026-12-27 修）。
   源 snapshot 按 id 认（`VolumeEntry::source_snapshot`），不能用 `created_lsn`：中间没有 commit 的两个 snapshot 这个值相同。
   因此覆盖 / 删除时必须先问 `any_snap_pins`（自己的 snapshot + clone 的源 snapshot，`SnapInfo::of_volume`）；
   有 pin 的卷整批走 serial apply（`batch_requires_serial_apply`），lane 路径不做这个判断。

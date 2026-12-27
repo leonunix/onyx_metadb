@@ -93,9 +93,9 @@ impl Db {
         let rcs = Counts::new(end);
         pending_rc.iter().for_each(|(&pba, &rc)| rcs.add(pba, rc));
         for shard in self.refcount_shards.iter() {
-            shard.rc.for_each_live_parallel(AUDIT_THREADS, |pba, entry| {
+            shard.rc.for_each_live_parallel(AUDIT_THREADS, |pba, rc| {
                 if pending_rc.is_empty() || !pending_rc.contains_key(&pba) {
-                    rcs.add(pba, entry.rc);
+                    rcs.add(pba, rc);
                 }
             })?;
         }
@@ -120,7 +120,7 @@ impl Db {
             let (view, _active_read) = super::l2p::acquire_l2p_read_view(shard);
             let parents = view.leaf_parents(0)?;
             crate::par::for_each_index(AUDIT_THREADS, parents.len(), |i| {
-                view.visit_leaf_parent(parents[i], |_| true, |leaf| {
+                view.visit_leaf_parent(&parents[i], |_| true, |leaf, _| {
                     crate::paged::format::leaf_for_each(leaf, |value| {
                         claimed(&value).into_iter().for_each(|pba| claims.add(pba, 1));
                         Ok(())

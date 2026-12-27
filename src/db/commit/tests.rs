@@ -260,12 +260,12 @@ fn dedup_put_commit_has_precise_rc_footprint() {
     let db = Db::create(dir.path()).unwrap();
     let num_rc = db.refcount_shards.len();
     let old_pba: Pba = 0x100;
-    let new_pba: Pba = 0x200;
     let sid_old = super::lanes::rc_shard_of_pba(old_pba, num_rc);
+    let new_pba: Pba = (1..)
+        .map(|group| group * crate::refcount::GROUP_PBAS as Pba)
+        .find(|&pba| super::lanes::rc_shard_of_pba(pba, num_rc) != sid_old)
+        .unwrap();
     let sid_new = super::lanes::rc_shard_of_pba(new_pba, num_rc);
-    // Guard against the test accidentally picking colliding PBAs — if
-    // shard count changes the test would lose its precision check.
-    assert_ne!(sid_old, sid_new, "test setup picked colliding rc shards");
 
     let ops = [WalOp::DedupPut {
         hash: hash_for(42),
@@ -449,13 +449,13 @@ fn two_disjoint_l2p_remap_range_commits_do_not_conflict() {
         .get(&BOOTSTRAP_VOLUME_ORD)
         .expect("bootstrap volume present");
 
-    // Find two LBAs that map to different L2P shards. LEAF_SHIFT=7
-    // groups 128 consecutive LBAs in one shard, so step by 128.
+    // Find two LBAs that map to different L2P shards, which get 512
+    // consecutive LBAs at a time.
     let mut sid_a = 0usize;
     let mut start_a = 0u64;
     let mut start_b = 0u64;
     let mut sid_b = sid_a;
-    'outer: for candidate in (0u64..2048u64).step_by(128) {
+    'outer: for candidate in (0u64..8192).step_by(512) {
         let sid = shard_for_key_l2p(&volume.shards, candidate);
         if sid_a == 0 && start_a == 0 {
             sid_a = sid;
@@ -474,7 +474,7 @@ fn two_disjoint_l2p_remap_range_commits_do_not_conflict() {
     );
 
     let make_range = |start_lba: u64| -> WalOp {
-        // One 32-LBA range inside a single 128-LBA leaf → one shard.
+        // One 32-LBA range of a single group → one shard.
         let values: Box<[L2pValue]> = (0..32u64)
             .map(|i| l2p_value_with_pba(start_lba + i))
             .collect();

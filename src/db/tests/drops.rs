@@ -22,7 +22,7 @@ use crate::page::{Page, PageType};
 use crate::page_store::{IoLaneClass, MemDevice, PageDevice};
 use crate::testing::faults::FaultAction;
 
-const LEAF: Lba = crate::paged::format::LEAF_ENTRY_COUNT as Lba;
+const LEAF: Lba = crate::paged::format::GROUP_LBAS as Lba;
 /// Above every block mapped in here.
 const BLOCKS: Pba = 100_000;
 

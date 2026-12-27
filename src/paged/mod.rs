@@ -8,10 +8,10 @@
 pub mod cache;
 pub mod format;
 pub mod invariants;
-pub mod leaf_compact;
+pub mod leaf;
 pub mod read_view;
 pub mod tree;
 
-pub use format::{INDEX_FANOUT, L2pValue, LEAF_ENTRY_COUNT, LEAF_VALUE_SIZE, MAX_INDEX_LEVEL};
+pub use format::{INDEX_FANOUT, L2pValue, L2pKeys, LEAF_VALUE_SIZE, MAX_INDEX_LEVEL};
 pub use read_view::{ReadOverlay, ReadView};
 pub use tree::{DiffEntry, PagedL2p, PagedRangeIter};

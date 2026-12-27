@@ -1326,7 +1326,7 @@ fn rc_condenses_of_the_shards_are_spread_over_the_interval() {
     assert_eq!(db.refcount_shards.len() as u64, SHARDS);
 
     // Every LBA has a refcount page of its own, so that every round reaches all shards.
-    let page = crate::refcount::ENTRIES_PER_PAGE as u64;
+    let page = crate::refcount::GROUP_PBAS as u64;
     let pba = |round: u64, lba: u64| 1 + lba * page + round;
     let mut per_cycle = Vec::new();
     let mut before = 0;
@@ -1653,7 +1653,7 @@ fn rc_authoritative_checkpoint_then_reopen_preserves_rc() {
 #[test]
 fn rc_condense_is_postponed_when_device_headroom_cannot_cover_it() {
     const SPREAD: u64 = 1500;
-    let per_page = crate::refcount::ENTRIES_PER_PAGE as u64;
+    let per_page = crate::refcount::GROUP_PBAS as u64;
     let dir = TempDir::new().unwrap();
     let page_device = Arc::new(crate::page_store::MemDevice::new(2_800));
     let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));
@@ -1705,7 +1705,7 @@ fn rc_condense_is_postponed_when_device_headroom_cannot_cover_it() {
 /// on schedule and is never postponed.
 #[test]
 fn rc_condense_of_a_sparse_table_is_not_postponed_with_ample_headroom() {
-    let stride = crate::refcount::ENTRIES_PER_PAGE as u64 * 1_000;
+    let stride = crate::refcount::SLOT_PBAS as u64 * 1_000;
     let dir = TempDir::new().unwrap();
     let page_device = Arc::new(crate::page_store::MemDevice::new(16_384));
     let journal_device = Arc::new(crate::lifecycle_log::MemJournalDevice::new(512));

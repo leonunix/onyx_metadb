@@ -6,7 +6,7 @@ use crate::error::{MetaDbError, Result};
 use crate::page::PageType;
 use crate::page_store::PageStore;
 use crate::paged::format::{
-    INDEX_FANOUT, LEAF_ENTRY_COUNT, index_child_at, leaf_bit_set, leaf_entry_count, page_level,
+    expect_leaf_at, index_children, leaf_entry_count, leaf_for_each, page_level,
 };
 use crate::types::{NULL_PAGE, PageId};
 
@@ -46,13 +46,14 @@ fn check_subtree(
                     "paged leaf {pid} reached at nonzero level {expected_level}",
                 )));
             }
-            let bitmap_count = (0..LEAF_ENTRY_COUNT)
-                .filter(|slot| leaf_bit_set(&page, *slot))
-                .count();
-            if bitmap_count != leaf_entry_count(&page) as usize {
+            let mut mapped = 0;
+            leaf_for_each(&page, |_| {
+                mapped += 1;
+                Ok(())
+            })?;
+            if mapped != leaf_entry_count(&page) || mapped == 0 {
                 return Err(MetaDbError::Corruption(format!(
-                    "paged leaf {pid} bitmap count {} disagrees with header {}",
-                    bitmap_count,
+                    "paged leaf {pid} maps {mapped} LBAs, its header says {}",
                     leaf_entry_count(&page),
                 )));
             }
@@ -64,12 +65,11 @@ fn check_subtree(
                 )));
             }
             let mut non_null = 0usize;
-            for slot in 0..INDEX_FANOUT {
-                let child = index_child_at(&page, slot);
-                if child == NULL_PAGE {
-                    continue;
+            for (slots, child) in index_children(&page) {
+                non_null += slots.len();
+                if level == 1 {
+                    expect_leaf_at(&page_store.read_page(child)?, child, &slots)?;
                 }
-                non_null += 1;
                 check_subtree(page_store, child, expected_level - 1, seen)?;
             }
             if non_null != page.key_count() as usize {

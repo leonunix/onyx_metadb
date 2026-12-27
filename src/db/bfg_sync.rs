@@ -41,81 +41,52 @@ use parking_lot::{Condvar, Mutex};
 use crate::bfg::BfgStateMachine;
 use crate::error::Result;
 use crate::metrics::MetaMetrics;
+use crate::paged::format::GROUP_SHIFT;
 use crate::types::Bfg;
 
-/// One leaf's worth of fold work, prepared off-lock by
-/// [`build_drain_plan`]. Inserts are pre-sorted by lba and all share
-/// the same leaf, so [`apply_drain_ops`] can hand them straight to
-/// `insert_leaf_run_at_lsn_deferred_finish` (one CoW per leaf).
-pub(crate) struct LeafDrainOp {
-    inserts: Vec<(u64, crate::paged::L2pValue)>,
-    inserts_max_lsn: crate::types::Lsn,
-    tombstones: Vec<(u64, crate::types::Lsn)>,
+/// Fold work for one group of LBAs (see [`GROUP_SHIFT`]), prepared off-lock by
+/// [`build_drain_plan`]: what [`apply_drain_ops`] hands to
+/// `apply_group_deferred_finish`, which writes each leaf once.
+pub(crate) struct GroupDrainOp {
+    /// Ascending; `None` is a tombstone.
+    entries: Vec<(u64, Option<crate::paged::L2pValue>)>,
+    /// The highest of the entries, so that a replay of any of them is
+    /// suppressed by `page.generation >= lsn`.
+    lsn: crate::types::Lsn,
 }
 
-impl LeafDrainOp {
+impl GroupDrainOp {
     pub(crate) fn entry_count(&self) -> usize {
-        self.inserts.len() + self.tombstones.len()
+        self.entries.len()
     }
 }
 
-/// Group `draining` by leaf and sort, producing the fold plan in
-/// leaf-idx order (determinism / page locality). Pure CPU on the
-/// caller's snapshot — callers fold under `tree.write()`, so doing the
-/// grouping (and freeing its transient maps) here keeps that
-/// allocation churn outside the lock hold.
+/// The fold plan of `draining`, in LBA order. Pure CPU on the caller's
+/// snapshot — callers fold under `tree.write()`, so doing the grouping here
+/// keeps that allocation churn outside the lock hold.
 pub(crate) fn build_drain_plan(
     draining: &HashMap<u64, super::l2p_buffer::BufferEntry>,
-) -> Vec<LeafDrainOp> {
-    use crate::paged::format::LEAF_SHIFT;
-    if draining.is_empty() {
-        return Vec::new();
-    }
-    // (leaf_idx) -> (insert run, tombstone list)
-    let mut by_leaf: HashMap<
-        u64,
-        (
-            Vec<(u64, crate::paged::L2pValue, crate::types::Lsn)>,
-            Vec<(u64, crate::types::Lsn)>,
-        ),
-    > = HashMap::with_capacity(draining.len() / 32 + 1);
-    for (lba, entry) in draining {
-        let leaf_idx = *lba >> LEAF_SHIFT;
-        let bucket = by_leaf.entry(leaf_idx).or_default();
-        if entry.tombstone {
-            bucket.1.push((*lba, entry.lsn));
-        } else {
-            bucket.0.push((*lba, entry.value, entry.lsn));
-        }
-    }
-    let mut leaf_indices: Vec<u64> = by_leaf.keys().copied().collect();
-    leaf_indices.sort_unstable();
-    let mut plan = Vec::with_capacity(leaf_indices.len());
-    for leaf_idx in leaf_indices {
-        let (mut inserts, tombstones) = by_leaf.remove(&leaf_idx).expect("leaf present");
-        inserts.sort_unstable_by_key(|(lba, _, _)| *lba);
-        // All inserts in this group share `leaf_idx`. Use max LSN of the
-        // group as the run's stamp so any prior-LSN replay of these
-        // entries is correctly suppressed by `page.generation >= lsn`.
-        let inserts_max_lsn = inserts.iter().map(|(_, _, l)| *l).max().unwrap_or(0);
-        plan.push(LeafDrainOp {
-            inserts: inserts.iter().map(|(lba, v, _)| (*lba, *v)).collect(),
-            inserts_max_lsn,
-            tombstones,
-        });
-    }
-    plan
+) -> Vec<GroupDrainOp> {
+    let mut entries: Vec<_> = draining.iter().collect();
+    entries.sort_unstable_by_key(|&(&lba, _)| lba);
+    entries
+        .chunk_by(|a, b| a.0 >> GROUP_SHIFT == b.0 >> GROUP_SHIFT)
+        .map(|group| GroupDrainOp {
+            entries: group
+                .iter()
+                .map(|&(&lba, entry)| (lba, (!entry.tombstone).then_some(entry.value)))
+                .collect(),
+            lsn: group.iter().map(|(_, entry)| entry.lsn).max().unwrap_or(0),
+        })
+        .collect()
 }
 
 /// Apply a (sub)slice of a [`build_drain_plan`] plan into `tree`.
-/// Tombstones go through `delete_at_lsn_deferred_finish` individually
-/// because no leaf-run delete API exists today; deletes are rare on
-/// the L2P hot path so this is acceptable. Finalises deferred RC
-/// deltas in `finish_batch_apply` at the end, so every chunk leaves
-/// the tree + read overlay in a consistent state.
+/// Ends with `finish_batch_apply`, so every chunk leaves the tree + read
+/// overlay in a consistent state.
 pub(crate) fn apply_drain_ops(
     tree: &mut crate::paged::PagedL2p,
-    ops: &[LeafDrainOp],
+    ops: &[GroupDrainOp],
     bfg: Bfg,
     snapshot_wms: Vec<crate::types::Lsn>,
     clone_cow_pinners: Vec<crate::types::Lsn>,
@@ -133,21 +104,13 @@ pub(crate) fn apply_drain_ops(
     // dead-list drain must classify by the clone's own snapshots only.
     tree.set_clone_cow_pinners(clone_cow_pinners);
     for op in ops {
-        if !op.inserts.is_empty() {
-            tree.insert_leaf_run_at_lsn_deferred_finish(&op.inserts, op.inserts_max_lsn)?;
-        }
-        for &(lba, lsn) in &op.tombstones {
-            tree.delete_at_lsn_deferred_finish(lba, lsn)?;
-        }
+        tree.apply_group_deferred_finish(&op.entries, op.lsn)?;
     }
     tree.finish_batch_apply()?;
     Ok(())
 }
 
-/// Apply every `draining` entry into `tree` in one shot. Groups by
-/// leaf so that inserts touching the same leaf share one CoW (matches
-/// the laned bucket's `insert_leaf_run_at_lsn_deferred_finish`
-/// optimisation).
+/// Apply every `draining` entry into `tree` in one shot.
 ///
 /// Used by the "merge every slot" inline drain
 /// (`force_compact_l2p_buffers`), whose callers run quiesced (no

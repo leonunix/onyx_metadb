@@ -20,7 +20,27 @@ const GATE_BUDGET: Duration = Duration::from_millis(400);
 /// to a quarter of the writes and stopped them for seconds at a time. With this
 /// many they are as fast as without the deletion, and an idle pool deletes just
 /// as fast.
-pub(super) const MAX_UNPUBLISHED: usize = 1 << 20;
+const MAX_UNPUBLISHED: usize = 1 << 20;
+
+/// Mappings given up in the BFG that is open.
+///
+/// What else is in the L2P buffer does not count. It once did, and on a busy volume
+/// every TRIM then forced a checkpoint: with a write buffer that is full all the time,
+/// its space came back only after two of them instead of one.
+#[derive(Default)]
+pub(crate) struct GivenUp(Mutex<(crate::types::Bfg, usize)>);
+
+impl GivenUp {
+    /// Count more of them. True: the steps have to wait for a checkpoint.
+    fn add(&self, open: crate::types::Bfg, mappings: usize) -> bool {
+        let mut given_up = self.0.lock();
+        if given_up.0 != open {
+            *given_up = (open, 0);
+        }
+        given_up.1 += mappings;
+        given_up.1 > MAX_UNPUBLISHED
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ChunksDone {
@@ -60,6 +80,14 @@ fn next_chunk_lbas(chunk_lbas: u64, budget_used: f64) -> u64 {
 }
 
 impl Db {
+    /// A step gave up `mappings`. It must hold no gate.
+    pub(super) fn gave_up(&self, mappings: usize) -> Result<()> {
+        if self.given_up.add(self.bfg.open_bfg(), mappings) {
+            self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
+        }
+        Ok(())
+    }
+
     /// Run a lifecycle op, which must hold no gate on return, and once more
     /// after a checkpoint if the journal was full of records no manifest
     /// covers yet. Such an op has written nothing.

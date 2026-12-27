@@ -101,7 +101,6 @@ impl Db {
         bfg: crate::types::Bfg,
         ops: &[WalOp],
         refcount_shards: &[Arc<crate::refcount::RcShard>],
-        refcount_routing: crate::refcount::RefcountRouting,
         metrics: &MetaMetrics,
         // rc-authoritative: when true, every applied L2P-value install
         // (Put/Remap/RemapRange) pushes a +1 `RcApplyAction` for its new
@@ -136,7 +135,6 @@ impl Db {
                 bfg,
                 ops,
                 refcount_shards,
-                refcount_routing,
                 metrics,
                 rc_authoritative,
                 snap_pins.as_ref(),
@@ -262,28 +260,26 @@ impl Db {
                 }
             }
 
-            // Group batch_lbas by leaf_idx. Map preserves identity by
-            // index into `batch_lbas` so per-leaf processing can recover
+            // Group batch_lbas the way the tree takes them. Map preserves identity by
+            // index into `batch_lbas` so per-group processing can recover
             // (op_idx, range_offset, etc).
-            let mut leaf_groups: std::collections::HashMap<u64, Vec<usize>> =
+            let mut groups: std::collections::HashMap<u64, Vec<usize>> =
                 std::collections::HashMap::new();
             for (i, b) in batch_lbas.iter().enumerate() {
-                let leaf_idx = b.lba >> crate::paged::format::LEAF_SHIFT;
-                leaf_groups.entry(leaf_idx).or_default().push(i);
+                let group = b.lba >> crate::paged::format::GROUP_SHIFT;
+                groups.entry(group).or_default().push(i);
             }
-            // Sort by leaf_idx for deterministic ordering (tests, replay).
-            let mut leaf_order: Vec<u64> = leaf_groups.keys().copied().collect();
-            leaf_order.sort_unstable();
+            // Sort for deterministic ordering (tests, replay).
+            let mut order: Vec<u64> = groups.keys().copied().collect();
+            order.sort_unstable();
 
-            for leaf_idx in leaf_order {
-                let group = leaf_groups
-                    .remove(&leaf_idx)
-                    .expect("leaf_idx came from leaf_groups keys");
-                let mut entries: Vec<(u64, L2pValue)> = Vec::with_capacity(group.len());
+            for group in order {
+                let group = groups.remove(&group).expect("order came from the keys of groups");
+                let mut entries: Vec<(u64, Option<L2pValue>)> = Vec::with_capacity(group.len());
                 let mut accepted_batch_idx: Vec<usize> = Vec::with_capacity(group.len());
                 for batch_i in &group {
                     let b = &batch_lbas[*batch_i];
-                    let cur = tree.get_read_only(b.lba)?;
+                    let cur = tree.get(b.lba)?;
                     if super::apply::seq_guard_rejects(b.value.seq(), cur.as_ref()) {
                         match b.range_offset {
                             Some(off) => {
@@ -307,24 +303,20 @@ impl Db {
                         }
                         continue;
                     }
-                    entries.push((b.lba, b.value));
+                    entries.push((b.lba, Some(b.value)));
                     accepted_batch_idx.push(*batch_i);
                 }
                 if entries.is_empty() {
                     continue;
                 }
-                let prev_values = tree.insert_leaf_run_at_lsn_deferred_finish(&entries, lsn)?;
-                for ((batch_i, (_lba, new_value)), prev) in accepted_batch_idx
-                    .into_iter()
-                    .zip(entries.into_iter())
-                    .zip(prev_values.into_iter())
-                {
+                let prev_values = tree.apply_group_deferred_finish(&entries, lsn)?;
+                for (batch_i, prev) in accepted_batch_idx.into_iter().zip(prev_values) {
                     let b = &batch_lbas[batch_i];
                     if rc_authoritative {
                         push_rc_install(
                             &mut rc_actions,
                             b.op_idx,
-                            Counted::unpinned(new_value),
+                            Counted::unpinned(b.value),
                             prev.map(Counted::unpinned),
                             b.range_offset.is_some(),
                             true,
@@ -383,13 +375,13 @@ impl Db {
                 };
                 let outcome = match &ops[idx] {
                     WalOp::L2pPut { lba, value, .. } => {
-                        let cur = tree.get_read_only(*lba)?;
+                        let cur = tree.get(*lba)?;
                         if super::apply::seq_guard_rejects(value.seq(), cur.as_ref()) {
                             l2p_put_count += 1;
                             outcomes.push((idx, ApplyOutcome::L2pPrev(cur)));
                             continue;
                         }
-                        let prev = tree.insert_at_lsn_deferred_finish(*lba, *value, lsn)?;
+                        let prev = tree.apply_one_deferred_finish(*lba, Some(*value), lsn)?;
                         if rc_authoritative {
                             push_rc_install(
                                 &mut rc_actions,
@@ -406,7 +398,7 @@ impl Db {
                         ApplyOutcome::L2pPrev(prev)
                     }
                     WalOp::L2pDelete { lba, .. } => {
-                        let prev = tree.delete_at_lsn_deferred_finish(*lba, lsn)?;
+                        let prev = tree.apply_one_deferred_finish(*lba, None, lsn)?;
                         // rc-authoritative: decref the deleted reference's PBA
                         // inline (paired with the increfs at install).                         // (flag off): no rc movement; the deleted PBA's reclaim
                         // rode the now-removed reverify scan.
@@ -433,7 +425,7 @@ impl Db {
                         // their own shard's lock and never touch L2P, so
                         // there is no L2P↔RC cycle.
                         if let Some((gp, min_rc)) = guard {
-                            let gp_sid = refcount_routing.shard_for_pba(*gp, refcount_shards.len());
+                            let gp_sid = super::rc_shard_of_pba(*gp, refcount_shards.len());
                             let cur = refcount_shards[gp_sid].get(*gp)?;
                             if cur < *min_rc {
                                 l2p_remap_count += 1;
@@ -448,7 +440,7 @@ impl Db {
                                 continue;
                             }
                         }
-                        let cur = tree.get_read_only(*lba)?;
+                        let cur = tree.get(*lba)?;
                         if super::apply::seq_guard_rejects(new_value.seq(), cur.as_ref()) {
                             l2p_remap_count += 1;
                             outcomes.push((
@@ -461,7 +453,7 @@ impl Db {
                             ));
                             continue;
                         }
-                        let prev = tree.insert_at_lsn_deferred_finish(*lba, *new_value, lsn)?;
+                        let prev = tree.apply_one_deferred_finish(*lba, Some(*new_value), lsn)?;
                         // rc-authoritative: incref(new) + decref(old), paired
                         // (guarded dedup-hit included — its L2P-pointer edge is
                         // independent of the DedupPut membership edge).
@@ -611,7 +603,6 @@ impl Db {
         bfg: crate::types::Bfg,
         ops: &[WalOp],
         refcount_shards: &[Arc<crate::refcount::RcShard>],
-        refcount_routing: crate::refcount::RefcountRouting,
         metrics: &MetaMetrics,
         // See `apply_l2p_bucket`: rc-authoritative emits +1 per applied install.
         rc_authoritative: bool,
@@ -785,7 +776,7 @@ impl Db {
                     guard: Some((pba, min_rc)),
                 } = op.kind
                 {
-                    let rc_sid = refcount_routing.shard_for_pba(pba, refcount_shards.len());
+                    let rc_sid = super::rc_shard_of_pba(pba, refcount_shards.len());
                     guard_buckets[rc_sid]
                         .entry(pba)
                         .or_default()

@@ -1,87 +1,67 @@
 //! Paged L2P page formats: leaf (level 0) + index (level 1..=4).
 //!
-//! Onyx's L2P maps u64 LBA → 28 B value. Keys are dense non-negative
-//! integers with no lexicographic surprises, so we can skip the key-
-//! storage and key-comparison overhead of a B+tree and use the LBA
-//! itself as an array index through a 5-level radix tree:
+//! Onyx's L2P maps u64 LBA → [`L2pValue`]. Keys are dense, so the LBA itself is
+//! the path through a radix tree: no key is stored or compared.
 //!
 //! ```text
-//! lba  ──┬──► bit_in_leaf = lba & 0x7F      (128 entries per leaf)
-//!        └──► leaf_idx    = lba >> 7
-//!
-//! leaf_idx ──┬──► slot_in_level_0 = leaf_idx        & 0xFF
-//!            ├──► slot_in_level_1 = (leaf_idx >> 8) & 0xFF
-//!            ├──► slot_in_level_2 = (leaf_idx >> 16) & 0xFF
-//!            ├──► slot_in_level_3 = (leaf_idx >> 24) & 0xFF
-//!            └──► slot_in_level_4 = (leaf_idx >> 32) & 0xFF
+//! local LBA ──► slot at level 1 = (lba >>  7) & 0xFF      (128 LBAs per slot)
+//!               slot at level 2 = (lba >> 15) & 0xFF
+//!               slot at level 3 = (lba >> 23) & 0xFF
+//!               slot at level 4 = (lba >> 31) & 0xFF
 //! ```
 //!
-//! An index page at level `L` has 256 child pointers, each pointing to
-//! another index at level `L-1` (or, for `L=1`, to a leaf). The root is
-//! an index page (or a leaf, if the tree only has one leaf's worth of
-//! data); its level lives in [`type_header_level`].
+//! The tree of one shard is indexed by the shard's own dense numbering of its
+//! LBAs ("local" keys, [`L2pKeys`]), so its index pages fill up.
 //!
-//! # Leaf page layout (4 KiB) — Onyx-aware compact format
+//! # Leaf page
 //!
-//! Onyx's packer puts consecutive LBAs into the same compression unit,
-//! so 8 of the 9 fields in `BlockmapValue` (everything except
-//! `offset_in_unit`) repeat across all LBAs in a unit. We exploit that
-//! by storing each unit's shared bytes once and a 3 B per-slot record
-//! that names the unit and the per-slot offset. See
-//! [`crate::paged::leaf_compact`] for the full scheme and rationale.
+//! A leaf covers 1, 2 or 4 neighbouring slots of its parent (128, 256 or 512
+//! LBAs), aligned to its size, and all of them point to it. Both are fixed for
+//! as long as the page is in the tree: a page id never comes to stand for other
+//! LBAs. The contents are described in [`crate::paged::leaf`].
 //!
 //! ```text
-//!   [  0.. 64]  shared page header (64 B; type = PagedLeaf)
+//!   [  0.. 64]  shared page header (type = PagedLeaf)
 //!                 - type_header[0]   level = 0
-//!                 - key_count        number of set bits in bitmap
-//!   [ 64.. 80]  presence bitmap: 128 bits, LE within each byte
-//!                 bit `i` set ↔ slot `i` is populated
-//!   [ 80.. 81]  unit_count        u8 (live entries in unit dict)
-//!   [ 81.. 82]  format_version    u8 (= COMPACT_VERSION)
-//!   [ 82..466]  entries           128 × 3 B (slot-indexed dense array)
-//!                 entry @ slot s lives at payload offset 18 + s*3
-//!                   [0..1] unit_idx        u8
-//!                   [1..3] offset_in_unit  u16 BE
-//!                 unset slots are zero (caller must check bitmap)
-//!   [466..XXXX] unit dict         N × 26 B (variable, up to 139 units)
-//!   [XXXX..4032] padding (zeros; covered by CRC)
+//!                 - type_header[1]   log2 of the number of slots, 0..=2
+//!                 - key_count        number of mapped LBAs, never 0
+//!   [ 64..4096] runs, see `leaf`
 //! ```
 //!
-//! Unset entry slots are zero by invariant: `leaf_clear` zeroes the 3 B
-//! record. Dead unit-dict entries (units no longer referenced by any
-//! live entry) accumulate until the dict fills up; at that point
-//! `leaf_set` triggers an in-place compaction that rebuilds the dict
-//! tightly. See [`leaf_compact::compact_in_place`].
-//!
-//! # Index page layout (4 KiB)
+//! # Index page
 //!
 //! ```text
-//!   [ 0.. 64]  shared page header (64 B; type = PagedIndex)
-//!               - type_header[0]   level 1..=MAX_INDEX_LEVEL
-//!               - key_count        number of non-null child slots
-//!   [64..2112] 256 child pointers × 8 B = 2048 B
-//!                slot `i` lives at payload offset i*8 (little-endian u64)
-//!                NULL_PAGE marks an empty slot (sparse subtree)
-//!   [2112..4032] padding (zeros; covered by CRC)
+//!   [ 0.. 64]  shared page header (type = PagedIndex)
+//!               - type_header[0]     level 1..=MAX_INDEX_LEVEL
+//!               - type_header[2..4]  shard, u16 BE
+//!               - type_header[4..6]  number of shards, u16 BE
+//!               - key_count          number of non-null child slots
+//!   [64..2112] 256 child pointers (u64 LE); NULL_PAGE: nothing mapped there
+//!   [2112..]   zero
 //! ```
 //!
-//! # Addressable range
+//! The root is always an index page, also of an empty tree: it tells whose keys
+//! the tree holds.
 //!
-//! - level 0 leaf: 128 LBAs  (= 512 KiB of 4 KiB LBAs)
+//! # Addressable range, per shard
+//!
 //! - level 1 index: 256 × 128 = 32 K LBAs        (128 MiB)
 //! - level 2 index: 256² × 128 = 8 M LBAs        (32 GiB)
 //! - level 3 index: 256³ × 128 = 2 G LBAs        (8 TiB)
 //! - level 4 index: 256⁴ × 128 = 512 G LBAs      (2 PiB)
-//!
-//! With 16 L2P shards, one shard's level-3 root already covers 128 TiB,
-//! which we take as the practical ceiling for Onyx. Level 4 exists as
-//! headroom — the tree only grows upward on demand.
+
+use std::ops::Range;
 
 use crate::config::PAGE_SIZE;
 use crate::error::{MetaDbError, Result};
 use crate::page::{PAGE_HEADER_SIZE, PAGE_PAYLOAD_SIZE, Page, PageHeader, PageType};
-use crate::paged::leaf_compact;
+use crate::paged::leaf::{self, Mapping, Reader};
+use crate::shard_keys::ShardKeys;
 use crate::types::{Lsn, NULL_PAGE, PageId};
+
+/// LBAs are dealt out to the L2P shards 512 at a time: as many as the largest
+/// leaf covers.
+pub type L2pKeys = ShardKeys<GROUP_SHIFT>;
 
 /// Bytes per logical L2P value. The first 28 bytes embed Onyx's
 /// `BlockmapValue` (see `head_pba` contract below). The next 8 bytes
@@ -107,21 +87,20 @@ pub const L2P_SEQ_OFFSET: usize = 28;
 /// PBA's original birth).
 pub const L2P_BIRTH_OFFSET: usize = 36;
 
-/// Entries per leaf. Chosen as a power of two so addressing is a pair
-/// of bit ops (`lba & 0x7F`, `lba >> 7`).
-pub const LEAF_ENTRY_COUNT: usize = 128;
+/// LBAs per slot of a level-1 index page, and of the smallest leaf.
+pub const SLOT_LBAS: usize = leaf::MIN_LBAS;
 
-/// Power-of-two shift: `lba >> LEAF_SHIFT` gives `leaf_idx`.
-pub const LEAF_SHIFT: u32 = 7;
+/// `local lba >> SLOT_SHIFT` numbers the level-1 slots.
+pub const SLOT_SHIFT: u32 = 7;
 
-/// Mask selecting the bit-in-leaf from a raw LBA.
-pub const LEAF_MASK: u64 = (LEAF_ENTRY_COUNT as u64) - 1;
+/// LBAs of the largest leaf; one leaf never reaches across a multiple of this.
+pub const GROUP_LBAS: usize = leaf::MAX_LBAS;
 
-/// Bitmap size in bytes (128 bits = 16 B).
-pub const LEAF_BITMAP_BYTES: usize = LEAF_ENTRY_COUNT / 8;
+/// `lba >> GROUP_SHIFT` numbers the groups, with local and global LBAs.
+pub const GROUP_SHIFT: u32 = 9;
 
-/// Offset inside the payload where the bitmap starts.
-pub const LEAF_BITMAP_OFFSET: usize = 0;
+/// Level-1 slots per group.
+pub const GROUP_SLOTS: usize = GROUP_LBAS / SLOT_LBAS;
 
 /// Children per index page. Also a power of two; each level consumes
 /// 8 LBA-bits.
@@ -141,34 +120,21 @@ pub const INDEX_CHILD_SIZE: usize = 8;
 /// any realistic Onyx volume fit.
 pub const MAX_INDEX_LEVEL: u8 = 4;
 
-// Compile-time invariants. If any of these fail the addressing code in
-// `tree.rs` needs a fresh review.
 const _: () = {
-    assert!(PAGE_PAYLOAD_SIZE == 4032);
-    assert!(LEAF_ENTRY_COUNT == 128);
-    assert!(LEAF_BITMAP_BYTES == 16);
-    // Compact format invariants (v5). Header is 42 B (bitmap 16 +
-    // unit_count 1 + version 1 + base_seq 8 + base_birth_lsn 8 +
-    // base_pba 8). Per-slot record stays 7 B (unit_idx +
-    // offset_in_unit + u32 seq_delta). Unit-dict entry shrank from
-    // 28 → 24 B by moving `base_pba` to a leaf-local u32 delta
-    // against the new header `base_pba`. This restores the v3
-    // worst-case cap MAX_UNITS_PER_LEAF = 128 = LEAF_ENTRY_COUNT
-    // (worst case 42 + 896 + 3072 = 4010 B, 22 B headroom — same
-    // headroom v4 had at N = 110).
-    assert!(leaf_compact::COMPACT_HEADER_BYTES == 42);
-    assert!(leaf_compact::COMPACT_UNIT_DICT_OFFSET == 938);
-    assert!(leaf_compact::MAX_UNITS_PER_LEAF == 128);
-    assert!(leaf_compact::compact_size(leaf_compact::MAX_UNITS_PER_LEAF) <= PAGE_PAYLOAD_SIZE);
-    assert!(INDEX_FANOUT == 256);
+    assert!(SLOT_LBAS == 1 << SLOT_SHIFT);
+    assert!(GROUP_LBAS == 1 << GROUP_SHIFT);
+    assert!(INDEX_FANOUT % GROUP_SLOTS == 0);
     assert!(INDEX_FANOUT * INDEX_CHILD_SIZE <= PAGE_PAYLOAD_SIZE);
-    assert!(1u64.wrapping_shl(LEAF_SHIFT) == LEAF_ENTRY_COUNT as u64);
     assert!(1u64.wrapping_shl(INDEX_SHIFT) == INDEX_FANOUT as u64);
     assert!(PAGE_SIZE == PAGE_HEADER_SIZE + PAGE_PAYLOAD_SIZE);
 };
 
 /// Level byte lives at type-header offset 0.
 const TYPE_HDR_LEVEL: usize = 0;
+/// Leaf: log2 of the number of level-1 slots it fills.
+const TYPE_HDR_SPAN: usize = 1;
+/// Index: shard and number of shards, u16 BE each.
+const TYPE_HDR_KEYS: usize = 2;
 
 /// 44-byte opaque value stored against each L2P key. The engine treats
 /// the first 28 bytes as opaque (Onyx encodes its `BlockmapValue`
@@ -206,6 +172,17 @@ impl L2pValue {
         let mut buf = [0u8; 8];
         buf.copy_from_slice(&self.0[..8]);
         u64::from_be_bytes(buf)
+    }
+
+    /// Whether `other`, at the same LBA of the same volume or of a snapshot or
+    /// clone of it, is this very mapping and not a later write.
+    ///
+    /// The sequence number does not count: a leaf may raise an old one (see
+    /// [`leaf::seq_clamps`]), and only the volume or only the snapshot rewrites
+    /// it then. The birth LSN tells the writes apart.
+    pub(crate) fn is_same_mapping(&self, other: &Self) -> bool {
+        self.0[..L2P_SEQ_OFFSET] == other.0[..L2P_SEQ_OFFSET]
+            && self.0[L2P_BIRTH_OFFSET..] == other.0[L2P_BIRTH_OFFSET..]
     }
 
     /// Big-endian 8-byte commit-seq stored at `[L2P_SEQ_OFFSET..]`.
@@ -249,28 +226,28 @@ impl L2pValue {
     }
 }
 
-/// Initialize a fresh empty leaf with `generation` stamped in the header.
-/// Caller must `seal()` before persisting. The compact-format version
-/// byte is written into the payload so a freshly-allocated leaf
-/// already passes `decode_at`'s version check.
-pub fn init_leaf(page: &mut Page, generation: Lsn) {
+/// Initialize a fresh leaf. It holds nothing, and is no valid leaf, until
+/// [`leaf_write`].
+pub(crate) fn init_leaf(page: &mut Page, generation: Lsn) {
     page.bytes_mut().fill(0);
     page.write_header(&PageHeader::new(PageType::PagedLeaf, generation));
-    leaf_compact::init_payload(page.payload_mut());
-    // Level byte is already zero after the fill; no extra write needed.
 }
 
 /// Initialize a fresh empty index page at `level` with `generation`.
 /// All child slots start as `NULL_PAGE`. Caller must `seal()` before
 /// persisting.
-pub fn init_index(page: &mut Page, generation: Lsn, level: u8) {
+pub fn init_index(page: &mut Page, generation: Lsn, level: u8, keys: L2pKeys) {
     assert!(
         (1..=MAX_INDEX_LEVEL).contains(&level),
         "init_index: level {level} out of range 1..={MAX_INDEX_LEVEL}"
     );
     page.bytes_mut().fill(0);
     page.write_header(&PageHeader::new(PageType::PagedIndex, generation));
-    page.type_header_mut()[TYPE_HDR_LEVEL] = level;
+    let header = page.type_header_mut();
+    header[TYPE_HDR_LEVEL] = level;
+    header[TYPE_HDR_KEYS..TYPE_HDR_KEYS + 2].copy_from_slice(&(keys.shard() as u16).to_be_bytes());
+    header[TYPE_HDR_KEYS + 2..TYPE_HDR_KEYS + 4]
+        .copy_from_slice(&(keys.shards() as u16).to_be_bytes());
     // Child slots sentinel to NULL_PAGE (u64::MAX = 0xFF bytes). The
     // post-header fill covers slots 0..INDEX_FANOUT; padding past the
     // slots region stays zero.
@@ -290,288 +267,84 @@ pub fn page_level(page: &Page) -> Result<u8> {
     }
 }
 
+/// Whose keys the tree that this index page belongs to holds.
+pub(crate) fn index_keys(page: &Page) -> Result<L2pKeys> {
+    let at = |i: usize| {
+        let b = &page.type_header()[TYPE_HDR_KEYS + i..][..2];
+        u16::from_be_bytes([b[0], b[1]]) as usize
+    };
+    let (shard, shards) = (at(0), at(2));
+    if page.header()?.page_type != PageType::PagedIndex || shard >= shards {
+        return Err(MetaDbError::Corruption(format!(
+            "paged index page of shard {shard} of {shards} as the root of a tree"
+        )));
+    }
+    Ok(L2pKeys::new(shard, shards))
+}
+
 // -------- leaf accessors ---------------------------------------------------
 
-/// True iff the bit for entry `i` is set.
-#[inline]
-pub fn leaf_bit_set(page: &Page, i: usize) -> bool {
-    debug_assert!(i < LEAF_ENTRY_COUNT);
-    let byte = page.payload()[LEAF_BITMAP_OFFSET + i / 8];
-    (byte >> (i % 8)) & 1 == 1
+/// Number of level-1 slots the leaf fills: 1, 2 or 4.
+pub fn leaf_slots(page: &Page) -> Result<usize> {
+    let shift = page.type_header()[TYPE_HDR_SPAN];
+    if shift > GROUP_SLOTS.trailing_zeros() as u8 {
+        return Err(MetaDbError::Corruption(format!("L2P leaf over 2^{shift} slots")));
+    }
+    Ok(1 << shift)
 }
 
-/// Set the bit for entry `i`.
-#[inline]
-pub fn leaf_bit_set_true(page: &mut Page, i: usize) {
-    debug_assert!(i < LEAF_ENTRY_COUNT);
-    let byte = &mut page.payload_mut()[LEAF_BITMAP_OFFSET + i / 8];
-    *byte |= 1u8 << (i % 8);
+/// Number of LBAs the leaf covers.
+pub fn leaf_lbas(page: &Page) -> Result<usize> {
+    Ok(leaf_slots(page)? * SLOT_LBAS)
 }
 
-/// Clear the bit for entry `i`.
-#[inline]
-pub fn leaf_bit_clear(page: &mut Page, i: usize) {
-    debug_assert!(i < LEAF_ENTRY_COUNT);
-    let byte = &mut page.payload_mut()[LEAF_BITMAP_OFFSET + i / 8];
-    *byte &= !(1u8 << (i % 8));
+fn leaf_reader(page: &Page) -> Result<Reader<'_>> {
+    Reader::new(page.payload(), leaf_lbas(page)?)
 }
 
-/// Read the value at entry `i` without consulting the bitmap. Returns
-/// `None` for unset slots by invariant (clear zeroes the slot record).
-///
-/// O(1): one fixed-offset entry read + one fixed-offset unit-dict read.
+/// The mapping of `local_lba`, which must be one of the LBAs the leaf covers.
 #[inline]
-pub fn leaf_value_at(page: &Page, i: usize) -> Result<Option<L2pValue>> {
-    debug_assert!(i < LEAF_ENTRY_COUNT);
-    leaf_compact::payload_decode_at_checked(page.payload(), i).map(|v| v.map(L2pValue))
+pub fn leaf_get(page: &Page, local_lba: u64) -> Result<Option<L2pValue>> {
+    let lbas = leaf_lbas(page)?;
+    Reader::new(page.payload(), lbas)?.get(local_lba as usize & (lbas - 1))
+}
+
+/// Visit every mapping, with the LBA counted from the start of the leaf.
+pub(crate) fn leaf_for_each_at(
+    page: &Page,
+    mut f: impl FnMut(u64, L2pValue) -> Result<()>,
+) -> Result<()> {
+    leaf_reader(page)?.for_each(|lba, mapping| f(lba as u64, mapping.value()))
 }
 
 /// Visit every value of the leaf.
 pub fn leaf_for_each(page: &Page, mut f: impl FnMut(L2pValue) -> Result<()>) -> Result<()> {
-    (0..LEAF_ENTRY_COUNT).try_for_each(|i| leaf_value_at(page, i)?.map_or(Ok(()), &mut f))
+    leaf_for_each_at(page, |_, value| f(value))
 }
 
-/// Visit one value for each unit the leaf maps, see
-/// [`leaf_compact::payload_for_each_unit`].
+/// Visit at least one value of each unit the leaf maps, for a walk that asks
+/// which blocks are in use and not which LBA maps where.
 pub fn leaf_for_each_unit(page: &Page, mut f: impl FnMut(L2pValue) -> Result<()>) -> Result<()> {
-    leaf_compact::payload_for_each_unit(page.payload(), |v| f(L2pValue(v)))
+    leaf_reader(page)?.for_each_unit(|mapping| f(mapping.value()))
 }
 
-/// Zero the per-slot entry record at slot `i`. Does not touch the
-/// bitmap or the unit dictionary. Called from `leaf_clear` so a CRC
-/// over the page doesn't capture stale entry bytes.
-#[inline]
-pub fn leaf_zero_value(page: &mut Page, i: usize) {
-    debug_assert!(i < LEAF_ENTRY_COUNT);
-    leaf_compact::zero_entry(page.payload_mut(), i);
-}
-
-/// Number of set bits, read from the page header. Maintained by
-/// `leaf_set` / `leaf_clear` so reading is O(1).
+/// Number of mapped LBAs, from the page header.
 #[inline]
 pub fn leaf_entry_count(page: &Page) -> u16 {
     page.key_count()
 }
 
-/// Set entry `i` to `v`. Returns the previous value if the slot was
-/// set, `None` otherwise. Updates the bitmap and the page header
-/// counter; finds or appends the unit-dict record matching `v` and
-/// writes the 11 B per-slot record (v2 schema: unit_idx + offset + seq).
-///
-/// If the unit dict is full when a new unit would be appended, an
-/// overwrite whose old unit dies with it rewrites that dict entry in place
-/// (`leaf_compact::reuse_dead_unit_in_place`); otherwise this
-/// function runs `compact_in_place` to drop dead unit entries and
-/// retries. In v5 the payload-bound cap is `MAX_UNITS_PER_LEAF = 128`
-/// (= LEAF_ENTRY_COUNT, restored after v4 tightened it to 110
-/// to make room for `birth_delta`); `compact_in_place` after a typical
-/// clear cycle frees enough room for one more unit. A retry that still
-/// fails surfaces as `Corruption`.
-pub fn leaf_set(page: &mut Page, i: usize, v: &L2pValue) -> Result<Option<L2pValue>> {
-    debug_assert!(i < LEAF_ENTRY_COUNT);
-    let payload_head = |page: &Page| -> Vec<u8> { page.payload()[..32].to_vec() };
-    let version = page.payload()[LEAF_BITMAP_BYTES + 1];
-    if version != leaf_compact::COMPACT_VERSION {
-        return Err(MetaDbError::Corruption(format!(
-            "compact leaf version {version} != {} before set slot {i} (key_count={}, page_gen={}, birth={}, payload0={:02x?})",
-            leaf_compact::COMPACT_VERSION,
-            page.key_count(),
-            page.generation(),
-            page.birth_lsn(),
-            payload_head(page),
-        )));
-    }
-    let key_count = page.key_count() as usize;
-    if key_count > LEAF_ENTRY_COUNT {
-        return Err(MetaDbError::Corruption(format!(
-            "compact leaf key_count {key_count} exceeds leaf capacity {LEAF_ENTRY_COUNT} before set slot {i} (unit_count={}, page_gen={}, birth={}, payload0={:02x?})",
-            page.payload()[LEAF_BITMAP_BYTES],
-            page.generation(),
-            page.birth_lsn(),
-            payload_head(page),
-        )));
-    }
-    let unit_count = page.payload()[LEAF_BITMAP_BYTES] as usize;
-    let cap = leaf_compact::max_units_per_payload(page.payload().len())
-        .min(leaf_compact::MAX_UNITS_PER_LEAF);
-    if unit_count > cap {
-        return Err(MetaDbError::Corruption(format!(
-            "compact leaf unit_count {unit_count} exceeds payload capacity {cap} before set slot {i} (key_count={}, page_gen={}, birth={}, payload0={:02x?})",
-            page.key_count(),
-            page.generation(),
-            page.birth_lsn(),
-            payload_head(page),
-        )));
-    }
-    let was_set = leaf_compact::payload_bit_set(page.payload(), i);
-    let old = if was_set {
-        leaf_value_at(page, i)?
-    } else {
-        None
-    };
-
-    let (unit, entry) = leaf_compact::decompose_value(&v.0);
-    leaf_compact::check_encodable(&unit)?;
-
-    // Two ways to fail and need to compact:
-    //   (a) unit dict is full → `find_or_append_unit` returns None
-    //   (b) seq_delta would overflow u32 → `try_write_entry` returns
-    //       NeedsRebase
-    //
-    // For (a), if we're overwriting a set slot, the old unit may be
-    // the only thing keeping the dict full; clearing this slot's
-    // bitmap bit before compact lets compact reclaim the orphan if no
-    // other slot references it. We zero the entry record too so the
-    // post-compact unit_idx renumbering doesn't see a dangling ref.
-    // If compact still can't make room (legitimately 128 distinct
-    // live units across other slots), we restore the bit and surface
-    // Corruption.
-    let unit_idx = match leaf_compact::find_or_append_unit(page.payload_mut(), &unit)
-        .or_else(|| leaf_compact::reuse_dead_unit_in_place(page.payload_mut(), i, &unit))
-    {
-        Some(idx) => idx,
-        None => {
-            if was_set {
-                leaf_compact::payload_bit_clear(page.payload_mut(), i);
-                leaf_compact::zero_entry(page.payload_mut(), i);
-            }
-            // Four ways `find_or_append_unit` returns None:
-            //   - dict is full (reclaim dead units via compact)
-            //   - target.birth_lsn would underflow / overflow the leaf
-            //     base_birth_lsn (rebase by folding in target.birth_lsn)
-            //   - target.base_pba would underflow / overflow the leaf
-            //     base_pba (rebase by folding in target.base_pba, v5)
-            // Pass `incoming_seq=0`, the unit's birth, and the unit's
-            // base_pba so the compact pass covers all reasons in one
-            // shot.
-            leaf_compact::compact_in_place_full(
-                page.payload_mut(),
-                0,
-                unit.birth_lsn,
-                Some(unit.base_pba),
-            )?;
-            let result = leaf_compact::find_or_append_unit(page.payload_mut(), &unit);
-            // Restore the bit so the rest of leaf_set sees the same
-            // pre-state regardless of compact's success — the new
-            // entry/unit will overwrite it; if compact failed,
-            // surfacing Corruption with the slot still marked live is
-            // the consistent state for the caller to retry from.
-            if was_set {
-                leaf_compact::payload_bit_set_true(page.payload_mut(), i);
-            }
-            match result {
-                Some(idx) => idx,
-                None => {
-                    return Err(MetaDbError::Corruption(
-                        "compact_in_place did not free enough room for one unit".into(),
-                    ));
-                }
-            }
-        }
-    };
-    match leaf_compact::try_write_entry(page.payload_mut(), i, unit_idx, &entry) {
-        leaf_compact::WriteEntryOutcome::Written => {}
-        leaf_compact::WriteEntryOutcome::AdoptedBase { new_base } => {
-            leaf_compact::write_base_seq(page.payload_mut(), new_base);
-        }
-        leaf_compact::WriteEntryOutcome::NeedsRebase => {
-            // Seq delta out of range — either the incoming seq is below
-            // base_seq (caller wrote with a smaller LSN than already on
-            // disk) or above base_seq + u32::MAX (the leaf's live seqs
-            // span 4G: its oldest never-rewritten LBA pins the base).
-            // compact_in_place_full rebases base_seq to min(live seq,
-            // incoming seq) — SATURATED at newest − (u32::MAX − 1), with
-            // older seqs stored as the base (see
-            // `leaf_compact::saturating_seq_base`) — base_birth_lsn to
-            // min(live birth, incoming birth), and base_pba to min(live
-            // pba, incoming pba).
-            leaf_compact::compact_in_place_full(
-                page.payload_mut(),
-                entry.seq,
-                unit.birth_lsn,
-                Some(unit.base_pba),
-            )?;
-            // The unit dict was rewritten by compact_in_place; the unit
-            // we just appended (or matched) may have a new index, so
-            // re-locate it.
-            let unit_idx = leaf_compact::find_or_append_unit(page.payload_mut(), &unit)
-                .ok_or_else(|| {
-                    MetaDbError::Corruption(
-                        "compact_in_place did not free enough room for one unit (post-rebase)"
-                            .into(),
-                    )
-                })?;
-            // The incoming seq took part in the rebase, so it is at most
-            // u32::MAX − 1 above the base; below it only if it is itself
-            // the one ≥ 4G behind the newest, and then it is stored as the
-            // base like every other such seq.
-            let entry = leaf_compact::EntryDelta {
-                seq: leaf_compact::clamp_seq_to_payload_base(page.payload(), entry.seq),
-                ..entry
-            };
-            match leaf_compact::try_write_entry(page.payload_mut(), i, unit_idx, &entry) {
-                leaf_compact::WriteEntryOutcome::Written => {}
-                leaf_compact::WriteEntryOutcome::AdoptedBase { new_base } => {
-                    leaf_compact::write_base_seq(page.payload_mut(), new_base);
-                }
-                leaf_compact::WriteEntryOutcome::NeedsRebase => {
-                    return Err(MetaDbError::Corruption(format!(
-                        "compact leaf seq range spans >4G LSN at slot {i}: cannot encode \
-                         seq_delta even after rebase (base_seq={})",
-                        leaf_compact::read_base_seq(page.payload())
-                    )));
-                }
-            }
-        }
-    }
-
-    if !was_set {
-        if key_count >= LEAF_ENTRY_COUNT {
-            return Err(MetaDbError::Corruption(format!(
-                "compact leaf cannot add slot {i}: key_count {key_count} is already at capacity {LEAF_ENTRY_COUNT} (unit_count={}, page_gen={}, birth={}, payload0={:02x?})",
-                page.payload()[LEAF_BITMAP_BYTES],
-                page.generation(),
-                page.birth_lsn(),
-                payload_head(page),
-            )));
-        }
-        leaf_compact::payload_bit_set_true(page.payload_mut(), i);
-        let n = page.key_count() + 1;
-        page.set_key_count(n);
-    }
-    Ok(old)
+/// Every LBA of the leaf into `out`, which has room for exactly those.
+pub(crate) fn leaf_read_into(page: &Page, out: &mut [Mapping]) -> Result<()> {
+    leaf_reader(page)?.read_into(out)
 }
 
-/// Clear entry `i`. Returns the previous value if the slot was set,
-/// `None` otherwise. Updates the bitmap and the page header counter.
-///
-/// The unit dict is intentionally **not** modified — orphaning the unit
-/// would require renumbering every other entry that shares it. Dead
-/// units accumulate until the dict fills up; `leaf_set` then runs
-/// `compact_in_place` to reclaim them. This keeps the common-case
-/// clear path O(1).
-pub fn leaf_clear(page: &mut Page, i: usize) -> Result<Option<L2pValue>> {
-    debug_assert!(i < LEAF_ENTRY_COUNT);
-    let key_count = page.key_count() as usize;
-    if key_count > LEAF_ENTRY_COUNT {
-        return Err(MetaDbError::Corruption(format!(
-            "compact leaf key_count {key_count} exceeds leaf capacity {LEAF_ENTRY_COUNT} before clear slot {i} (unit_count={}, version={}, page_gen={}, birth={}, payload0={:02x?})",
-            page.payload()[LEAF_BITMAP_BYTES],
-            page.payload()[LEAF_BITMAP_BYTES + 1],
-            page.generation(),
-            page.birth_lsn(),
-            &page.payload()[..32],
-        )));
-    }
-    if !leaf_compact::payload_bit_set(page.payload(), i) {
-        return Ok(None);
-    }
-    let old = leaf_value_at(page, i)?;
-    leaf_compact::payload_bit_clear(page.payload_mut(), i);
-    leaf_compact::zero_entry(page.payload_mut(), i);
-    let n = page.key_count().saturating_sub(1);
-    page.set_key_count(n);
-    Ok(old)
+/// Replace the contents: `payload` as [`leaf::Encoder::encode`] wrote it, for
+/// `slots` slots with `mapped` mapped LBAs.
+pub(crate) fn leaf_write(page: &mut Page, slots: usize, mapped: u16, payload: &[u8]) {
+    page.type_header_mut()[TYPE_HDR_SPAN] = slots.trailing_zeros() as u8;
+    page.set_key_count(mapped);
+    page.payload_mut().copy_from_slice(payload);
 }
 
 // -------- index accessors --------------------------------------------------
@@ -615,526 +388,168 @@ pub fn index_child_count(page: &Page) -> u16 {
     page.key_count()
 }
 
-/// Collect every non-null child id. Used by the recursive decref / drop
-/// path to cascade refcount releases without recursing inside the
-/// `PageBuf` lock.
-pub fn index_collect_children(page: &Page) -> Vec<PageId> {
-    let mut out = Vec::with_capacity(index_child_count(page) as usize);
-    for i in 0..INDEX_FANOUT {
-        let c = index_child_at(page, i);
-        if c != NULL_PAGE {
-            out.push(c);
+/// The children of an index page and the slots each fills, ascending. Only a
+/// leaf fills more than one.
+pub(crate) fn index_children(page: &Page) -> impl Iterator<Item = (Range<usize>, PageId)> + '_ {
+    let mut slot = 0;
+    std::iter::from_fn(move || {
+        while slot < INDEX_FANOUT && index_child_at(page, slot) == NULL_PAGE {
+            slot += 1;
         }
-    }
-    out
+        let first = slot;
+        let child = (first < INDEX_FANOUT).then(|| index_child_at(page, first))?;
+        while slot < INDEX_FANOUT && index_child_at(page, slot) == child {
+            slot += 1;
+        }
+        Some((first..slot, child))
+    })
 }
 
-/// Max addressable `leaf_idx` for a tree rooted at `root_level`. Used by
-/// the tree's growth logic and by out-of-range early exit in `get`.
-///
-/// - level 0 (root is a leaf): 1 leaf → max leaf_idx = 0
-/// - level L (root is index):  `INDEX_FANOUT^L` leaves → max leaf_idx = fanout^L - 1
-pub fn max_leaf_idx_at_level(level: u8) -> u64 {
-    if level == 0 {
-        return 0;
+/// Check that `page` is a leaf made for `slots` of its parent.
+pub(crate) fn expect_leaf_at(page: &Page, pid: PageId, slots: &Range<usize>) -> Result<()> {
+    let own = leaf_slots(page)?;
+    if page_level(page)? != 0 || own != slots.len() || slots.start % own != 0 {
+        return Err(MetaDbError::Corruption(format!(
+            "L2P page {pid} linked from slots {slots:?} is of level {} and over {own} slots",
+            page_level(page)?
+        )));
     }
-    // 256^level - 1. Safe up to level 8 (256^8 = 2^64 overflows at
-    // level 8). MAX_INDEX_LEVEL is 4 so no overflow concern here.
-    1u64.wrapping_shl(INDEX_SHIFT * level as u32)
-        .wrapping_sub(1)
+    Ok(())
 }
 
-/// Given `leaf_idx` and the page's level, return the slot within this
-/// index page. Meaningless for level 0 (leaves have no slots of index-
-/// page form; they use `lba & LEAF_MASK`).
+/// LBAs per child slot of an index page at `level`.
 #[inline]
-pub fn slot_in_index(leaf_idx: u64, level: u8) -> usize {
+pub(crate) fn slot_lbas(level: u8) -> u64 {
     debug_assert!((1..=MAX_INDEX_LEVEL).contains(&level));
-    // One level consumes INDEX_SHIFT bits. Level 1 reads the lowest
-    // 8 bits of leaf_idx; level 2 reads bits 8..16; etc.
-    let shift = INDEX_SHIFT * (level as u32 - 1);
-    ((leaf_idx >> shift) & INDEX_MASK) as usize
+    1 << (SLOT_SHIFT + INDEX_SHIFT * (level as u32 - 1))
+}
+
+/// LBAs a tree with a root at `level` can hold.
+#[inline]
+pub(crate) fn tree_lbas(level: u8) -> u64 {
+    slot_lbas(level) << INDEX_SHIFT
+}
+
+/// The slot of `local_lba` in an index page at `level`.
+#[inline]
+pub(crate) fn slot_of(local_lba: u64, level: u8) -> usize {
+    ((local_lba / slot_lbas(level)) & INDEX_MASK) as usize
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paged::leaf::Encoder;
 
-    fn mk_leaf() -> Page {
+    fn index(level: u8) -> Page {
+        let mut p = Page::zeroed();
+        init_index(&mut p, 1, level, L2pKeys::new(3, 16));
+        p
+    }
+
+    /// A leaf over `slots` slots that maps every third LBA.
+    fn leaf(slots: usize) -> Page {
+        let mappings: Vec<Mapping> = (0..slots * SLOT_LBAS)
+            .map(|i| match i % 3 {
+                0 => Mapping::parse(&crate::testing::l2p_value(i as u64)).unwrap(),
+                _ => Mapping::NONE,
+            })
+            .collect();
+        let mut payload = [0; PAGE_PAYLOAD_SIZE];
+        Encoder::default().encode(&mappings, &mut payload).unwrap();
         let mut p = Page::zeroed();
         init_leaf(&mut p, 1);
+        let mapped = mappings.iter().filter(|m| m.mapped).count() as u16;
+        leaf_write(&mut p, slots, mapped, &payload);
         p
     }
 
-    fn mk_index(level: u8) -> Page {
-        let mut p = Page::zeroed();
-        init_index(&mut p, 1, level);
-        p
-    }
-
-    /// Build an L2pValue with `byte` repeated across non-derived
-    /// fields. The v4 compact encoder drops `unit_lba_count` and
-    /// reconstructs it from `unit_original_size / 4096`, so the input
-    /// must satisfy that invariant. The per-LBA seq trailer, the
-    /// per-PBA `birth_lsn`, and the per-PBA `base_pba` (v5 NEW) are
-    /// set to `byte` as a small monotonic u64 (rather than `byte`
-    /// repeated 8 times) so the per-leaf u32 `seq_delta`,
-    /// `birth_delta`, and `pba_delta` encodings don't overflow when
-    /// two different `byte` values land in the same leaf.
-    fn v(byte: u8) -> L2pValue {
-        let mut x = [byte; LEAF_VALUE_SIZE];
-        x[0..8].copy_from_slice(&(byte as u64).to_be_bytes());
-        x[13..17].copy_from_slice(&4096u32.to_be_bytes());
-        x[17..19].copy_from_slice(&1u16.to_be_bytes());
-        x[28..36].copy_from_slice(&(byte as u64).to_be_bytes());
-        x[36..44].copy_from_slice(&(byte as u64).to_be_bytes());
-        L2pValue(x)
-    }
-
     #[test]
-    fn leaf_header_is_tagged_level_zero() {
-        let p = mk_leaf();
-        assert_eq!(p.header().unwrap().page_type, PageType::PagedLeaf);
-        assert_eq!(page_level(&p).unwrap(), 0);
-    }
-
-    #[test]
-    fn index_header_records_level() {
-        for lv in 1..=MAX_INDEX_LEVEL {
-            let p = mk_index(lv);
-            assert_eq!(p.header().unwrap().page_type, PageType::PagedIndex);
-            assert_eq!(page_level(&p).unwrap(), lv);
-        }
-    }
-
-    /// The newest seq a leaf can hold next to `oldest` without saturating.
-    const SPAN: u64 = u32::MAX as u64 - 1;
-
-    /// nvme-box 2026-10-15: a leaf whose oldest live LBA kept seq 169,713
-    /// took a write at seq 4,295,437,727 (the LV2 append seq had just
-    /// passed 2^32) and failed with "seq range spans >4G", poisoning the
-    /// persistence subsystem. The write must land: new and in-range seqs
-    /// exact, the too-old one raised to the saturated base, nothing else
-    /// touched.
-    #[test]
-    fn leaf_seq_span_past_u32_saturates_instead_of_failing() {
-        let mut p = mk_leaf();
-        let old = v(0x01).with_seq(169_713);
-        let mid = v(0x02).with_seq(4_000_000_000);
-        let new = v(0x03).with_seq(4_295_437_727);
-        leaf_set(&mut p, 60, &old).unwrap();
-        leaf_set(&mut p, 61, &mid).unwrap();
-        let clamps_before = crate::paged::leaf_compact::leaf_unit_stats().seq_clamps;
-        leaf_set(&mut p, 62, &new).expect("a >4G seq span must saturate, not fail");
-        assert!(crate::paged::leaf_compact::leaf_unit_stats().seq_clamps > clamps_before);
-
-        assert_eq!(leaf_value_at(&p, 62).unwrap(), Some(new), "the new write is exact");
-        assert_eq!(leaf_value_at(&p, 61).unwrap(), Some(mid), "an in-range seq is exact");
-        let floor = new.seq() - SPAN;
-        let raised = leaf_value_at(&p, 60).unwrap().unwrap();
-        assert_eq!(raised.seq(), floor, "the too-old seq is stored as the base");
-        assert!(raised.seq() > old.seq() && raised.seq() < mid.seq());
-        assert_eq!(raised, old.with_seq(floor), "only the seq moved");
-        assert_eq!(leaf_entry_count(&p), 3);
-    }
-
-    /// The saturated slot is an ordinary slot afterwards: overwriting it
-    /// stores the new seq exactly, and a further 4G of seqs saturates again.
-    #[test]
-    fn leaf_saturated_slot_overwrites_exactly_and_resaturates() {
-        let mut p = mk_leaf();
-        leaf_set(&mut p, 0, &v(0x01).with_seq(10)).unwrap();
-        leaf_set(&mut p, 1, &v(0x02).with_seq(10 + 2 * SPAN)).unwrap();
-        assert_eq!(leaf_value_at(&p, 0).unwrap().unwrap().seq(), 10 + SPAN);
-        let fresh = v(0x04).with_seq(10 + 2 * SPAN + 7);
-        leaf_set(&mut p, 0, &fresh).unwrap();
-        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(fresh));
-        let later = v(0x05).with_seq(10 + 4 * SPAN);
-        leaf_set(&mut p, 2, &later).unwrap();
-        assert_eq!(leaf_value_at(&p, 2).unwrap(), Some(later));
-        for slot in [0, 1] {
-            assert_eq!(
-                leaf_value_at(&p, slot).unwrap().unwrap().seq(),
-                later.seq() - SPAN,
-                "slot {slot} re-saturated to the new base"
-            );
-        }
-    }
-
-    /// An incoming seq that is itself ≥ 4G behind the leaf's newest (an
-    /// observed-seq remap of ancient data) is stored as the saturated base.
-    #[test]
-    fn leaf_ancient_incoming_seq_is_stored_at_the_saturated_base() {
-        let mut p = mk_leaf();
-        let newest = v(0x02).with_seq(3 * SPAN);
-        leaf_set(&mut p, 9, &newest).unwrap();
-        let ancient = v(0x01).with_seq(5);
-        leaf_set(&mut p, 10, &ancient).expect("an ancient incoming seq must not fail the leaf");
-        assert_eq!(leaf_value_at(&p, 10).unwrap(), Some(ancient.with_seq(2 * SPAN)));
-        assert_eq!(leaf_value_at(&p, 9).unwrap(), Some(newest));
-    }
-
-    /// The whole-leaf encoder saturates the same way (release builds used
-    /// to leave the overflowing slot's bytes unwritten).
-    #[test]
-    fn leaf_encode_saturates_a_seq_span_past_u32() {
-        let mut bitmap = [0u8; LEAF_BITMAP_BYTES];
-        let mut values = [[0u8; LEAF_VALUE_SIZE]; LEAF_ENTRY_COUNT];
-        let old = v(0x01).with_seq(1);
-        let new = v(0x02).with_seq(1 << 33);
-        for (slot, value) in [(3usize, old), (4usize, new)] {
-            bitmap[slot / 8] |= 1 << (slot % 8);
-            values[slot] = value.0;
-        }
-        let payload = crate::paged::leaf_compact::encode(&bitmap, &values);
-        let decoded = |slot| L2pValue(crate::paged::leaf_compact::payload_decode_at(&payload, slot));
-        assert_eq!(decoded(4), new);
-        assert_eq!(decoded(3), old.with_seq(new.seq() - SPAN));
-    }
-
-    /// 48 TiB of 4 KiB blocks: the PBA range of a data device well above the
-    /// 2^32 blocks a v5 leaf could span.
-    const PBAS_48_TIB: u64 = 48 << 28;
-
-    /// Random overwrites scatter one leaf's LBAs over the whole data device.
-    /// With 128 single-block units spread over 48 TiB, inserted in an order
-    /// that moves the leaf's base both ways, every value must read back
-    /// exactly — a v5 leaf failed on the first pair 2^32 blocks apart.
-    #[test]
-    fn leaf_holds_units_scattered_over_a_48_tib_device() {
-        let mut p = mk_leaf();
-        let mut want = [None; LEAF_ENTRY_COUNT];
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        for round in 0..4u64 {
-            for i in 0..LEAF_ENTRY_COUNT {
-                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let slot = (i * 37 + round as usize) % LEAF_ENTRY_COUNT;
-                let lsn = 1 + round * 128 + i as u64;
-                let val = unit_val((x >> 16) % PBAS_48_TIB, 1, 0, lsn, lsn);
-                assert_eq!(leaf_set(&mut p, slot, &val).unwrap(), want[slot]);
-                want[slot] = Some(val);
+    fn leaves_say_what_they_cover_and_map() {
+        for slots in [1, 2] {
+            let mut p = leaf(slots);
+            p.seal();
+            p.verify(1).unwrap();
+            assert_eq!(page_level(&p).unwrap(), 0);
+            assert_eq!(leaf_slots(&p).unwrap(), slots);
+            assert_eq!(leaf_lbas(&p).unwrap(), slots * 128);
+            assert_eq!(leaf_entry_count(&p) as usize, (slots * 128).div_ceil(3));
+            // Found by any local LBA of the place, wherever that is.
+            let base = 5 * (slots * 128) as u64;
+            for lba in 0..(slots * 128) as u64 {
+                let want = (lba % 3 == 0).then(|| crate::testing::l2p_value(lba));
+                assert_eq!(leaf_get(&p, base + lba).unwrap(), want);
             }
+            let mut found = Vec::new();
+            leaf_for_each_at(&p, |lba, value| Ok(found.push((lba, value)))).unwrap();
+            assert_eq!(found.len(), leaf_entry_count(&p) as usize);
+            assert!(found.iter().all(|&(lba, v)| v == crate::testing::l2p_value(lba)));
         }
-        for (slot, want) in want.iter().enumerate() {
-            assert_eq!(leaf_value_at(&p, slot).unwrap(), *want, "slot {slot}");
+        let mut p = leaf(1);
+        p.type_header_mut()[TYPE_HDR_SPAN] = 3;
+        assert!(leaf_get(&p, 0).is_err());
+    }
+
+    #[test]
+    fn a_leaf_belongs_at_a_multiple_of_its_size() {
+        let (one, two) = (leaf(1), leaf(2));
+        expect_leaf_at(&one, 9, &(3..4)).unwrap();
+        expect_leaf_at(&two, 9, &(2..4)).unwrap();
+        assert!(expect_leaf_at(&two, 9, &(1..3)).is_err());
+        assert!(expect_leaf_at(&two, 9, &(2..3)).is_err());
+        assert!(expect_leaf_at(&one, 9, &(2..4)).is_err());
+        assert!(expect_leaf_at(&index(1), 9, &(2..3)).is_err());
+    }
+
+    #[test]
+    fn index_pages_say_their_level_and_whose_keys_they_hold() {
+        for level in 1..=MAX_INDEX_LEVEL {
+            let mut p = index(level);
+            assert_eq!(page_level(&p).unwrap(), level);
+            assert_eq!(index_keys(&p).unwrap(), L2pKeys::new(3, 16));
+            p.seal();
+            p.verify(1).unwrap();
         }
-        let pbas = want.iter().map(|v| v.unwrap().0[..8].try_into().unwrap());
-        let pbas: Vec<u64> = pbas.map(u64::from_be_bytes).collect();
-        let span = pbas.iter().max().unwrap() - pbas.iter().min().unwrap();
-        assert!(span > 2 * u32::MAX as u64, "the test must exceed the v5 span: {span}");
-    }
-
-    /// The whole-leaf encoder agrees with `leaf_set` on such a leaf.
-    #[test]
-    fn leaf_encode_holds_wide_pba_and_birth_spans() {
-        let mut bitmap = [0u8; LEAF_BITMAP_BYTES];
-        let mut values = [[0u8; LEAF_VALUE_SIZE]; LEAF_ENTRY_COUNT];
-        let a = unit_val(3, 1, 0, 9, 1);
-        let b = unit_val(PBAS_48_TIB - 1, 1, 0, 10, 1 << 36);
-        for (slot, value) in [(3usize, a), (4usize, b)] {
-            bitmap[slot / 8] |= 1 << (slot % 8);
-            values[slot] = value.0;
-        }
-        let payload = crate::paged::leaf_compact::encode(&bitmap, &values);
-        let decoded = |slot| L2pValue(crate::paged::leaf_compact::payload_decode_at(&payload, slot));
-        assert_eq!((decoded(3), decoded(4)), (a, b));
-    }
-
-    /// A leaf keeps the birth of its oldest never-rewritten unit for ever, so
-    /// the delta must outlive 2^32 LSNs; it decides snapshot pinning, so it
-    /// must stay exact (no saturation as for the seq).
-    #[test]
-    fn leaf_birth_span_past_u32_is_exact() {
-        let mut p = mk_leaf();
-        let old = unit_val(100, 1, 0, 1, 5);
-        let new = unit_val(200, 1, 0, 2, 5 + (1 << 33));
-        leaf_set(&mut p, 0, &old).unwrap();
-        leaf_set(&mut p, 1, &new).unwrap();
-        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(old));
-        assert_eq!(leaf_value_at(&p, 1).unwrap(), Some(new));
-    }
-
-    /// Past the 40-bit span the leaf still refuses (never wraps), and what it
-    /// already holds is untouched.
-    #[test]
-    fn leaf_pba_span_past_u40_is_refused_not_wrapped() {
-        let mut p = mk_leaf();
-        let near = unit_val(1, 1, 0, 1, 1);
-        leaf_set(&mut p, 0, &near).unwrap();
-        let far = unit_val(1 + (1 << 40), 1, 0, 2, 2);
-        assert!(leaf_set(&mut p, 1, &far).is_err());
-        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(near));
-    }
-
-    #[test]
-    fn leaf_refuses_an_original_size_that_is_not_whole_blocks() {
-        let mut p = mk_leaf();
-        let keep = unit_val(1, 1, 0, 1, 1);
-        leaf_set(&mut p, 0, &keep).unwrap();
-        // FLAG_ZERO exempts the value from the writer's debug assertion.
-        let mut bad = unit_val(2, 1, 0, 2, 2);
-        bad.0[13..17].copy_from_slice(&4097u32.to_be_bytes());
-        bad.0[27] = 0x02;
-        assert!(leaf_set(&mut p, 1, &bad).is_err());
-        assert_eq!(leaf_value_at(&p, 1).unwrap(), None);
-        assert_eq!(leaf_value_at(&p, 0).unwrap(), Some(keep));
-    }
-
-    #[test]
-    fn leaf_set_and_get_roundtrip() {
-        let mut p = mk_leaf();
-        let v_ab = v(0xAB);
-        assert_eq!(leaf_set(&mut p, 5, &v_ab).unwrap(), None);
-        assert_eq!(leaf_entry_count(&p), 1);
-        assert!(leaf_bit_set(&p, 5));
-        assert_eq!(leaf_value_at(&p, 5).unwrap(), Some(v_ab));
-        // Overwrite returns the previous value.
-        let v_cd = v(0xCD);
-        assert_eq!(leaf_set(&mut p, 5, &v_cd).unwrap(), Some(v_ab));
-        assert_eq!(leaf_entry_count(&p), 1); // still 1 entry
-        assert_eq!(leaf_value_at(&p, 5).unwrap(), Some(v_cd));
-    }
-
-    #[test]
-    fn leaf_clear_zeros_slot_and_decrements_count() {
-        let mut p = mk_leaf();
-        let v11 = v(0x11);
-        leaf_set(&mut p, 3, &v11).unwrap();
-        leaf_set(&mut p, 100, &v11).unwrap();
-        assert_eq!(leaf_entry_count(&p), 2);
-        assert_eq!(leaf_clear(&mut p, 3).unwrap(), Some(v11));
-        assert_eq!(leaf_entry_count(&p), 1);
-        assert!(!leaf_bit_set(&p, 3));
-        // The cleared slot is zeroed.
-        assert_eq!(leaf_value_at(&p, 3).unwrap(), None);
-        // Clearing an already-clear slot is a no-op.
-        assert_eq!(leaf_clear(&mut p, 3).unwrap(), None);
-        assert_eq!(leaf_entry_count(&p), 1);
-    }
-
-    #[test]
-    fn leaf_bits_independent_per_slot() {
-        let mut p = mk_leaf();
-        for i in (0..LEAF_ENTRY_COUNT).step_by(7) {
-            let val = v(i as u8);
-            leaf_set(&mut p, i, &val).unwrap();
-        }
-        for i in 0..LEAF_ENTRY_COUNT {
-            if i % 7 == 0 {
-                assert!(leaf_bit_set(&p, i), "slot {i} should be set");
-                // v() now stores `byte` at offset 8 (compression
-                // field) instead of offset 0, because offset 0..8 is
-                // now the big-endian u64 base_pba and we encode `byte
-                // as u64` there to keep the v5 pba_delta encoding from
-                // overflowing under cross-leaf spread.
-                assert_eq!(leaf_value_at(&p, i).unwrap().unwrap().0[8], i as u8);
-            } else {
-                assert!(!leaf_bit_set(&p, i), "slot {i} should be clear");
-                assert_eq!(leaf_value_at(&p, i).unwrap(), None);
-            }
-        }
-        assert_eq!(leaf_entry_count(&p), (LEAF_ENTRY_COUNT.div_ceil(7)) as u16);
+        assert!(index_keys(&leaf(1)).is_err());
+        let mut p = index(1);
+        p.type_header_mut()[TYPE_HDR_KEYS + 1] = 16;
+        assert!(index_keys(&p).is_err());
     }
 
     #[test]
     fn index_child_slot_roundtrip() {
-        let mut p = mk_index(2);
+        let mut p = index(1);
         assert_eq!(index_child_at(&p, 0), NULL_PAGE);
-        assert_eq!(index_child_count(&p), 0);
-        index_set_child(&mut p, 42, 9001);
-        assert_eq!(index_child_at(&p, 42), 9001);
+        index_set_child(&mut p, 0, 100);
+        index_set_child(&mut p, 255, 999);
+        assert_eq!(index_child_at(&p, 0), 100);
+        assert_eq!(index_child_at(&p, 255), 999);
+        assert_eq!(index_child_count(&p), 2);
+        index_set_child(&mut p, 0, 200);
+        assert_eq!(index_child_count(&p), 2);
+        index_set_child(&mut p, 0, NULL_PAGE);
         assert_eq!(index_child_count(&p), 1);
-        index_set_child(&mut p, 42, 9002); // overwrite (still non-null)
-        assert_eq!(index_child_count(&p), 1);
-        index_set_child(&mut p, 42, NULL_PAGE); // clear
-        assert_eq!(index_child_at(&p, 42), NULL_PAGE);
-        assert_eq!(index_child_count(&p), 0);
     }
 
     #[test]
-    fn index_collect_children_skips_nulls() {
-        let mut p = mk_index(1);
-        index_set_child(&mut p, 0, 10);
-        index_set_child(&mut p, 100, 11);
-        index_set_child(&mut p, 255, 12);
-        let children = index_collect_children(&p);
-        assert_eq!(children, vec![10, 11, 12]);
-    }
-
-    #[test]
-    fn seal_and_verify_roundtrip_for_both_types() {
-        let mut leaf = mk_leaf();
-        leaf_set(&mut leaf, 7, &v(0x5A)).unwrap();
-        leaf.seal();
-        leaf.verify(123).unwrap();
-
-        let mut idx = mk_index(3);
-        index_set_child(&mut idx, 9, 2001);
-        idx.seal();
-        idx.verify(123).unwrap();
-    }
-
-    #[test]
-    fn max_leaf_idx_monotonic_by_level() {
-        assert_eq!(max_leaf_idx_at_level(0), 0);
-        assert_eq!(max_leaf_idx_at_level(1), 255);
-        assert_eq!(max_leaf_idx_at_level(2), 65_535);
-        assert_eq!(max_leaf_idx_at_level(3), 16_777_215);
-        // 256^4 - 1 = 2^32 - 1.
-        assert_eq!(max_leaf_idx_at_level(4), u32::MAX as u64);
-    }
-
-    #[test]
-    fn slot_in_index_reads_expected_byte() {
-        let idx = 0xAABB_CCDD_u64; // leaf_idx
-        assert_eq!(slot_in_index(idx, 1), 0xDD);
-        assert_eq!(slot_in_index(idx, 2), 0xCC);
-        assert_eq!(slot_in_index(idx, 3), 0xBB);
-        assert_eq!(slot_in_index(idx, 4), 0xAA);
-    }
-
-    /// A unit of `lba_count` LBAs at `pba`, as onyx's writer builds it: every
-    /// per-unit field derived from `pba` so all members of one unit agree.
-    fn unit_val(pba: u64, lba_count: u16, offset: u16, seq: u64, birth: u64) -> L2pValue {
-        let mut x = [0u8; LEAF_VALUE_SIZE];
-        x[0..8].copy_from_slice(&pba.to_be_bytes());
-        x[8] = u8::from(lba_count > 1);
-        x[9..13].copy_from_slice(&(1024 + (pba as u32 & 0xFFF)).to_be_bytes());
-        x[13..17].copy_from_slice(&(u32::from(lba_count) * 4096).to_be_bytes());
-        x[17..19].copy_from_slice(&lba_count.to_be_bytes());
-        x[19..21].copy_from_slice(&offset.to_be_bytes());
-        x[21..25].copy_from_slice(&(pba as u32 ^ 0x5A5A_5A5A).to_be_bytes());
-        x[28..36].copy_from_slice(&seq.to_be_bytes());
-        x[36..44].copy_from_slice(&birth.to_be_bytes());
-        L2pValue(x)
-    }
-
-    fn slot_unit_idx(p: &Page, slot: usize) -> u8 {
-        p.payload()[leaf_compact::entry_offset(slot)]
-    }
-
-    /// The incompressible-data shape: one unit per LBA fills the dict to its
-    /// 128 cap with every unit live. An overwrite must reuse the slot's own
-    /// (now dead) dict entry instead of rebuilding the page.
-    #[test]
-    fn full_dict_overwrite_reuses_dead_unit_in_place() {
-        leaf_compact::TEST_FORCE_UNIT_REUSE.with(|f| f.set(Some(true)));
-        let mut p = mk_leaf();
-        for s in 0..LEAF_ENTRY_COUNT {
-            let s64 = s as u64;
-            leaf_set(
-                &mut p,
-                s,
-                &unit_val(10_000 + s64, 1, 0, 100 + s64, 50 + s64),
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            p.payload()[LEAF_BITMAP_BYTES] as usize,
-            leaf_compact::MAX_UNITS_PER_LEAF
-        );
-        let before: Vec<_> = (0..LEAF_ENTRY_COUNT)
-            .map(|s| leaf_value_at(&p, s).unwrap())
-            .collect();
-        let idx5 = slot_unit_idx(&p, 5);
-        let reuses = leaf_compact::leaf_unit_stats().in_place_reuses;
-
-        let new = unit_val(20_000, 1, 0, 900, 800);
-        assert_eq!(leaf_set(&mut p, 5, &new).unwrap(), before[5]);
-
-        assert_eq!(leaf_value_at(&p, 5).unwrap(), Some(new));
-        assert_eq!(
-            slot_unit_idx(&p, 5),
-            idx5,
-            "a compaction would renumber slot 5"
-        );
-        assert_eq!(
-            p.payload()[LEAF_BITMAP_BYTES] as usize,
-            leaf_compact::MAX_UNITS_PER_LEAF
-        );
-        assert!(leaf_compact::leaf_unit_stats().in_place_reuses > reuses);
-        for s in (0..LEAF_ENTRY_COUNT).filter(|&s| s != 5) {
-            assert_eq!(leaf_value_at(&p, s).unwrap(), before[s], "slot {s}");
-        }
-        // A unit still shared with another live slot is not reusable: slot 6
-        // joins slot 7's unit, then slot 7 moves on — slot 6 keeps it alive.
-        let shared = before[7].unwrap();
-        leaf_set(&mut p, 6, &shared).unwrap();
-        let moved = unit_val(30_000, 1, 0, 901, 801);
-        leaf_set(&mut p, 7, &moved).unwrap();
-        assert_eq!(leaf_value_at(&p, 6).unwrap(), Some(shared));
-        assert_eq!(leaf_value_at(&p, 7).unwrap(), Some(moved));
-    }
-
-    /// Random set/clear traffic over single- and multi-LBA units, with PBAs on
-    /// both sides of the leaf's base (forcing pba rebases), checked against a
-    /// model after every op, under both arms of the reuse knob. The two arms
-    /// must decode to the same leaf.
-    #[test]
-    fn leaf_set_matches_model_with_and_without_unit_reuse() {
-        use rand::{Rng, SeedableRng};
-        let run = |reuse: bool| -> Vec<Option<L2pValue>> {
-            leaf_compact::TEST_FORCE_UNIT_REUSE.with(|f| f.set(Some(reuse)));
-            let reuses = leaf_compact::leaf_unit_stats().in_place_reuses;
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x1EAF_2EB5);
-            let mut p = mk_leaf();
-            let mut model: Vec<Option<L2pValue>> = vec![None; LEAF_ENTRY_COUNT];
-            let mut seq = 1_000u64;
-            for op in 0..20_000 {
-                seq += 1;
-                let s = rng.gen_range(0..LEAF_ENTRY_COUNT);
-                if rng.gen_range(0..16) == 0 {
-                    assert_eq!(
-                        leaf_clear(&mut p, s).unwrap(),
-                        model[s],
-                        "op {op} clear {s}"
-                    );
-                    model[s] = None;
-                    continue;
-                }
-                // 7 in 8 writes are single-LBA units (the raw-split shape);
-                // the rest a multi-LBA unit landing on a run of slots.
-                let n: u16 = if rng.gen_range(0..8) == 0 {
-                    rng.gen_range(2..=8)
-                } else {
-                    1
-                };
-                let pba = 1_000_000 + rng.gen_range(0..2_000_000u64);
-                let birth = seq / 2;
-                for k in 0..n as usize {
-                    let slot = s + k;
-                    if slot >= LEAF_ENTRY_COUNT {
-                        break;
-                    }
-                    let v = unit_val(pba, n, k as u16, seq, birth);
-                    assert_eq!(
-                        leaf_set(&mut p, slot, &v).unwrap(),
-                        model[slot],
-                        "op {op} slot {slot}"
-                    );
-                    model[slot] = Some(v);
-                }
-                if op % 512 == 0 {
-                    for t in 0..LEAF_ENTRY_COUNT {
-                        assert_eq!(leaf_value_at(&p, t).unwrap(), model[t], "op {op} slot {t}");
-                    }
-                }
+    fn a_child_comes_once_with_all_its_slots() {
+        let mut p = index(1);
+        assert_eq!(index_children(&p).count(), 0);
+        for (slots, pid) in [(0..4, 7), (4..5, 8), (6..8, 9), (255..256, 10)] {
+            for slot in slots {
+                index_set_child(&mut p, slot, pid);
             }
-            assert_eq!(
-                leaf_entry_count(&p) as usize,
-                model.iter().flatten().count()
-            );
-            if reuse {
-                // Other tests can only add to the counter, never hide a miss.
-                assert!(leaf_compact::leaf_unit_stats().in_place_reuses > reuses + 500);
-            }
-            (0..LEAF_ENTRY_COUNT)
-                .map(|t| leaf_value_at(&p, t).unwrap())
-                .collect()
-        };
-        let off = run(false);
-        let on = run(true);
-        leaf_compact::TEST_FORCE_UNIT_REUSE.with(|f| f.set(None));
-        assert_eq!(off, on);
+        }
+        let children: Vec<_> = index_children(&p).collect();
+        assert_eq!(children, [(0..4, 7), (4..5, 8), (6..8, 9), (255..256, 10)]);
+    }
+
+    #[test]
+    fn an_lba_is_the_path_to_its_leaf() {
+        assert_eq!(tree_lbas(1), 256 * 128);
+        assert_eq!(tree_lbas(4), 1 << 39);
+        let lba = (0x12_34_56_78 << SLOT_SHIFT) | 0x7F;
+        let path: Vec<usize> = (1..=4).map(|level| slot_of(lba, level)).collect();
+        assert_eq!(path, [0x78, 0x56, 0x34, 0x12]);
     }
 }

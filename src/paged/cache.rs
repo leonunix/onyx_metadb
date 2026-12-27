@@ -16,8 +16,7 @@ use crate::cache::{DEFAULT_PAGE_CACHE_BYTES, PageCache};
 use crate::error::{MetaDbError, Result};
 use crate::page::{Page, PageType};
 use crate::page_store::PageStore;
-use crate::paged::format::{LEAF_BITMAP_BYTES, init_index, init_leaf, page_level};
-use crate::paged::leaf_compact;
+use crate::paged::format::{L2pKeys, init_index, init_leaf, page_level};
 use crate::paged::read_view::{PageIdMap, PageIdSet, ReadOverlay, ReadOverlayShard};
 use crate::types::{Lsn, NULL_PAGE, PageId};
 
@@ -110,11 +109,12 @@ pub struct PageBuf {
     page_store: Arc<PageStore>,
     page_cache: Arc<PageCache>,
     alloc_pool: Vec<PageId>,
-    /// Every allocation batch taken since the last [`Self::begin_batch_window`]
-    /// (the checkpoint sample). Outside the tree lock so the checkpoint can
-    /// read it at manifest time: those pages feed only post-sample COWs, which
-    /// the manifest being written never references.
-    batch_log: Arc<parking_lot::Mutex<Vec<PageId>>>,
+    /// What the pool had at the last [`Self::begin_batch_window`] (the checkpoint
+    /// sample) and every batch it took since, without what went back to the page
+    /// store. Outside the tree lock so the checkpoint can read it at manifest time:
+    /// those pages feed only post-sample COWs, which the manifest being written
+    /// never references. The ones that went back may be anyone's by then.
+    batch_log: Arc<parking_lot::Mutex<PageIdSet>>,
     pages: PageIdMap<Slot>,
     read_overlay_shards: Vec<Arc<ReadOverlayShard>>,
     read_overlay_updates: PageIdSet,
@@ -146,7 +146,7 @@ impl PageBuf {
             page_store,
             page_cache,
             alloc_pool: Vec::new(),
-            batch_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            batch_log: Arc::default(),
             pages: PageIdMap::default(),
             read_overlay_shards: ReadOverlay::empty_shards(),
             read_overlay_updates: PageIdSet::default(),
@@ -254,7 +254,7 @@ impl PageBuf {
             pid
         } else {
             self.alloc_pool = self.page_store.allocate_batch(LOCAL_ALLOC_RUN_PAGES)?;
-            self.batch_log.lock().extend_from_slice(&self.alloc_pool);
+            self.batch_log.lock().extend(&self.alloc_pool);
             self.alloc_pool.pop().ok_or_else(|| {
                 MetaDbError::Corruption("paged page allocator returned an empty batch".into())
             })?
@@ -281,6 +281,10 @@ impl PageBuf {
         }
 
         let count = self.alloc_pool.len();
+        {
+            let mut log = self.batch_log.lock();
+            self.alloc_pool.iter().for_each(|pid| _ = log.remove(pid));
+        }
         // Clear only after PageStore accepted the whole batch. `free_many` is
         // validation-first, so an error leaves both owners unchanged.
         self.page_store.free_many(&self.alloc_pool, generation)?;
@@ -294,8 +298,8 @@ impl PageBuf {
 
     /// Start a new batch window (the caller holds the tree exclusively, so no
     /// batch can straddle it) and hand out the log it fills.
-    pub(crate) fn begin_batch_window(&self) -> Arc<parking_lot::Mutex<Vec<PageId>>> {
-        self.batch_log.lock().clear();
+    pub(crate) fn begin_batch_window(&self) -> Arc<parking_lot::Mutex<PageIdSet>> {
+        *self.batch_log.lock() = self.alloc_pool.iter().copied().collect();
         self.batch_log.clone()
     }
 
@@ -369,32 +373,6 @@ impl PageBuf {
     pub fn clone_private(&mut self, src: PageId, generation: Lsn) -> Result<PageId> {
         let new_pid = self.allocate_local()?;
         let mut page = self.read(src)?.clone();
-        if matches!(page.header()?.page_type, PageType::PagedLeaf) {
-            let payload = page.payload();
-            let version = payload[LEAF_BITMAP_BYTES + 1];
-            if version != leaf_compact::COMPACT_VERSION {
-                return Err(MetaDbError::Corruption(format!(
-                    "paged clone_private source leaf {src} -> {new_pid} lsn {generation}: compact leaf version {version} != {} (key_count={}, page_gen={}, birth={}, payload0={:02x?})",
-                    leaf_compact::COMPACT_VERSION,
-                    page.key_count(),
-                    page.generation(),
-                    page.birth_lsn(),
-                    &payload[..32],
-                )));
-            }
-            let unit_count = payload[LEAF_BITMAP_BYTES] as usize;
-            let cap = leaf_compact::max_units_per_payload(payload.len())
-                .min(leaf_compact::MAX_UNITS_PER_LEAF);
-            if unit_count > cap {
-                return Err(MetaDbError::Corruption(format!(
-                    "paged clone_private source leaf {src} -> {new_pid} lsn {generation}: compact leaf unit_count {unit_count} exceeds payload capacity {cap} (key_count={}, page_gen={}, birth={}, payload0={:02x?})",
-                    page.key_count(),
-                    page.generation(),
-                    page.birth_lsn(),
-                    &payload[..32],
-                )));
-            }
-        }
         page.set_generation(generation);
         // The clone is a NEW page version born at this COW lsn — stamp its
         // immutable birth-LSN.
@@ -403,7 +381,7 @@ impl PageBuf {
         Ok(new_pid)
     }
 
-    /// Allocate a fresh leaf, initialize it, cache as dirty. Stamps
+    /// Allocate a fresh leaf, cache as dirty; the caller must fill it. Stamps
     /// `page.generation = 0` so the WAL-apply idempotency guard treats
     /// newly-allocated tree pages as untouched by any WAL op; stamps the
     /// immutable `birth_lsn = generation` (the creating LSN of this page
@@ -421,10 +399,10 @@ impl PageBuf {
     /// Allocate a fresh index page at `level`, initialize it (all children
     /// NULL_PAGE), cache as dirty. See [`alloc_leaf`](Self::alloc_leaf)
     /// for why the generation is stamped as 0 and birth_lsn as `generation`.
-    pub fn alloc_index(&mut self, generation: Lsn, level: u8) -> Result<PageId> {
+    pub fn alloc_index(&mut self, generation: Lsn, level: u8, keys: L2pKeys) -> Result<PageId> {
         let pid = self.allocate_local()?;
         let mut page = Page::zeroed();
-        init_index(&mut page, 0, level);
+        init_index(&mut page, 0, level, keys);
         page.set_birth_lsn(generation);
         self.pages_insert(pid, Slot::Dirty(Arc::new(page)));
         Ok(pid)
@@ -437,26 +415,13 @@ impl PageBuf {
         self.pages_remove(pid);
     }
 
-    /// Drop every page from the local cache without touching the shared
-    /// `PageCache` or the on-disk refcounts. Used by `attach_subtree_root`
-    /// () when the tree's root is swapped out from under it: every
-    /// page pid held in `self.pages` is about to refer to a different
-    /// subtree, so the dirty-flag tracking would be wrong. The caller is
-    /// responsible for making sure the old root was already flushed.
-    pub fn forget_all(&mut self) {
-        self.pages.clear();
-        self.read_overlay_shards = ReadOverlay::empty_shards();
-        self.read_overlay_updates.clear();
-        self.clean_pages.clear();
-        self.dirty_pages.clear();
-    }
-
     /// Return `pid` to the page store's free list, stamping with
     /// `generation`. Low-level — skips refcount accounting. Use
     /// [`decref`](Self::decref) instead for shared pages.
     pub fn free(&mut self, pid: PageId, generation: Lsn) -> Result<()> {
         self.pages_remove(pid);
         self.page_cache.invalidate(pid);
+        self.batch_log.lock().remove(&pid);
         self.page_store.free(pid, generation)?;
         Ok(())
     }

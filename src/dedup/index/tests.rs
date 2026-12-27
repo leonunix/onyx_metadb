@@ -791,6 +791,14 @@ fn has_room_stops_before_the_table_starts_dropping_puts() {
     checkpoint(&idx, 1);
     assert_eq!(idx.recount().unwrap(), stored, "none dropped");
     assert!(!idx.has_room());
+
+    // The count is not stored: a reopened index has to find out how full it is.
+    let (pages, root) = (idx.page_store.clone(), idx.meta_page_id());
+    let cache = Arc::new(PageCache::new(pages.clone(), 16 << 20));
+    let idx = DedupIndex::open(pages, cache, root, 16, 4).unwrap();
+    assert_eq!(idx.approx_len(), stored);
+    assert!(!idx.has_room());
+
     idx.stage_delete(2, &0u64.to_be_bytes(), stored).unwrap();
     checkpoint(&idx, 2);
     assert!(idx.has_room());

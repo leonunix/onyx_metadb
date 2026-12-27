@@ -1,4 +1,5 @@
 use super::*;
+use crate::refcount::GROUP_PBAS;
 use tempfile::TempDir;
 
 fn make_shard() -> (TempDir, RcShard) {
@@ -10,9 +11,12 @@ fn make_shard_with_cache_bytes(cache_bytes: u64) -> (TempDir, RcShard) {
     let path = dir.path().join("pages");
     let page_store = Arc::new(PageStore::create(&path).unwrap());
     let page_cache = Arc::new(PageCache::new(page_store.clone(), cache_bytes));
-    let s = RcShard::create(page_store, page_cache).unwrap();
+    let s = RcShard::create(page_store, page_cache, RcKeys::WHOLE).unwrap();
     (dir, s)
 }
+
+/// Blocks this far apart never share a page.
+const GROUP: u64 = GROUP_PBAS as u64;
 
 // Most tests don't care which BFG a stage lands in — use slot 0 (bfg=0).
 const T0: crate::types::Bfg = 0;
@@ -49,13 +53,13 @@ fn active_slot_mask_keeps_open_and_nonempty_maps() {
     assert_eq!(active, 0b1011);
     assert_eq!(
         scan_active_locked_pending(&slots, active, 10),
-        (1, 25, true)
+        Some(1)
     );
-    // A zero-net entry is still semantically active: its presence and LSN
-    // participate in replay-skip and merged-entry generation decisions.
+    // A zero-net entry is still semantically active: its presence takes part in
+    // the replay-skip decision.
     assert_eq!(
         scan_active_locked_pending(&slots, active, 20),
-        (0, 31, true)
+        Some(0)
     );
 }
 
@@ -229,18 +233,18 @@ fn streaming_checkpoint_bounds_overlay_and_releases_chunk_page_arcs() {
     // no cache Arc can keep the page alive.
     let (_d, s) = make_shard_with_cache_bytes(0);
     for page_idx in 0..PAGE_COUNT {
-        let pba = (page_idx * ENTRIES_PER_PAGE + 7) as Pba;
+        let pba = page_idx as Pba * GROUP + 7;
         s.stage(T0, pba, 1, 100 + page_idx as u64).unwrap();
     }
 
     let hook = Arc::new(StreamingCheckpointTestHook::new(false));
     *s.streaming_checkpoint_test_hook.lock() = Some(hook.clone());
     let ckpt = s
-        .begin_checkpoint_streaming_capped(T0, CHUNK_PAGES)
+        .begin_checkpoint_streaming_capped(T0, CHUNK_PAGES, None)
         .unwrap();
 
     assert_eq!(ckpt.data_pages_count(), PAGE_COUNT);
-    assert!(ckpt.staged.pages.is_empty());
+    assert!(ckpt.staged.is_empty());
     let stream = ckpt.streaming_write_stats();
     assert_eq!(stream.calls, 3);
     assert_eq!(stream.pages, PAGE_COUNT as u64);
@@ -263,7 +267,7 @@ fn streaming_checkpoint_bounds_overlay_and_releases_chunk_page_arcs() {
 fn stage_batch_retries_when_streaming_checkpoint_moves_a_later_chunk() {
     let (_d, s) = make_shard();
     let p0 = 7;
-    let p1 = (ENTRIES_PER_PAGE + 7) as Pba;
+    let p1 = GROUP + 7;
     s.array
         .apply_deltas(vec![
             (
@@ -290,7 +294,7 @@ fn stage_batch_retries_when_streaming_checkpoint_moves_a_later_chunk() {
     *s.streaming_checkpoint_test_hook.lock() = Some(checkpoint_hook.clone());
     let checkpoint = {
         let s = s.clone();
-        std::thread::spawn(move || s.begin_checkpoint_streaming_capped(0, 1))
+        std::thread::spawn(move || s.begin_checkpoint_streaming_capped(0, 1, None))
     };
     checkpoint_hook.after_first_chunk.wait();
 
@@ -324,13 +328,13 @@ fn stage_batch_retries_when_streaming_checkpoint_moves_a_later_chunk() {
 fn streaming_chunk_stage_error_cleans_published_pages_and_fresh_reservations() {
     let (_d, s) = make_shard();
     let p0 = 7;
-    let p1 = (ENTRIES_PER_PAGE + 7) as Pba;
+    let p1 = GROUP + 7;
     s.delta_slots[0].lock().merge(p0, 1, 100);
     s.delta_slots[0]
         .lock()
         .merge(p1, i64::from(u32::MAX) + 1, 101);
 
-    let err = s.begin_checkpoint_streaming_capped(0, 2).err().unwrap();
+    let err = s.begin_checkpoint_streaming_capped(0, 2, None).err().unwrap();
     assert!(matches!(err, MetaDbError::InvalidArgument(_)));
     assert_eq!(s.array.staged_overlay_len(), 0);
     assert_eq!(s.allocated_data_pages(), 0);
@@ -345,28 +349,25 @@ fn streaming_chunk_stage_error_cleans_published_pages_and_fresh_reservations() {
 fn streaming_later_chunk_stage_error_reclaims_prior_fresh_page() {
     let (_d, s) = make_shard();
     let first = 7;
-    let second = (ENTRIES_PER_PAGE + 7) as Pba;
+    let second = GROUP + 7;
     s.delta_slots[0].lock().merge(first, 1, 100);
     s.delta_slots[0]
         .lock()
         .merge(second, i64::from(u32::MAX) + 1, 101);
 
-    let err = s.begin_checkpoint_streaming_capped(0, 1).err().unwrap();
+    let err = s.begin_checkpoint_streaming_capped(0, 1, None).err().unwrap();
     assert!(matches!(err, MetaDbError::InvalidArgument(_)));
 
     // Chunk 1 completed its write, but no meta-chain submission started. Its
     // fresh page is therefore unreachable and must be detached and restored
     // alongside chunk 2's still-pending delta.
-    assert_eq!(s.array.get(first).unwrap().rc, 0);
+    assert_eq!(s.array.get(first).unwrap(), 0);
     assert_eq!(s.get(first).unwrap(), 1);
     assert_eq!(s.delta_slots[0].lock().get(first).unwrap().delta, 1);
     assert_eq!(
         s.delta_slots[0].lock().get(second).unwrap().delta,
         i64::from(u32::MAX) + 1
     );
-    let page_table = s.array.page_table_snapshot();
-    assert_eq!(page_table[0], 0);
-    assert_eq!(page_table.get(1).copied().unwrap_or(0), 0);
     assert_eq!(s.allocated_data_pages(), 0);
     assert_eq!(s.array.staged_overlay_len(), 0);
 }
@@ -375,7 +376,7 @@ fn streaming_later_chunk_stage_error_reclaims_prior_fresh_page() {
 fn streaming_later_chunk_write_error_reclaims_all_fresh_pages() {
     let (_d, s) = make_shard();
     let first = 7;
-    let second = (ENTRIES_PER_PAGE + 7) as Pba;
+    let second = GROUP + 7;
     s.stage(T0, first, 1, 100).unwrap();
     s.stage(T0, second, 1, 101).unwrap();
 
@@ -383,9 +384,9 @@ fn streaming_later_chunk_write_error_reclaims_all_fresh_pages() {
     hook.fail_before_write_chunk(1);
     *s.streaming_checkpoint_test_hook.lock() = Some(hook);
 
-    let err = s.begin_checkpoint_streaming_capped(T0, 1).err().unwrap();
+    let err = s.begin_checkpoint_streaming_capped(T0, 1, None).err().unwrap();
     assert!(matches!(err, MetaDbError::InjectedFault(_)));
-    assert_eq!(s.array.page_table_snapshot(), vec![0, 0]);
+    assert!(s.array.iter_live().unwrap().is_empty());
     assert_eq!(s.allocated_data_pages(), 0);
     assert_eq!(s.array.staged_overlay_len(), 0);
     assert_eq!(s.delta_slots[0].lock().get(first).unwrap().delta, 1);
@@ -395,36 +396,49 @@ fn streaming_later_chunk_write_error_reclaims_all_fresh_pages() {
 }
 
 #[test]
-fn streaming_abort_keeps_written_existing_pages_and_restores_only_fresh_deltas() {
+fn streaming_abort_restores_every_page_and_delta() {
     let (_d, s) = make_shard();
     let existing = 7;
-    let fresh = (ENTRIES_PER_PAGE + 7) as Pba;
-    s.array
-        .apply_deltas(vec![(
-            existing,
-            Pending {
-                delta: 1,
-                last_lsn: 100,
-            },
-        )])
-        .unwrap();
+    let fresh = GROUP + 7;
+    s.stage(0, existing, 1, 100).unwrap();
+    s.flush().unwrap();
     s.stage(0, existing, 1, 200).unwrap();
     s.stage(0, fresh, 1, 201).unwrap();
 
-    let ckpt = s.begin_checkpoint_streaming_capped(0, 1).unwrap();
-    assert_eq!(s.get(existing).unwrap(), 2);
-    assert_eq!(s.get(fresh).unwrap(), 1);
-    s.abort_checkpoint(ckpt, 0);
+    let ckpt = s.begin_checkpoint_streaming_capped(0, 1, None).unwrap();
+    assert_eq!([existing, fresh].map(|pba| s.array.get(pba).unwrap()), [2, 1]);
+    assert_eq!(s.pending_delta_count(), 0);
+    s.abort_checkpoint(ckpt);
 
-    // Existing bytes already completed their write and remain authoritative;
-    // restoring their delta would transiently double-count before restart.
-    assert!(s.delta_slots[0].lock().get(existing).is_none());
-    assert_eq!(s.get(existing).unwrap(), 2);
-    // A fresh pid can be detached and freed exactly, so its pending delta is
-    // restored for the fatal cycle's diagnostic in-memory view.
-    assert_eq!(s.delta_slots[0].lock().get(fresh).unwrap().delta, 1);
-    assert_eq!(s.get(fresh).unwrap(), 1);
+    // Its pages were written, but nothing refers to them any more.
+    assert_eq!([existing, fresh].map(|pba| s.array.get(pba).unwrap()), [1, 0]);
     assert_eq!(s.allocated_data_pages(), 1);
+    assert_eq!(s.pending_delta_count(), 2);
+    assert_eq!([existing, fresh].map(|pba| s.get(pba).unwrap()), [2, 1]);
+
+    // And the next checkpoint does it all over again.
+    let ckpt = s.begin_checkpoint_streaming_capped(0, 1, None).unwrap();
+    assert_eq!(ckpt.data_pages_count(), 2);
+    assert_eq!([existing, fresh].map(|pba| s.array.get(pba).unwrap()), [2, 1]);
+}
+
+/// The slots are a ring: the one with the lower index can have the later BFG.
+#[test]
+fn a_fold_of_all_slots_takes_the_deltas_of_a_block_in_their_order() {
+    for flush in [false, true] {
+        let (_d, s) = make_shard();
+        let last = crate::bfg::BFG_SIZE as u64 - 1;
+        s.stage(last, 10, 1, 100).unwrap();
+        s.stage(last + 1, 10, -1, 101).unwrap();
+        let clamps = clamped();
+        if flush {
+            s.flush().unwrap();
+        } else {
+            s.begin_checkpoint_all_slots(false).unwrap();
+        }
+        assert_eq!(s.array.get(10).unwrap(), 0);
+        assert_eq!(clamped(), clamps);
+    }
 }
 
 #[test]
@@ -433,13 +447,8 @@ fn flush_moves_pending_to_array() {
     s.stage(T0, 10, 5, 100).unwrap();
     s.flush().unwrap();
     assert_eq!(s.get(10).unwrap(), 5);
-    assert_eq!(
-        s.get_entry(10).unwrap(),
-        RcEntry {
-            rc: 5,
-            birth_lsn: 100
-        }
-    );
+    assert_eq!(s.array.get_with_page_lsn(10).unwrap(), (5, 100));
+    assert_eq!(s.pending_delta_count(), 0);
 }
 
 fn clamped() -> u64 {
@@ -529,25 +538,6 @@ fn stage_overflow_still_errors() {
 }
 
 #[test]
-fn zero_to_one_to_zero_to_one_birth_lsn() {
-    let (_d, s) = make_shard();
-    s.stage(T0, 10, 1, 100).unwrap();
-    s.flush().unwrap();
-    s.stage(T0, 10, -1, 101).unwrap();
-    s.flush().unwrap();
-    assert_eq!(s.get_entry(10).unwrap(), RcEntry::ZERO);
-    s.stage(T0, 10, 1, 200).unwrap();
-    s.flush().unwrap();
-    assert_eq!(
-        s.get_entry(10).unwrap(),
-        RcEntry {
-            rc: 1,
-            birth_lsn: 200
-        }
-    );
-}
-
-#[test]
 fn iter_live_flushed_skips_zero() {
     let (_d, s) = make_shard();
     s.stage(T0, 1, 1, 1).unwrap();
@@ -568,7 +558,7 @@ fn round_trip_via_open() {
     {
         let page_store = Arc::new(PageStore::create(&path).unwrap());
         let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-        let s = RcShard::create(page_store, page_cache).unwrap();
+        let s = RcShard::create(page_store, page_cache, RcKeys::WHOLE).unwrap();
         s.stage(T0, 10, 5, 100).unwrap();
         s.stage(T0, 20, 2, 200).unwrap();
         s.flush().unwrap();
@@ -577,10 +567,9 @@ fn round_trip_via_open() {
     }
     let page_store = Arc::new(PageStore::open(&path).unwrap());
     let page_cache = Arc::new(PageCache::new(page_store.clone(), 16 * 1024 * 1024));
-    let s = RcShard::open(page_store, page_cache, meta_page_id).unwrap();
+    let s = RcShard::open(page_store, page_cache, RcKeys::WHOLE, meta_page_id).unwrap();
     assert_eq!(s.get(10).unwrap(), 5);
     assert_eq!(s.get(20).unwrap(), 2);
-    assert_eq!(s.get_entry(10).unwrap().birth_lsn, 100);
 }
 
 #[test]
@@ -594,7 +583,7 @@ fn begin_checkpoint_all_slots_stages_without_overwriting_disk() {
     assert_eq!(s.get(20).unwrap(), 3);
     assert!(s.allocated_data_pages() >= 1);
     assert!(!ckpt.is_empty());
-    s.abort_checkpoint(ckpt, 0);
+    s.abort_checkpoint(ckpt);
     assert_eq!(s.get(10).unwrap(), 5);
     assert_eq!(s.get(20).unwrap(), 3);
 }
@@ -603,18 +592,18 @@ fn begin_checkpoint_all_slots_stages_without_overwriting_disk() {
 fn checkpoint_pipeline_round_trips_through_disk() {
     let (_d, s) = make_shard();
     s.stage(T0, 7, 2, 50).unwrap();
-    s.stage(T0, 800, 4, 60).unwrap();
+    s.stage(T0, GROUP, 4, 60).unwrap();
 
     let ckpt = s.begin_checkpoint_all_slots(false).unwrap();
     assert!(!ckpt.is_empty());
-    assert_eq!(ckpt.fresh_page_ids().len(), 2);
+    assert_eq!(ckpt.new_page_ids().len(), 2);
 
     s.array.write_staged_pages(&ckpt.staged).unwrap();
     let map = s.build_map().unwrap().expect("fold changed the table");
     s.array.page_store().write_sealed_page_runs(map.sealed().to_vec()).unwrap();
     s.install_map(map);
     assert_eq!(s.get(7).unwrap(), 2);
-    assert_eq!(s.get(800).unwrap(), 4);
+    assert_eq!(s.get(GROUP).unwrap(), 4);
 }
 
 #[test]
@@ -626,11 +615,10 @@ fn abort_then_retry_does_not_double_apply_via_replay_skip() {
     s.array.write_staged_pages(&ckpt.staged).unwrap();
     // Abort remains legal after data-page IO: the published map still names
     // the old page table and the fold wrote only fresh pids.
-    s.abort_checkpoint(ckpt, 0);
+    s.abort_checkpoint(ckpt);
     assert_eq!(s.get(10).unwrap(), 5, "value still observable post-abort");
     s.flush().unwrap();
     assert_eq!(s.get(10).unwrap(), 5, "no double-apply on retry");
-    assert_eq!(s.get_entry(10).unwrap().birth_lsn, 100);
 }
 
 #[test]
@@ -640,7 +628,7 @@ fn empty_checkpoint_is_no_op() {
     assert!(ckpt.is_empty());
     assert!(s.build_map().unwrap().is_none(), "nothing folded, no map");
     let ckpt2 = s.begin_checkpoint_all_slots(false).unwrap();
-    s.abort_checkpoint(ckpt2, 0);
+    s.abort_checkpoint(ckpt2);
 }
 
 #[test]
@@ -650,7 +638,7 @@ fn many_ops_one_shard_correctness() {
     let mut model: HashMap<Pba, i64> = HashMap::new();
     let ops: Vec<(Pba, i64, Lsn)> = (1u64..1000)
         .map(|i| {
-            let pba = (i * 7) % (super::super::ENTRIES_PER_PAGE as u64 * 5);
+            let pba = (i * 7) % 1700 * 50;
             let delta = if i % 3 == 0 { -1i64 } else { 1i64 };
             (pba, delta, i)
         })
@@ -933,7 +921,7 @@ fn persist_checkpoint_overlay_serves_reads_leaves_base_untouched() {
     s.stage(0, 20, 1, 101).unwrap();
     s.stage(0, 10, -1, 102).unwrap(); // pba 10 net = +2
 
-    let ckpt = s.begin_checkpoint_streaming_persist(0, 26, 0, 200).unwrap();
+    let ckpt = s.begin_checkpoint_streaming_persist(0, 0, 200).unwrap();
     assert!(ckpt.has_segment());
     let seg = ckpt.segment().unwrap().clone();
     assert_eq!(seg.records, 2); // pba 10 and 20 (10 merged to one record)
@@ -944,8 +932,8 @@ fn persist_checkpoint_overlay_serves_reads_leaves_base_untouched() {
     assert_eq!(s.get_consistent(10).unwrap(), 2);
     assert_eq!(s.get_many(&[10, 20]).unwrap(), vec![2, 1]);
     // The base array was NOT folded.
-    assert_eq!(s.array.get(10).unwrap().rc, 0);
-    assert_eq!(s.array.get(20).unwrap().rc, 0);
+    assert_eq!(s.array.get(10).unwrap(), 0);
+    assert_eq!(s.array.get(20).unwrap(), 0);
     // Directory mirror has one descriptor; durable head not set until the flush
     // commits it.
     assert_eq!(s.segment_count(), 1);
@@ -962,7 +950,7 @@ fn persist_checkpoint_overlay_serves_reads_leaves_base_untouched() {
 #[test]
 fn persist_empty_slot_is_noop() {
     let (_d, s) = make_shard();
-    let ckpt = s.begin_checkpoint_streaming_persist(0, 26, 0, 0).unwrap();
+    let ckpt = s.begin_checkpoint_streaming_persist(0, 0, 0).unwrap();
     assert!(!ckpt.has_segment());
     assert!(ckpt.is_empty());
     assert_eq!(s.segment_count(), 0);
@@ -990,7 +978,7 @@ fn persist_multiple_bfg_cycles_rc_matches_model() {
             lsn += 1;
         }
         // Append a durable segment; keep it un-committed (overlay stays live).
-        let ckpt = s.begin_checkpoint_streaming_persist(bfg, 26, 0, lsn).unwrap();
+        let ckpt = s.begin_checkpoint_streaming_persist(bfg, 0, lsn).unwrap();
         assert!(ckpt.has_segment());
         // rc read must equal the eager model at every step.
         for pba in 0..24u64 {
@@ -1009,7 +997,7 @@ fn stage_after_persist_sees_overlay_in_merged_prev() {
     let (_d, s) = make_shard();
     // Build overlay: pba 42 rc = 5.
     s.stage(0, 42, 5, 100).unwrap();
-    s.begin_checkpoint_streaming_persist(0, 26, 0, 200).unwrap();
+    s.begin_checkpoint_streaming_persist(0, 0, 200).unwrap();
     assert_eq!(s.get(42).unwrap(), 5);
     assert!(!s.overlay_is_empty());
 
@@ -1028,14 +1016,14 @@ fn persist_abort_restores_slot_and_clears_overlay() {
     let (_d, s) = make_shard();
     s.stage(0, 10, 4, 100).unwrap();
     s.stage(0, 11, 2, 101).unwrap();
-    let ckpt = s.begin_checkpoint_streaming_persist(0, 26, 0, 200).unwrap();
+    let ckpt = s.begin_checkpoint_streaming_persist(0, 0, 200).unwrap();
     let seg = ckpt.segment().unwrap().clone();
     assert!(!s.overlay_is_empty());
     assert_eq!(s.segment_count(), 1);
 
     // Abort (pre-manifest): overlay un-published, descriptor popped, slot
     // restored, segment pages freed.
-    s.abort_checkpoint(ckpt, 0);
+    s.abort_checkpoint(ckpt);
     assert!(s.overlay_is_empty());
     assert_eq!(s.segment_count(), 0);
     // Reads see the deltas again via the restored slot.
@@ -1066,13 +1054,13 @@ fn persist_then_condense_folds_base_and_clears_overlay() {
             *model.entry(pba).or_default() += delta;
             lsn += 1;
         }
-        s.begin_checkpoint_streaming_persist(bfg, 26, 0, lsn).unwrap();
+        s.begin_checkpoint_streaming_persist(bfg, 0, lsn).unwrap();
     }
     assert!(!s.overlay_is_empty());
     assert_eq!(s.segment_count(), 3);
     // The base array carries nothing yet (everything lives in segments/overlay).
     for pba in 0..12u64 {
-        assert_eq!(s.array.get(pba).unwrap().rc, 0);
+        assert_eq!(s.array.get(pba).unwrap(), 0);
     }
 
     // Condense (cold all-slot). Folds the 3 segments into the base array and
@@ -1092,13 +1080,13 @@ fn persist_then_condense_folds_base_and_clears_overlay() {
     // Make the fold durable and re-check reads from the on-disk base array.
     s.array.write_staged_pages(&ckpt.staged).unwrap();
     for pba in 0..12u64 {
-        let base = s.array.get(pba).unwrap().rc as i64;
+        let base = s.array.get(pba).unwrap() as i64;
         assert_eq!(base, *model.get(&pba).unwrap_or(&0), "durable base pba {pba}");
     }
 
     // A fresh append after condense starts a new directory generation.
     s.stage(1, 100, 7, lsn + 1).unwrap();
-    let ck2 = s.begin_checkpoint_streaming_persist(1, 26, 0, lsn + 2).unwrap();
+    let ck2 = s.begin_checkpoint_streaming_persist(1, 0, lsn + 2).unwrap();
     assert!(ck2.has_segment());
     assert_eq!(s.segment_count(), 1);
     assert_eq!(s.get(100).unwrap(), 7);
@@ -1111,7 +1099,7 @@ fn condense_abort_restores_overlay_descriptors_and_slot() {
     let (_d, s) = make_shard();
     s.stage(0, 10, 4, 100).unwrap();
     s.stage(0, 11, 2, 101).unwrap();
-    s.begin_checkpoint_streaming_persist(0, 26, 0, 200).unwrap();
+    s.begin_checkpoint_streaming_persist(0, 0, 200).unwrap();
     // Stage more into a different slot (present at condense as drained slot).
     s.stage(1, 12, 5, 300).unwrap();
     assert_eq!(s.segment_count(), 1);
@@ -1123,7 +1111,7 @@ fn condense_abort_restores_overlay_descriptors_and_slot() {
 
     // Abort (pre-manifest): overlay rebuilt from the still-durable segment,
     // descriptors + slot restored.
-    s.abort_checkpoint(ckpt, 0);
+    s.abort_checkpoint(ckpt);
     assert!(!s.overlay_is_empty());
     assert_eq!(s.segment_count(), 1);
     // Reads recover: 10/11 via the rebuilt overlay, 12 via the restored slot.
@@ -1133,12 +1121,11 @@ fn condense_abort_restores_overlay_descriptors_and_slot() {
 }
 
 #[test]
-fn condense_built_outside_fold_lock_lets_stages_through_and_stays_exact() {
+fn condense_builds_before_it_takes_the_fold_lock() {
     let (_d, s) = make_shard();
-    s.set_condense_build_outside_fold(true);
     s.stage(0, 10, 4, 100).unwrap();
     s.stage(0, 11, 2, 101).unwrap();
-    s.begin_checkpoint_streaming_persist(0, 26, 0, 200).unwrap();
+    s.begin_checkpoint_streaming_persist(0, 0, 200).unwrap();
     // The frozen Syncing slot this condense drains.
     s.stage(1, 12, 5, 300).unwrap();
     let hook = Arc::new(CondenseBuildTestHook {
@@ -1146,7 +1133,6 @@ fn condense_built_outside_fold_lock_lets_stages_through_and_stays_exact() {
         resume: std::sync::Barrier::new(2),
     });
     *s.condense_build_test_hook.lock() = Some(hook.clone());
-    let before = condense_builds_outside_fold();
 
     let ckpt = std::thread::scope(|scope| {
         let condense = scope.spawn(|| s.condense(&[1]));
@@ -1158,60 +1144,50 @@ fn condense_built_outside_fold_lock_lets_stages_through_and_stays_exact() {
         s.stage(2, 10, 3, 400).unwrap();
         assert_eq!(s.get_consistent(10).unwrap(), 7);
         assert_eq!(s.get_consistent(12).unwrap(), 5);
-        assert_eq!(s.array.get(10).unwrap().rc, 0, "base unchanged before publish");
+        assert_eq!(s.array.get(10).unwrap(), 0, "base unchanged before publish");
         hook.resume.wait();
         condense.join().unwrap().unwrap()
     });
     assert!(ckpt.is_condense());
-    assert!(condense_builds_outside_fold() > before);
     assert!(s.overlay_is_empty());
     assert_eq!(s.segment_count(), 0);
     assert_eq!(s.get_consistent(10).unwrap(), 7);
     assert_eq!(s.get_consistent(11).unwrap(), 2);
     assert_eq!(s.get_consistent(12).unwrap(), 5);
     s.array.write_staged_pages(&ckpt.staged).unwrap();
-    assert_eq!(s.array.get(10).unwrap().rc, 4, "the Open slot's +3 stays a delta");
-    assert_eq!(s.array.get(11).unwrap().rc, 2);
-    assert_eq!(s.array.get(12).unwrap().rc, 5);
+    assert_eq!(s.array.get(10).unwrap(), 4, "the Open slot's +3 stays a delta");
+    assert_eq!(s.array.get(11).unwrap(), 2);
+    assert_eq!(s.array.get(12).unwrap(), 5);
 }
 
 #[test]
-fn condense_outside_fold_lock_matches_the_locked_fold() {
-    fn run(outside: bool) -> Vec<(u32, u32)> {
-        let (_d, s) = make_shard();
-        s.set_condense_build_outside_fold(outside);
-        let mut lsn = 1u64;
-        let mut model: std::collections::HashMap<Pba, i64> = Default::default();
-        for cycle in 0..4u64 {
-            for pba in (0..900u64).step_by(7) {
-                let cur = *model.get(&pba).unwrap_or(&0);
-                let delta: i64 = match (pba + cycle) % 5 {
-                    0 => 2,
-                    1 => 1,
-                    2 if cur > 0 => -1,
-                    3 if cur > 1 => -2,
-                    _ => 3,
-                };
-                s.stage(cycle, pba, delta, lsn).unwrap();
-                *model.entry(pba).or_default() += delta;
-                lsn += 1;
-            }
-            if cycle < 3 {
-                s.begin_checkpoint_streaming_persist(cycle, 26, 0, lsn).unwrap();
-            }
+fn condense_of_segments_and_slots_agrees_with_a_model() {
+    let (_d, s) = make_shard();
+    let blocks = || (0..900u64).step_by(7).map(|i| i * 97);
+    let mut lsn = 1u64;
+    let mut model: std::collections::HashMap<Pba, i64> = Default::default();
+    for cycle in 0..4u64 {
+        for (i, pba) in blocks().enumerate() {
+            let cur = *model.get(&pba).unwrap_or(&0);
+            let delta: i64 = match (i as u64 + cycle) % 5 {
+                0 => 2,
+                1 => 1,
+                2 if cur > 0 => -1,
+                3 if cur > 1 => -2,
+                _ => 3,
+            };
+            s.stage(cycle, pba, delta, lsn).unwrap();
+            *model.entry(pba).or_default() += delta;
+            lsn += 1;
         }
-        let ckpt = s.condense(&[3]).unwrap();
-        s.array.write_staged_pages(&ckpt.staged).unwrap();
-        (0..900u64)
-            .step_by(7)
-            .map(|pba| {
-                assert_eq!(
-                    i64::from(s.get_consistent(pba).unwrap()),
-                    *model.get(&pba).unwrap_or(&0)
-                );
-                (s.get_consistent(pba).unwrap(), s.array.get(pba).unwrap().rc)
-            })
-            .collect()
+        if cycle < 3 {
+            s.begin_checkpoint_streaming_persist(cycle, 0, lsn).unwrap();
+        }
     }
-    assert_eq!(run(true), run(false));
+    let ckpt = s.condense(&[3]).unwrap();
+    s.array.write_staged_pages(&ckpt.staged).unwrap();
+    for pba in blocks() {
+        assert_eq!(i64::from(s.array.get(pba).unwrap()), model[&pba]);
+        assert_eq!(i64::from(s.get_consistent(pba).unwrap()), model[&pba]);
+    }
 }

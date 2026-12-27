@@ -188,7 +188,7 @@ pub(in crate::db) fn rc_counts(value: &L2pValue) -> bool {
 /// `target_birth == 0` (unstamped) disables the filter for that probe (walk
 /// all). `snap_sid` indexes both the live shard layout and each snapshot's
 /// `l2p_shard_roots` (the shard router is volume-agnostic). The probe reads
-/// the snapshot's immutable root via `get_at_read_only`; the caller holds the
+/// the snapshot's immutable root via `get_at`; the caller holds the
 /// shard `tree.write()` and `apply_gate.read()` excludes `drop_snapshot`, so
 /// the snapshot's pages are stable during the walk.
 fn any_snap_pins(
@@ -204,8 +204,8 @@ fn any_snap_pins(
             continue;
         }
         let snap_root = s.l2p_shard_roots[snap_sid];
-        if let Some(snap_val) = tree.get_at_read_only(snap_root, lba)? {
-            if snap_val == target {
+        if let Some(snap_val) = tree.get_at(snap_root, lba)? {
+            if snap_val.is_same_mapping(&target) {
                 return Ok(true);
             }
         }
@@ -378,7 +378,7 @@ fn stage_rc_net(
     lsn: Lsn,
 ) -> Result<Option<Pba>> {
     let new_is_zero = new_value.0[27] & 0x02 != 0;
-    if prev == Some(new_value) {
+    if prev.is_some_and(|prev| prev.is_same_mapping(&new_value)) {
         return Ok(None);
     }
     let mut net_delta: std::collections::HashMap<Pba, i64> = std::collections::HashMap::new();
@@ -409,7 +409,7 @@ fn stage_rc_net(
 }
 
 /// [`stage_rc_net`] plus the snapshot-pin probe. `tree` is the live shard tree
-/// (write-locked by the caller, read-only here via `get_at_read_only` on
+/// (write-locked by the caller, read-only here via `get_at` on
 /// snapshot roots); `snap_sid` is the L2P shard index. When `snap_infos` is
 /// empty the probe is skipped and both sides decref/incref unconditionally —
 /// callers with no snapshots can bypass this and call [`stage_rc_net`] with
@@ -426,7 +426,7 @@ pub(in crate::db) fn stage_remap_rc(
     snap_infos: &[SnapInfo],
     lsn: Lsn,
 ) -> Result<Option<Pba>> {
-    if prev == Some(new_value) {
+    if prev.is_some_and(|prev| prev.is_same_mapping(&new_value)) {
         return Ok(None);
     }
     let new_is_zero = new_value.0[27] & 0x02 != 0;
@@ -519,8 +519,7 @@ fn stage_delete_decref(
 /// 1. **Tree write lock per shard, not per LBA**: LBAs are bucketed by
 ///    L2P shard once, then each shard's tree is locked once for the
 ///    whole bucket. Onyx's passthrough caller produces contiguous LBAs
-///    that usually land in one shard (and often one leaf, since
-///    `shard_for_key_l2p` hashes `lba >> LEAF_SHIFT`).
+///    that usually land in one shard (and often one leaf, see `L2pKeys`).
 /// 2. **Refcount net delta across the range**: incref/decref pairs that
 ///    cancel within the same range never touch the refcount shard.
 ///    Same per-PBA net-delta collapse that the per-LBA path uses, just
@@ -754,7 +753,7 @@ pub(in crate::db) fn shard_snapshot_pins(
         let view = crate::paged::ReadView::of_durable_root(root, page_cache)?;
         let lbas: Vec<Lba> = candidates.iter().map(|&idx| mappings[idx].0).collect();
         for (&idx, found) in candidates.iter().zip(view.multi_get(&lbas)?) {
-            pinned[idx] = found == Some(mappings[idx].1);
+            pinned[idx] = found.is_some_and(|found| found.is_same_mapping(&mappings[idx].1));
         }
     }
     Ok(pinned)

@@ -21,7 +21,8 @@ const CHUNK: Lba = crate::db::chunked::CHUNK_LBAS;
 fn value(pba: Pba, tag: u32) -> L2pValue {
     let mut value = L2pValue::ZERO;
     value.0[..8].copy_from_slice(&pba.to_be_bytes());
-    value.0[8..12].copy_from_slice(&tag.to_be_bytes());
+    // Any 32 bits go there: the checksum.
+    value.0[21..25].copy_from_slice(&tag.to_be_bytes());
     value
 }
 
@@ -48,7 +49,7 @@ fn mapped_counts(db: &Db) -> BTreeMap<Pba, u32> {
             let view = ReadView::of_durable_root(root, &db.page_cache).unwrap();
             let all = snapshot.released_below..Lba::MAX;
             view.for_each_not_in(&all, &[], |lba, value| {
-                map.insert(lba, value);
+                map.insert(lba, value.with_seq(0)); // see `is_same_mapping`
                 Ok(())
             })
             .unwrap();
@@ -58,7 +59,8 @@ fn mapped_counts(db: &Db) -> BTreeMap<Pba, u32> {
     let mut mappings = BTreeSet::new();
     for vol in db.volumes_snapshot() {
         let own = snapshots.iter().filter(|s| s.vol_ord == vol.ord).map(map_of);
-        let head = db.range_current(vol.ord, ..).unwrap().map(|r| r.unwrap()).collect();
+        let head = db.range_current(vol.ord, ..).unwrap().map(|r| r.unwrap());
+        let head = head.map(|(lba, value)| (lba, value.with_seq(0))).collect();
         let source = snapshots.iter().find(|s| Some(s.id) == vol.source_snapshot());
         let inherited = source.map(map_of).unwrap_or_default();
         for map in own.chain([head]) {
@@ -186,6 +188,45 @@ fn dropping_a_snapshot_frees_what_only_it_held() {
     assert_eq!(freed, [11, 12, 23]);
     assert_counts(&db, "after the second drop");
     assert!(db.drop_snapshot(second).unwrap().is_none());
+}
+
+/// The leaf of the volume raises the sequence number of LBA 0 when it takes in
+/// one that is far ahead, the leaf of the snapshot does not. It is the same
+/// mapping all the same.
+#[test]
+fn a_raised_sequence_number_does_not_hide_what_a_snapshot_holds() {
+    for overwrite in [false, true] {
+        let (_f, db) = Fixture::new(false, 64);
+        let vol = db.create_volume().unwrap();
+        let write = |mappings: &[(Lba, Pba)], tag, seq| {
+            let mut tx = db.begin();
+            for &(lba, pba) in mappings {
+                tx.l2p_remap(vol, lba, value(pba, tag).with_seq(seq), None);
+            }
+            tx.commit_with_outcomes().unwrap();
+            db.flush().unwrap();
+        };
+        write(&[(0, 10), (1, 11)], 1, 5);
+        let snapshot = db.take_snapshot(vol).unwrap();
+        let raised = crate::seq_clamps();
+        write(&[(1, 21)], 2, 1 << 33);
+        assert!(crate::seq_clamps() > raised, "self-proof");
+        assert_counts(&db, "with another number in the snapshot");
+
+        let freed = if overwrite {
+            write(&[(0, 20)], 3, (1 << 33) + 1);
+            assert_counts(&db, "after overwriting it");
+            assert_eq!(db.get_refcount(10).unwrap(), 1);
+            vec![10, 11]
+        } else {
+            vec![11]
+        };
+        let mut found = db.drop_snapshot(snapshot).unwrap().unwrap().freed_pbas;
+        found.sort_unstable();
+        assert_eq!(found, freed);
+        assert_counts(&db, "after dropping the snapshot");
+        assert!(db.audit_refcounts(4).unwrap().is_clean());
+    }
 }
 
 #[test]
