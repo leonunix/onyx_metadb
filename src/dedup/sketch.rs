@@ -1,26 +1,18 @@
 //! L0: cuckoo-filter approximate-membership store.
 //!
-//! Replaces the legacy `HashMap<u32, u32>` ref-counted sketch. The old
-//! sketch had two scaling problems:
-//!
-//! 1. The `u32` fingerprint domain (~4.3 G distinct values) saturates
-//!    near 4 G live entries, i.e. ~16 TiB of 4 KiB blocks at the cuckoo
-//!    load-factor target. Past that point every fingerprint is shared
-//!    by some live entry, `contains(fp) == true` for every probe, and
-//!    the L0 short-circuit collapses to a constant `yes`.
-//! 2. `HashMap<u32, u32>` costs ≈ 24 B per entry once load factor and
-//!    bucket overhead are accounted for, so even at smaller scales it
-//!    is a memory hog relative to its information content.
+//! Items are whole 64-bit hashes. With 32 bits of them, as many hashes as a
+//! large table holds use up a good part of all possible items: at 218 million
+//! entries every twentieth new block looked known, whatever the filter did.
 //!
 //! The cuckoo filter:
 //!
 //! - stores **16-bit fingerprints** in **4-slot buckets** packed into
 //!   one `u64` per bucket;
-//! - has a false-positive rate ≈ `4 × 2^-16` ≈ 0.006 %;
+//! - has a false-positive rate of at most `8 × 2^-16` ≈ 0.012 %, in
+//!   proportion to how full it is;
 //! - costs ≈ 2.5 B per inserted item at the 0.95 load-factor target;
 //! - supports `remove` because each insertion claims a slot and each
-//!   matching `remove` frees one slot — the same multiplicity
-//!   semantics the old ref-counted `HashMap` provided.
+//!   matching `remove` frees one slot.
 //!
 //! # Saturation
 //!
@@ -121,11 +113,9 @@ impl FpSketch {
         }
     }
 
-    /// `true` iff at least one inserted item with this fingerprint is
-    /// currently in the filter. False positives are bounded by
-    /// ≈ `4 × 2^-16`; false negatives are impossible while not
-    /// saturated.
-    pub fn contains(&self, item: u32) -> bool {
+    /// Whether `item` may be in the filter. False negatives are impossible;
+    /// see the module doc for how often it is wrong the other way.
+    pub fn contains(&self, item: u64) -> bool {
         if self.saturated.load(Ordering::Relaxed) {
             return true;
         }
@@ -140,7 +130,7 @@ impl FpSketch {
     }
 
     /// Batched `contains`. Holds the read lock once across `items`.
-    pub fn contains_batch(&self, items: &[u32]) -> Vec<bool> {
+    pub fn contains_batch(&self, items: &[u64]) -> Vec<bool> {
         if self.saturated.load(Ordering::Relaxed) {
             return vec![true; items.len()];
         }
@@ -164,12 +154,12 @@ impl FpSketch {
     /// behaviour and lets `remove` work correctly under fingerprint
     /// collisions (callers track multiplicity per item, not per
     /// fingerprint).
-    pub fn insert(&self, item: u32) {
+    pub fn insert(&self, item: u64) {
         self.insert_many(&[item]);
     }
 
     /// [`Self::insert`] for each of `items`, under one hold of the lock.
-    pub fn insert_many(&self, items: &[u32]) {
+    pub fn insert_many(&self, items: &[u64]) {
         if self.is_saturated() {
             return;
         }
@@ -247,7 +237,7 @@ impl FpSketch {
     /// Once the filter is saturated we cannot reliably locate the
     /// right slot, so removes are silently dropped — the saturated
     /// flag means `contains` already short-circuits to `true`.
-    pub fn remove(&self, item: u32) {
+    pub fn remove(&self, item: u64) {
         if self.saturated.load(Ordering::Relaxed) {
             return;
         }
@@ -331,7 +321,7 @@ fn vacant_buckets(count: usize) -> Vec<AtomicU64> {
 }
 
 #[inline]
-fn fingerprint_of(item: u32) -> u16 {
+fn fingerprint_of(item: u64) -> u16 {
     let h = xxh3_64_with_seed(&item.to_le_bytes(), FP_SEED);
     let fp = (h & SLOT_MASK) as u16;
     // Reserve `0` as the vacant sentinel.
@@ -339,7 +329,7 @@ fn fingerprint_of(item: u32) -> u16 {
 }
 
 #[inline]
-fn bucket_for(item: u32, mask: u64) -> usize {
+fn bucket_for(item: u64, mask: u64) -> usize {
     let h = xxh3_64_with_seed(&item.to_le_bytes(), BUCKET_SEED);
     (h & mask) as usize
 }
@@ -416,9 +406,9 @@ mod tests {
     #[test]
     fn empty_sketch_contains_nothing() {
         let s = FpSketch::with_capacity(64);
-        // 4 random fingerprints — at FPR ≈ 0.006 % the probability of
+        // 4 random fingerprints — at this rate the probability of
         // even one false positive on an empty filter is negligible.
-        for fp in [0xDEAD_BEEFu32, 0xCAFE_F00D, 0x1234_5678, 0xABCD_1234] {
+        for fp in [0xDEAD_BEEFu64, 0xCAFE_F00D, 0x1234_5678, 0xABCD_1234] {
             assert!(!s.contains(fp));
         }
         assert_eq!(s.len(), 0);
@@ -430,17 +420,17 @@ mod tests {
     /// slot is given back in the end.
     #[test]
     fn inserts_and_removes_side_by_side_lose_nothing() {
-        const THREADS: u32 = 8;
+        const THREADS: u64 = 8;
         let s = FpSketch::with_capacity(60_000);
-        let slots = (s.bucket_count() * SLOTS_PER_BUCKET) as u32;
-        let stay: Vec<u32> = (0..slots / 2).collect();
+        let slots = (s.bucket_count() * SLOTS_PER_BUCKET) as u64;
+        let stay: Vec<u64> = (0..slots / 2).collect();
         s.insert_many(&stay);
         std::thread::scope(|scope| {
             for t in 0..THREADS {
                 let (s, stay) = (&s, &stay);
                 scope.spawn(move || {
                     let share = slots * 2 / 5 / THREADS;
-                    let mine: Vec<u32> = (0..share).map(|i| slots + t * share + i).collect();
+                    let mine: Vec<u64> = (0..share).map(|i| slots + t * share + i).collect();
                     for _ in 0..3 {
                         mine.chunks(100).for_each(|some| s.insert_many(some));
                         assert!(mine.iter().chain(stay).all(|&item| s.contains(item)));
@@ -454,6 +444,19 @@ mod tests {
         assert!(s.contains_batch(&stay).into_iter().all(|there| there));
         stay.iter().for_each(|&item| s.remove(item));
         assert!(s.inner.read().buckets.iter().all(|b| b.load(Ordering::Relaxed) == 0));
+    }
+
+    /// The items differ in their upper half only, as many hashes in a large
+    /// table do.
+    #[test]
+    fn items_with_the_same_lower_half_are_told_apart() {
+        const ITEMS: u64 = 50_000;
+        let item = |i: u64| i << 32 | 7;
+        let s = FpSketch::with_capacity(ITEMS as usize);
+        s.insert_many(&(0..ITEMS).map(item).collect::<Vec<_>>());
+        let probes: Vec<u64> = (ITEMS..4 * ITEMS).map(item).collect();
+        let wrong = s.contains_batch(&probes).into_iter().filter(|&there| there).count();
+        assert!(wrong < probes.len() / 2_000, "{wrong} of {}", probes.len());
     }
 
     #[test]
@@ -508,12 +511,12 @@ mod tests {
     #[test]
     fn many_distinct_inserts_grow_len() {
         let s = FpSketch::with_capacity(8 * 1024);
-        for i in 0..1000u32 {
+        for i in 0..1000u64 {
             s.insert(i);
         }
         assert_eq!(s.len(), 1000);
         assert!(!s.is_saturated());
-        for i in 0..500u32 {
+        for i in 0..500u64 {
             s.remove(i);
         }
         assert_eq!(s.len(), 500);
@@ -522,10 +525,10 @@ mod tests {
     #[test]
     fn many_distinct_inserts_all_recallable() {
         let s = FpSketch::with_capacity(8 * 1024);
-        for i in 0..1000u32 {
+        for i in 0..1000u64 {
             s.insert(i);
         }
-        for i in 0..1000u32 {
+        for i in 0..1000u64 {
             assert!(s.contains(i), "lost insert for fp={i}");
         }
     }
@@ -533,11 +536,11 @@ mod tests {
     #[test]
     fn batch_contains_matches_per_item() {
         let s = FpSketch::with_capacity(1024);
-        let inserted: Vec<u32> = (0..100u32).collect();
+        let inserted: Vec<u64> = (0..100u64).collect();
         for &i in &inserted {
             s.insert(i);
         }
-        let probes: Vec<u32> = (0..200u32).collect();
+        let probes: Vec<u64> = (0..200u64).collect();
         let batch = s.contains_batch(&probes);
         for (i, hit) in probes.iter().zip(batch.iter()) {
             // Inserted ones must hit; non-inserted ones may have a tiny
@@ -580,7 +583,7 @@ mod tests {
     fn fingerprint_never_zero() {
         // Run a wide sample to make sure fingerprint_of never collides
         // with the vacant sentinel.
-        for i in 0..10_000u32 {
+        for i in 0..10_000u64 {
             assert_ne!(fingerprint_of(i), 0);
         }
     }
@@ -590,7 +593,7 @@ mod tests {
         // Pick a tiny filter and load it past capacity to force the
         // kick chain to exhaust.
         let s = FpSketch::with_capacity(8);
-        for i in 0..2048u32 {
+        for i in 0..2048u64 {
             s.insert(i);
             if s.is_saturated() {
                 break;
@@ -609,12 +612,12 @@ mod tests {
         // rate stays well under 1 %.
         let capacity = 4096;
         let s = FpSketch::with_capacity(capacity);
-        let inserts = ((capacity as f64) * LOAD_TARGET) as u32;
+        let inserts = ((capacity as f64) * LOAD_TARGET) as u64;
         for i in 0..inserts {
             s.insert(i);
         }
         let probe_start = 10 * inserts;
-        let probe_count = 10_000u32;
+        let probe_count = 10_000u64;
         let mut fp_hits = 0u32;
         for i in probe_start..(probe_start + probe_count) {
             if s.contains(i) {

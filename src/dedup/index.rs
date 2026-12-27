@@ -9,7 +9,7 @@
 //! ```text
 //! lookup(hash):
 //!   fp = fp_of(hash)
-//!   if !L0.contains(fp) → return None              // 99% all-miss path
+//!   if !L0.contains(hash) → return None            // 99% all-miss path
 //!   match staging.lookup(hash):                    // newest staged mutation
 //!     Present(v) → return Some(v); Tombstone → return None
 //!   match L1.lookup(fp, hash): Hit(v) → return Some(v)
@@ -65,7 +65,7 @@ use crate::types::{Bfg, Lsn, NULL_PAGE, PageId};
 #[cfg(test)]
 use super::cuckoo::CuckooPutEntry;
 use super::cuckoo::{CuckooHash, ENTRIES_PER_BUCKET, PutIfAbsentOutcome, TableCheckpoint};
-use super::fp_of;
+use super::{filter_item, fp_of};
 use super::l1_cache::{L1HotCache, LookupResult};
 use super::sketch::FpSketch;
 use super::staging::{DedupStaging, StagedLookup, StagedMutation};
@@ -85,18 +85,18 @@ fn l0_capacity_for(cuckoo_bucket_count: u64) -> usize {
     (cuckoo_bucket_count as usize).saturating_mul(ENTRIES_PER_BUCKET)
 }
 
-/// Put the fingerprint of every entry of `table` into `sketch`. Returns the
+/// Put the hash of every entry of `table` into `sketch`. Returns the
 /// number of entries.
 fn add_table_to_l0(sketch: &FpSketch, table: &CuckooHash, threads: usize) -> Result<u64> {
     let entries = AtomicU64::new(0);
     crate::par::for_each_index(threads, table.walk_batches(), |batch| {
-        let mut fps = Vec::new();
+        let mut items = Vec::new();
         table.visit_batch(batch, &mut |hash, _| {
-            fps.push(fp_of(&hash));
+            items.push(filter_item(&hash));
             Ok(())
         })?;
-        sketch.insert_many(&fps);
-        entries.fetch_add(fps.len() as u64, Ordering::Relaxed);
+        sketch.insert_many(&items);
+        entries.fetch_add(items.len() as u64, Ordering::Relaxed);
         Ok(())
     })?;
     Ok(entries.into_inner())
@@ -364,7 +364,7 @@ impl DedupIndex {
         let fp = fp_of(hash);
         let epoch = self.l1_epoch.load(Ordering::Acquire);
         let (sketch, new, old) = self.snapshot();
-        if !sketch.contains(fp) {
+        if !sketch.contains(filter_item(hash)) {
             return Ok(None);
         }
         // `stage_put` inserts the fp into L0, so any staged Put passes the L0
@@ -397,9 +397,9 @@ impl DedupIndex {
             return Ok(Vec::new());
         }
         let epoch = self.l1_epoch.load(Ordering::Acquire);
-        let fps: Vec<u32> = hashes.iter().map(fp_of).collect();
+        let items: Vec<u64> = hashes.iter().map(filter_item).collect();
         let (sketch, new, old) = self.snapshot();
-        let in_l0 = sketch.contains_batch(&fps);
+        let in_l0 = sketch.contains_batch(&items);
 
         let mut out: Vec<Option<DedupValue>> = vec![None; hashes.len()];
         let mut l1_pairs: Vec<(u32, Hash8)> = Vec::new();
@@ -419,7 +419,7 @@ impl DedupIndex {
                 }
                 StagedLookup::Absent => {}
             }
-            l1_pairs.push((fps[i], hashes[i]));
+            l1_pairs.push((fp_of(&hashes[i]), hashes[i]));
             l1_indices.push(i);
         }
         let l1_results = self.l1.lookup_batch(&l1_pairs);
@@ -453,7 +453,7 @@ impl DedupIndex {
         self.staging.merge_put(bfg, hash, value, lsn);
         // Reflect the staged entry in L0 so reads pass the short-circuit and
         // consult staging. L1 is warmed by the install.
-        self.state.read().sketch.insert(fp_of(&hash));
+        self.state.read().sketch.insert(filter_item(&hash));
         Ok(true)
     }
 
@@ -468,7 +468,7 @@ impl DedupIndex {
     ) -> Result<bool> {
         self.staging.merge_put(bfg, hash, value, lsn);
         let started = std::time::Instant::now();
-        self.state.read().sketch.insert(fp_of(&hash));
+        self.state.read().sketch.insert(filter_item(&hash));
         timings.l0_insert += started.elapsed();
         Ok(true)
     }
@@ -489,7 +489,7 @@ impl DedupIndex {
         for (hash, value) in entries {
             self.staging.merge_put(bfg, *hash, *value, lsn);
             let started = std::time::Instant::now();
-            sketch.insert(fp_of(hash));
+            sketch.insert(filter_item(hash));
             timings.l0_insert += started.elapsed();
         }
         Ok(Vec::new())
@@ -663,7 +663,7 @@ impl DedupIndex {
         }
         for hash in &removed {
             let fp = fp_of(hash);
-            sketch.remove(fp);
+            sketch.remove(filter_item(hash));
             self.l1.evict(fp);
         }
         for hash in &dropped {
@@ -705,7 +705,7 @@ impl DedupIndex {
         };
         if placed {
             let fp = fp_of(&hash);
-            sketch.insert(fp);
+            sketch.insert(filter_item(&hash));
             self.l1.put(fp, hash, value);
         }
         Ok(())
@@ -754,14 +754,14 @@ impl DedupIndex {
                 continue;
             }
             let fp = fp_of(&hash);
-            sketch.insert(fp);
+            sketch.insert(filter_item(&hash));
             self.l1.put(fp, hash, value);
         }
         Ok(dropped)
     }
 
     /// Eager delete (standalone). Only updates L0 / L1 when L3 really held
-    /// the entry: the L0 sketch is reference-counted by fingerprint, so an
+    /// the entry: a slot of L0 may stand for another hash as well, so an
     /// unconditional remove for an absent hash would evict a live sibling.
     pub fn delete(&self, hash: &Hash8, lsn: Lsn) -> Result<()> {
         let _guard = self.ckpt_lock();
@@ -773,7 +773,7 @@ impl DedupIndex {
         let removed_new = new.delete(hash, lsn)?;
         if removed_old || removed_new {
             let fp = fp_of(hash);
-            sketch.remove(fp);
+            sketch.remove(filter_item(hash));
             self.l1.evict(fp);
         }
         Ok(())
@@ -1020,7 +1020,7 @@ impl DedupIndex {
         add_table_to_l0(&sketch, &new, 1)?;
         for (hash, m) in self.staging.snapshot_all() {
             if let StagedMutation::Put { .. } = m {
-                sketch.insert(fp_of(&hash));
+                sketch.insert(filter_item(&hash));
             }
         }
         let mut st = self.state.write();

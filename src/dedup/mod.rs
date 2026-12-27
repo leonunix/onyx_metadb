@@ -2,9 +2,9 @@
 //!
 //! ```text
 //! ┌───────────────────────────────────────────────────────┐
-//! │ L0  in-memory 32-bit fingerprint set (full coverage)  │
-//! │     fp ∉ L0  →  guaranteed MISS  (short-circuit)      │
-//! │     fp ∈ L0  →  consult lower tiers                   │
+//! │ L0  in-memory filter over all hashes                  │
+//! │     not in L0  →  guaranteed MISS  (short-circuit)    │
+//! │     in L0      →  consult lower tiers                 │
 //! ├───────────────────────────────────────────────────────┤
 //! │ L1  in-memory hot cache, fp → (full hash, DedupValue) │
 //! │     LRU bounded by `dedup_l1_cache_entries`           │
@@ -32,13 +32,17 @@ pub use sketch::FpSketch;
 
 use crate::dedup_types::Hash8;
 
-/// Take the first four bytes of a `Hash8` as the fingerprint.
-/// `Hash8` is already uniformly distributed (SHA-256 / blake3
-/// output), so any 32-bit slice is a fair fingerprint; using the
-/// first bytes keeps the read cheap even without alignment.
+/// The first four bytes of a `Hash8`, the key of L1. Hashes are uniformly
+/// distributed, so any 32 bits do for a cache that compares the whole hash.
 #[inline]
 pub fn fp_of(hash: &Hash8) -> u32 {
     u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])
+}
+
+/// What L0 takes for `hash`: all of it, see [`sketch`].
+#[inline]
+pub(crate) fn filter_item(hash: &Hash8) -> u64 {
+    u64::from_le_bytes(*hash)
 }
 
 #[cfg(test)]
@@ -59,7 +63,7 @@ mod fp_tests {
     #[test]
     fn fp_collides_when_first_bytes_match() {
         // Distinct hashes whose first 4 bytes are identical share an
-        // fp. The L0 sketch must tolerate this (ref-counted entries).
+        // fp. L1 must tolerate this.
         let mut a = [0u8; 8];
         let mut b = [0u8; 8];
         a[..4].copy_from_slice(&[1, 2, 3, 4]);

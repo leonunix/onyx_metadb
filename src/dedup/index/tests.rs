@@ -83,15 +83,9 @@ fn put_many_round_trips_and_keeps_last_duplicate() {
 #[test]
 fn delete_of_absent_hash_does_not_evict_fp_collision_sibling() {
     // Regression for db_proptest::db_vs_reference_with_reopens.
-    // The L0 sketch is reference-counted by 32-bit fingerprint
-    // (`fp_of(hash) = u32::from_le_bytes(hash[..4])`). Two distinct
-    // hashes that share the same low 4 bytes also share an L0
-    // counter slot. Deleting an *absent* hash must not decrement
-    // that counter — otherwise the live sibling becomes invisible
-    // because L0 short-circuits to `None` first.
-    //
-    // Pick `a` and `b` that differ only past byte 3 so they share
-    // a fingerprint.
+    // Two hashes with the same first 4 bytes share a slot of L1 (`fp_of`), and
+    // any two may share one of L0. Deleting an *absent* hash must leave both
+    // alone, or the live sibling is not found any more.
     let a = [0u8, 0, 0, 0, 0, 0, 0, 0];
     let b = [0u8, 0, 0, 0, 0, 0, 0, 1];
     assert_eq!(fp_of(&a), fp_of(&b), "test setup must collide");
