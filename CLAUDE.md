@@ -197,7 +197,8 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   `accept_metadata_loss` 退回去是安全的。现在的盘写缓存不怕断电，不太可能发生。
 - 日志环绕过一圈、已经空了的时候，头后面全是上一圈的旧记录；旧记录中间断了也一样是空的（`RingJournal::open` 按 `durable_seq` 判断）。
   头上那块两份拷贝都完整但序号不同时，取**能往下接得最远**的那个（`first_record`）：序号大的可能是盘写串了位置的，取它会悄悄丢掉后面的记录。
-- 日志记录的 crc 只管内容；序号由跟在内容后面的 `header_check` 管（旧记录那里是 0）。
+- 日志记录的 crc 只管内容；序号和"该在哪一块"由跟在内容后面的 `header_check` 管（旧记录那里没有位置，或者是 0）。没有位置的话，一条还没写完、
+  又被盘写错地方的记录看起来像"确认过但丢了"，引擎会拒绝打开（2026-12-28 长程验收发现）。
 - 平时没人读的页由 `Db::check_meta_pages`（onyx 的巡检调它）一轮轮读：两份都看，坏的那份改好。`is_page_in_use` 判断一页是不是还有人用，
   空闲页里的旧内容不算坏。
 - 改这里跑 `db::tests::copies`（`CRASH_SEED=n CRASH_SEEDS=30`，几十个进程并行）和 `lifecycle_log::ring::tests::two_copies`。

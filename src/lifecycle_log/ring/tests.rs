@@ -506,17 +506,16 @@ mod two_copies {
                 }
             }
         }
-        // Records that an older version wrote have nothing behind the body.
-        for copy in 0..2 {
-            for block in 0..3 {
-                let mut old = two.block(copy, block);
-                let end = WAL_HEADER_SIZE + parse_header(&old).1 as usize;
-                assert_ne!(old[end..end + 8], [0; 8]);
-                old[end..end + 8].fill(0);
-                two.put(copy, block, &old);
+        // Records that older versions wrote have less behind the body, or nothing.
+        for check in [header_check_without_place, |_: &[u8]| [0; 8]] {
+            let two = two.fork();
+            for copy in 0..2 {
+                for block in 0..3 {
+                    make_old(&two, copy, block, check);
+                }
             }
+            assert_eq!(collect(&on(&two), 0, 0).len(), 3);
         }
-        assert_eq!(collect(&on(&two), 0, 0).len(), 3);
     }
 
     /// A block that a disk has put where another one belongs is whole, and at the head,
@@ -545,9 +544,56 @@ mod two_copies {
             }
         }
         // With nothing in place of it that is right, what is behind it is not lost in silence.
-        whole.damage(0, 0, Damage::Garbage);
-        whole.damage(1, 0, Damage::Other(1));
-        assert_eq!(RingJournal::recover(&on(&whole), 0, 1).unwrap().lost, Some(3));
+        let without_place = whole.fork();
+        for copy in 0..2 {
+            for block in [0, 1, 2, 4, 5] {
+                make_old(&without_place, copy, block, header_check_without_place);
+            }
+        }
+        for (two, lost) in [(whole, 2), (without_place, 3)] {
+            two.damage(0, 0, Damage::Garbage);
+            two.damage(1, 0, Damage::Other(1));
+            assert_eq!(RingJournal::recover(&on(&two), 0, 1).unwrap().lost, Some(lost));
+        }
+    }
+
+    /// Turn the record at `block` into one of an older version, by what that has behind
+    /// the body.
+    fn make_old(two: &TwoCopies, copy: usize, block: usize, check: fn(&[u8]) -> [u8; 8]) {
+        let mut record = two.block(copy, block);
+        let end = WAL_HEADER_SIZE + parse_header(&record).1 as usize;
+        // Those of more than one block have it in the last one.
+        let last = block + end / BLOCK_SIZE;
+        let check = check(&record);
+        if last > block {
+            record = two.block(copy, last);
+        }
+        let behind = &mut record[end % BLOCK_SIZE..][..8];
+        assert_eq!(behind[..4], *b"HERE");
+        behind.copy_from_slice(&check);
+        two.put(copy, last, &record);
+    }
+
+    /// One that was being written when everything stopped, and that a disk has put
+    /// elsewhere, was never durable.
+    #[test]
+    fn an_unfinished_record_in_the_wrong_place_is_no_loss() {
+        // An empty ring, one with a record, and one with a record that is covered.
+        for (head, durable) in [(2, 2), (1, 1), (1, 2)] {
+            for to in 0..RING {
+                let two = written(&[1, 1, 1]);
+                let live = collect(&on(&two), head, durable);
+                let content = two.block(0, 2);
+                for copy in 0..2 {
+                    two.damage(copy, 2, Damage::Zeros);
+                }
+                two.put(1, to, &content);
+                let found = RingJournal::recover(&on(&two), head, durable).unwrap();
+                assert_eq!(found.lost, None, "{head} {durable} {to}");
+                let left = live.len() - usize::from(to != 2);
+                assert_eq!(collect(&on(&two), head, durable), live[..left], "{head} {durable} {to}");
+            }
+        }
     }
 
     /// Old records of the last lap behind the tail are none that is missing.

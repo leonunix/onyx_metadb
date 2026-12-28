@@ -13,7 +13,8 @@
 //! (wrapping the ring boundary), holding the same `seq(8)|len(4)|crc32c(4)|body`
 //! frame as the file journal, zero-padded to the block boundary. The checksum in
 //! there covers the body only, so if there is room behind it, a checksum of the
-//! header follows ([`header_check`]; records of older versions have zeros). Records are
+//! header and of the block it is in follows ([`header_check`]; the one of older
+//! versions does not say the block, or there are zeros). Records are
 //! written at strictly increasing `seq` (globally monotonic, starting at 1);
 //! `seq == 0` marks a never-written block.
 //!
@@ -172,21 +173,35 @@ fn parse_header(block: &[u8]) -> (u64, u32, u32) {
     (seq, len, crc)
 }
 
-/// What follows the body of a record: that its number is right, which its checksum
-/// does not say. A damaged one could replay an old record again.
-fn header_check(header: &[u8]) -> [u8; 8] {
+/// What follows the body of a record: that its number is right and that it belongs to
+/// block `place`, neither of which its checksum says. A damaged number could replay an
+/// old record again. One in the wrong place could look like proof that it was durable,
+/// although it was being written when everything stopped.
+fn header_check(header: &[u8], place: u64) -> [u8; 8] {
     let crc = crc32c::crc32c(&header[..WAL_HEADER_SIZE]);
-    (u64::from(crc) << 32 | u64::from(u32::from_le_bytes(*b"HEAD"))).to_le_bytes()
+    check_field(crc32c::crc32c_append(crc, &place.to_le_bytes()), *b"HERE")
 }
 
-/// Whether `content`, whole blocks, is a record that did not change since it was
-/// written.
-fn is_whole(content: &[u8]) -> bool {
+/// [`header_check`] in records from before 2026-12-29, which do not say their place.
+fn header_check_without_place(header: &[u8]) -> [u8; 8] {
+    check_field(crc32c::crc32c(&header[..WAL_HEADER_SIZE]), *b"HEAD")
+}
+
+fn check_field(crc: u32, kind: [u8; 4]) -> [u8; 8] {
+    (u64::from(crc) << 32 | u64::from(u32::from_le_bytes(kind))).to_le_bytes()
+}
+
+/// Whether `content`, whole blocks from block `place` on, is a record that did not
+/// change since it was written, there.
+fn is_whole(content: &[u8], place: u64) -> bool {
     let (_, len, crc) = parse_header(content);
     let end = WAL_HEADER_SIZE + len as usize;
-    let check = content.get(end..end + 8);
     crc32c::crc32c(&content[WAL_HEADER_SIZE..end]) == crc
-        && check.is_none_or(|check| check == [0; 8] || check == header_check(content))
+        && content.get(end..end + 8).is_none_or(|check| {
+            check == header_check(content, place)
+                || check == header_check_without_place(content)
+                || check == [0; 8]
+        })
 }
 
 /// Reads the ring forwards from `head`, ahead of its user: a restart may have to
@@ -287,6 +302,7 @@ impl<'a> ReadAhead<'a> {
     /// whole.
     fn record(&mut self, offset: u64, wanted: RangeInclusive<u64>) -> Result<Option<Record>> {
         let room = self.block_count - offset;
+        let place = (self.head + offset) % self.block_count;
         let (blocks, at) = self.blocks(offset, 1)?;
         let mut headers: Vec<(u64, usize)> = blocks
             .of_block(at)
@@ -309,7 +325,7 @@ impl<'a> ReadAhead<'a> {
             let range = at..at + run as usize;
             let is_it = &mut |content: &[u8]| {
                 let (found, len, _) = parse_header(content);
-                (found, len as usize) == (seq, body_len) && is_whole(content)
+                (found, len as usize) == (seq, body_len) && is_whole(content, place)
             };
             if let Some(content) = blocks.find(range.clone(), is_it) {
                 return Ok(Some(Record {
@@ -545,8 +561,8 @@ impl RingJournal {
             let Ok((blocks, at)) = ring.blocks(offset + distance, 1) else {
                 return false;
             };
-            // Each one in between takes a block at least. The missing one itself is not
-            // there either, unless the walk went wrong before.
+            // Each one in between takes a block at least. The missing one itself is there
+            // if the walk ended before it, at one that the manifest covers.
             let later: Vec<u64> = blocks
                 .of_block(at)
                 .map(|block| parse_header(block).0)
@@ -658,7 +674,7 @@ impl RingJournal {
         let mut framed = Vec::with_capacity((run as usize) * BLOCK_SIZE);
         encode_frame(&mut framed, seq, body);
         let end = framed.len();
-        let check = header_check(&framed);
+        let check = header_check(&framed, self.tail);
         framed.resize((run as usize) * BLOCK_SIZE, 0);
         if let Some(behind) = framed.get_mut(end..end + check.len()) {
             behind.copy_from_slice(&check);
