@@ -50,6 +50,20 @@ use super::raw_io::{
 use super::read_pool::PageReadPool;
 use super::submitter::{DEFAULT_IO_SUBMITTER_POOL_SIZE, IoLaneClass, make_io_submitters};
 
+/// What `settle_copies` found, of [`PageBlockIo`] and
+/// [`JournalDevice`](crate::lifecycle_log::JournalDevice).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settled {
+    /// What all copies hold now.
+    pub data: Vec<u8>,
+    /// Blocks of copies that held something else, or could not be read, and were
+    /// overwritten.
+    pub rewritten: usize,
+}
+
+/// Picks the good one of the copies of a range, `None` if none is.
+pub type ChooseCopy<'a> = dyn FnMut(&[&[u8]]) -> Option<usize> + 'a;
+
 /// The bytes behind a page store.
 ///
 /// Offsets are always page-aligned (`page_id * PAGE_SIZE`); implementers may
@@ -136,6 +150,21 @@ pub trait PageDevice: Send + Sync {
         Err(MetaDbError::InvalidArgument(
             "device does not support online capacity grow".into(),
         ))
+    }
+
+    /// See [`PageBlockIo::settle_copies`]; `pages` from `start_page` on.
+    fn settle_copies(
+        &self,
+        _start_page: PageId,
+        _pages: usize,
+        _choose: &mut ChooseCopy<'_>,
+    ) -> Result<Option<Settled>> {
+        Ok(None)
+    }
+
+    /// See [`PageBlockIo::copies`].
+    fn copies(&self) -> usize {
+        1
     }
 
     /// Attach the parent `Db`'s metrics handle (fans out to any io_uring
@@ -656,6 +685,29 @@ pub trait PageBlockIo: Send + Sync {
     }
     /// Durability fence — every prior write is durable on return.
     fn flush(&self) -> Result<()>;
+    /// Read all copies the device has of a range, with no write to it going on,
+    /// let `choose` pick the good one and overwrite the others that differ from
+    /// it. `None`: `choose` picked none, or there is only one copy (then `choose`
+    /// need not be called); nothing is changed then. Copies on a disk that is
+    /// missing or behind are not shown to `choose`.
+    ///
+    /// `len` is a multiple of [`PAGE_SIZE`] and at most
+    /// [`MAX_SETTLE_BYTES`](crate::copies::MAX_SETTLE_BYTES). Writers of the
+    /// range wait meanwhile, so `choose` must be quick. What was overwritten is
+    /// durable after the next [`flush`](PageBlockIo::flush).
+    fn settle_copies(
+        &self,
+        _offset: u64,
+        _len: usize,
+        _choose: &mut ChooseCopy<'_>,
+    ) -> Result<Option<Settled>> {
+        Ok(None)
+    }
+    /// How many copies [`Self::settle_copies`] has to choose from when no disk is
+    /// missing.
+    fn copies(&self) -> usize {
+        1
+    }
     /// Total addressable bytes of the window (a multiple of [`PAGE_SIZE`]).
     fn capacity_bytes(&self) -> u64;
     /// Widen the window to at least `new_bytes` (a multiple of [`PAGE_SIZE`])
@@ -833,6 +885,20 @@ impl PageDevice for BlockPageDevice {
         }
         self.capacity_pages.store(cap_pages, Ordering::Release);
         Ok(())
+    }
+
+    fn settle_copies(
+        &self,
+        start_page: PageId,
+        pages: usize,
+        choose: &mut ChooseCopy<'_>,
+    ) -> Result<Option<Settled>> {
+        self.io
+            .settle_copies(Self::page_offset(start_page)?, pages * PAGE_SIZE, choose)
+    }
+
+    fn copies(&self) -> usize {
+        self.io.copies()
     }
 
     fn attach_metrics(&self, _metrics: Arc<MetaMetrics>) {}

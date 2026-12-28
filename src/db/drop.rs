@@ -312,6 +312,10 @@ impl Db {
         self.flush_with_gate(FlushKind::Forced)?;
         let (frees, pages_freed) = {
             let _op_guard = self.lifecycle_op_lock.lock();
+            if self.rc_authoritative_reclaim {
+                // Nothing to release, nothing that kept new clones away.
+                self.refuse_if_cloned(id)?;
+            }
             let Some(mut plan) = self.plan_snapshot_drop(id)? else {
                 return Ok(None);
             };
@@ -558,7 +562,13 @@ impl Db {
         })?;
         let let_go = plan.trees.advance(&self.page_cache, roots)?;
         let died = self.merge_heir_chain(plan, heir_chain)?;
-        if plan.related {
+        // With authoritative refcounts clones hold no page that a snapshot of the
+        // volume does not hold too (`clone_cow_pinners_from`), so the dead list
+        // tells the same. But older versions listed pages they kept for unrelated
+        // clones, which nothing holds, so outside tests this is no error.
+        let is_test = cfg!(any(test, debug_assertions));
+        let is_exact = !plan.related || (is_test && self.rc_authoritative_reclaim);
+        if !is_exact {
             return Ok(());
         }
         check_same_pages(plan.trees.dying, "page dead list", &died, &let_go)
@@ -569,6 +579,8 @@ impl Db {
     /// `heir_chain`. Returns the pages of the others.
     fn merge_heir_chain(&self, plan: &mut SnapshotDrop, heir_chain: Anchors) -> Result<PageSet> {
         let mut died = PageSet::default();
+        let is_clone = plan.volume.flags.load(Ordering::Relaxed) & VOLUME_FLAG_CLONE_LINEAGE != 0;
+        let inherited = is_clone.then_some(plan.volume.branched_at_lsn);
         let read_to = plan.heir_chain.1;
         let (segments, joined) =
             self.chain_segments(PageType::DeadListSegment, heir_chain, read_to)?;
@@ -583,7 +595,10 @@ impl Db {
             let payloads: Vec<&[u8]> = pages.iter().map(|page| &page.payload()[..]).collect();
             for record in crate::deadlist::read_segment_records(payloads[0], &payloads[1..])? {
                 if dl_record_freed(&plan.others, record.birth_lsn, record.death_lsn) {
-                    died.insert(record.pba);
+                    // What a clone inherited is its source snapshot's.
+                    if inherited.is_none_or(|lsn| record.birth_lsn > lsn) {
+                        died.insert(record.pba);
+                    }
                     continue;
                 }
                 plan.keep.push(record);
@@ -612,7 +627,13 @@ impl Db {
         self.page_store.park(&run);
         plan.keeps.union_with(&run);
         let generation = *self.last_applied_lsn.lock();
-        let pages = crate::deadlist::build_segment_pages(start, &records, plan.merged.1, generation);
+        let pages = crate::deadlist::build_segment_pages(
+            start,
+            &records,
+            plan.merged.1,
+            generation,
+            self.page_store.seal_epoch(),
+        );
         let pages = pages.into_iter().map(|(pid, page)| (pid, Arc::new(page)));
         self.page_store.write_sealed_page_runs(pages.collect())?;
         if plan.merged.0 == NULL_PAGE {
@@ -903,9 +924,9 @@ impl Db {
         let roots = dying.roots(&self.manifest_state.lock().manifest)?;
         let others = self.roots_of_all_trees(Some(dying));
         let others = verify::reachable_l2p_pages(&self.page_store, &others)?;
-        let exclusive = verify::reachable_l2p_pages(&self.page_store, &roots)?;
-        let exclusive = exclusive.into_iter().filter(|pid| !others.contains(pid));
-        check_same_pages(dying, "plan", pages, &exclusive.collect())
+        let mut exclusive = verify::reachable_l2p_pages(&self.page_store, &roots)?;
+        exclusive.subtract(&others);
+        check_same_pages(dying, "plan", pages, &exclusive)
     }
 
     fn check_volume_drop(&self, volume: &Volume, pages: &PageSet) -> Result<()> {
@@ -938,7 +959,7 @@ impl Db {
         let others = verify::reachable_l2p_pages(&self.page_store, &others)?;
         let logged: HashSet<(PageId, Lsn)> = crate::livelist::live_allocs(live_records)?
             .iter()
-            .filter(|r| !others.contains(&r.pid))
+            .filter(|r| !others.contains(r.pid))
             .map(|r| (r.pid, r.birth_lsn))
             .collect();
         let private = freed.iter().filter(|(_, birth)| *birth > branched_at_lsn);

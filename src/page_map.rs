@@ -457,7 +457,7 @@ impl PageMap {
                     levels[level][index] = pid;
                     sealed.push((
                         pid,
-                        Arc::new(self.node_page(level, index, &children, generation)),
+                        Arc::new(self.node_page(page_store, pid, level, index, &children, generation)),
                     ));
                 }
             }
@@ -489,7 +489,7 @@ impl PageMap {
         }
         page.payload_mut()[..head_extra.len()].copy_from_slice(head_extra);
         write_children(&mut page, &root_children, HEAD_EXTRA_MAX);
-        page.seal();
+        page.seal_at(root, page_store.seal_epoch());
         sealed.push((root, Arc::new(page)));
         Ok(PageMap {
             kind: self.kind,
@@ -500,7 +500,15 @@ impl PageMap {
         })
     }
 
-    fn node_page(&self, level: usize, index: usize, children: &[PageId], generation: Lsn) -> Page {
+    fn node_page(
+        &self,
+        page_store: &PageStore,
+        pid: PageId,
+        level: usize,
+        index: usize,
+        children: &[PageId],
+        generation: Lsn,
+    ) -> Page {
         let mut page = Page::new(PageHeader {
             page_type: PageType::PageMap,
             version: crate::page::PAGE_VERSION,
@@ -518,7 +526,7 @@ impl PageMap {
             th[16..20].copy_from_slice(&(children.len() as u32).to_le_bytes());
         }
         write_children(&mut page, children, 0);
-        page.seal();
+        page.seal_at(pid, page_store.seal_epoch());
         page
     }
 }

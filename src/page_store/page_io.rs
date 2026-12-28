@@ -2,11 +2,15 @@ use super::*;
 
 impl PageStore {
     /// Read page `page_id`. Performs full integrity verification before
-    /// returning.
+    /// returning; a damaged page is taken from another copy, if the device has one.
     pub fn read_page(&self, page_id: PageId) -> Result<Page> {
         self.check_in_range(page_id)?;
         let started = Instant::now();
-        let page = self.device.read_page(page_id)?;
+        let read = self.device.read_page(page_id).and_then(|page| {
+            self.seals().verify_place(page.bytes(), page_id)?;
+            Ok(page)
+        });
+        let page = self.or_another_copy(page_id, read)?;
         if let Some(metrics) = self.metrics() {
             metrics.record_meta_io_read_batch(1, PAGE_SIZE, started.elapsed());
         }
@@ -24,7 +28,7 @@ impl PageStore {
             self.check_in_range(page_id)?;
         }
         let started = Instant::now();
-        let pages = self.device.read_pages(page_ids)?;
+        let mut pages = self.device.read_pages(page_ids)?;
         if let Some(metrics) = self.metrics() {
             metrics.record_meta_io_read_batch(
                 page_ids.len(),
@@ -32,15 +36,18 @@ impl PageStore {
                 started.elapsed(),
             );
         }
-        for (page_id, page) in page_ids.iter().copied().zip(&pages) {
-            page.verify(page_id)?;
+        let seals = self.seals();
+        for (page_id, page) in page_ids.iter().copied().zip(&mut pages) {
+            if let Err(error) = seals.verify(page.bytes(), page_id) {
+                *page = self.or_another_copy(page_id, Err(error))?;
+            }
         }
         Ok(pages)
     }
 
     /// Read page `page_id` without running `verify`. Used by recovery and
     /// verifier tooling that want to inspect potentially-bad pages without
-    /// erroring out.
+    /// erroring out. That one copy is bad does not say that they all are.
     pub fn read_page_unchecked(&self, page_id: PageId) -> Result<Page> {
         self.check_in_range(page_id)?;
         self.device.read_page_unchecked(page_id)
@@ -63,6 +70,7 @@ impl PageStore {
         class: IoLaneClass,
     ) -> Result<()> {
         self.check_in_range(page_id)?;
+        debug_assert!(self.seals().verify_place(page.bytes(), page_id).is_ok());
         let started = Instant::now();
         self.device.write_page(page_id, page, class)?;
         if let Some(metrics) = self.metrics() {
@@ -149,6 +157,11 @@ impl PageStore {
         if pages.is_empty() {
             return Ok(());
         }
+        debug_assert!({
+            let seals = self.seals();
+            let mut places = pages.iter().map(|(pid, page)| seals.verify_place(page.bytes(), *pid));
+            places.all(|place| place.is_ok())
+        });
         let ops = pages.len();
         let bytes = ops * PAGE_SIZE;
         let started = Instant::now();

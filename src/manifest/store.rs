@@ -35,6 +35,8 @@ pub struct ManifestStore {
     /// reserve. Empty on the file path (the bitmap is device-only) and until the
     /// first device commit.
     slot_free_list_run: [Vec<PageId>; 2],
+    /// How many pages of each of those have nothing written to them, at the end.
+    slot_free_list_reserve: [usize; 2],
     /// Pids the next commit's manifest does not reference and no restart
     /// needs (set by the checkpoint via [`Self::stage_free_after_restart`],
     /// consumed by [`Self::prepare_commit`]): persisted as free with it.
@@ -66,6 +68,8 @@ pub(crate) struct PreparedManifestCommit {
     volume_free: Vec<PageId>,
     snapshot_free: Vec<PageId>,
     free_list_free: Vec<PageId>,
+    /// The saved bitmap and the high-water mark it goes up to.
+    free_bitmap: (u64, Vec<u8>),
     is_device: bool,
 }
 
@@ -99,12 +103,7 @@ fn other_slot(slot: PageId) -> PageId {
 /// snapshot_head, free_list_head)`; `free_list_head` is [`NULL_PAGE`] on a slot
 /// written by the file path (no persisted bitmap).
 fn slot_catalog_heads(page_store: &PageStore, slot: PageId) -> Option<(PageId, PageId, PageId)> {
-    let page = page_store.read_page_unchecked(slot).ok()?;
-    page.verify(slot).ok()?;
-    let header = page.header().ok()?;
-    if header.page_type != PageType::Manifest {
-        return None;
-    }
+    let (_, page) = page_store.settle_manifest_slot(slot).ok()?.ok()?;
     let p = page.payload();
     let body_version =
         u32::from_le_bytes(p[OFF_BODY_VERSION..OFF_BODY_VERSION + 4].try_into().ok()?);
@@ -189,16 +188,48 @@ impl ManifestStore {
     fn load_newest_valid(
         page_store: &PageStore,
     ) -> std::result::Result<LoadedManifest, Option<MetaDbError>> {
-        let mut candidates = [MANIFEST_PAGE_A, MANIFEST_PAGE_B]
-            .into_iter()
-            .filter_map(|slot| load_slot_header(page_store, slot).map(|sequence| (slot, sequence)))
-            .collect::<Vec<_>>();
+        let refuses_loss = page_store.refuses_loss();
+        let mut candidates = Vec::new();
+        let mut lost = None;
+        for slot in [MANIFEST_PAGE_A, MANIFEST_PAGE_B] {
+            match page_store.settle_manifest_slot(slot) {
+                Ok(Ok((sequence, page))) => candidates.push((slot, sequence, page)),
+                Ok(Err(claim)) => lost = lost.max(claim),
+                Err(err) if refuses_loss => return Err(Some(err)),
+                Err(_) => {}
+            }
+        }
         candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        if let Some((_, sequence, page)) = candidates.first() {
+            page_store.begin_seal_epoch(*sequence, Some(page.sealed_since(*sequence)));
+        }
 
         let mut newest_unusable = None;
-        for (slot, sequence) in candidates {
-            match load_slot_body(page_store, slot, sequence) {
-                Ok(loaded) => return Ok(loaded),
+        for (slot, sequence, page) in candidates {
+            match load_slot_body(page_store, slot, sequence, &page) {
+                Ok(loaded) => {
+                    // A slot is only written over when the other one is safe, and
+                    // what the older manifest names is in use for other things by
+                    // then: it would be another database than the one that was there.
+                    let newer = match newest_unusable {
+                        Some(err) => Some(format!("a newer one cannot be read ({err})")),
+                        None => lost.filter(|&lost| lost > sequence).map(|_| {
+                            "no copy of the other slot is good, which may have a newer one".into()
+                        }),
+                    };
+                    return match newer {
+                        Some(newer) if refuses_loss => Err(Some(MetaDbError::Corruption(format!(
+                            "manifest {sequence} is the newest that is whole, but {newer}. To \
+                             go back to it loses what came later and can mix up data; \
+                             Config::accept_metadata_loss does it nevertheless"
+                        )))),
+                        Some(newer) => {
+                            tracing::warn!(slot, sequence, "metadb: opening an older manifest: {newer}");
+                            Ok(loaded)
+                        }
+                        None => Ok(loaded),
+                    };
+                }
                 Err(err) => {
                     tracing::warn!(
                         slot,
@@ -218,7 +249,7 @@ impl ManifestStore {
         page_cache: Arc<PageCache>,
         faults: Arc<FaultController>,
         loaded: &LoadedManifest,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut store = Self {
             page_store,
             page_cache,
@@ -227,6 +258,7 @@ impl ManifestStore {
             slot_volume_chain: [Vec::new(), Vec::new()],
             slot_snapshot_chain: [Vec::new(), Vec::new()],
             slot_free_list_run: [Vec::new(), Vec::new()],
+            slot_free_list_reserve: [0, 0],
             next_commit_restart_free: Vec::new(),
             faults,
         };
@@ -247,7 +279,28 @@ impl ManifestStore {
         {
             store.seed_slot_chains(other, vol_head, snap_head, free_list_head);
         }
-        store
+        let head = loaded.manifest.free_list_head;
+        if head != NULL_PAGE
+            && let Ok(bitmap) = catalog::read_free_list_run(&store.page_store, head)
+        {
+            store.set_published(loaded.manifest.page_high_water, bitmap);
+        }
+        // What was made the same in all copies has to be so after the next crash.
+        if store.page_store.has_copies() {
+            store.page_store.sync()?;
+        }
+        Ok(store)
+    }
+
+    /// The pages of the newest manifest, for [`PageStore::check_pages`].
+    fn set_published(&self, high_water: u64, free_bitmap: Vec<u8>) {
+        let runs = self.slot_free_list_run.iter().zip(self.slot_free_list_reserve);
+        let unwritten = runs.flat_map(|(run, reserve)| &run[run.len() - reserve..]);
+        self.page_store.set_published(crate::page_store::Published::new(
+            high_water,
+            free_bitmap,
+            unwritten.copied(),
+        ));
     }
 
     /// Open an existing manifest. Unlike [`open_or_create`](Self::open_or_create),
@@ -264,7 +317,7 @@ impl ManifestStore {
                 MetaDbError::Corruption("no valid manifest slot found in existing database".into())
             })
         })?;
-        let store = Self::new_seeded(page_store, page_cache, faults, &loaded);
+        let store = Self::new_seeded(page_store, page_cache, faults, &loaded)?;
         Ok((store, loaded.manifest))
     }
 
@@ -277,7 +330,7 @@ impl ManifestStore {
         faults: Arc<FaultController>,
     ) -> Result<(Self, Manifest)> {
         if let Some(loaded) = Self::load_latest(&page_store)? {
-            let store = Self::new_seeded(page_store, page_cache, faults, &loaded);
+            let store = Self::new_seeded(page_store, page_cache, faults, &loaded)?;
             return Ok((store, loaded.manifest));
         }
         let mut store = Self {
@@ -288,6 +341,7 @@ impl ManifestStore {
             slot_volume_chain: [Vec::new(), Vec::new()],
             slot_snapshot_chain: [Vec::new(), Vec::new()],
             slot_free_list_run: [Vec::new(), Vec::new()],
+            slot_free_list_reserve: [0, 0],
             next_commit_restart_free: Vec::new(),
             faults,
         };
@@ -315,6 +369,9 @@ impl ManifestStore {
                 .unwrap_or_default();
         self.slot_free_list_run[idx] =
             catalog::free_list_run_pids(&self.page_store, free_list_head).unwrap_or_default();
+        self.slot_free_list_reserve[idx] =
+            catalog::free_list_reserve_pids(&self.page_store, free_list_head)
+                .map_or(0, |reserve| reserve.len());
     }
 
     /// Pids the next [`Self::prepare_commit`]'s manifest does not reference
@@ -425,7 +482,7 @@ impl ManifestStore {
         //     EOF-scan open and never persists a bitmap (`free_list_head` stays
         //     NULL) — zero regression.
         let is_device = self.page_store.capacity_pages().is_some();
-        let (fl_run, fl_sealed, fl_free, device_high_water) = if is_device {
+        let (fl_run, fl_sealed, fl_free, free_bitmap) = if is_device {
             let existing = self.slot_free_list_run[idx].clone();
             // Pages the bitmap needs to cover [FIRST_DATA_PAGE, high_water); +1
             // slack so the frontier-append below (when relocating) can't push the
@@ -457,10 +514,15 @@ impl ManifestStore {
                 .page_store
                 .snapshot_persistable_free_bitmap(&superseded);
             debug_assert_eq!(bitmap.len(), catalog::free_list_bitmap_len(h2));
-            let fl_sealed = catalog::seal_free_list_run(&fl_run, &bitmap, generation)?;
-            (fl_run, fl_sealed, fl_free, h2)
+            let fl_sealed = catalog::seal_free_list_run(
+                &fl_run,
+                &bitmap,
+                generation,
+                self.page_store.seal_epoch(),
+            )?;
+            (fl_run, fl_sealed, fl_free, (h2, bitmap))
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), 0)
+            (Vec::new(), Vec::new(), Vec::new(), (0, Vec::new()))
         };
 
         // 2. Chain pages durable BEFORE the manifest slot references them (same
@@ -478,7 +540,7 @@ impl ManifestStore {
             // Authoritative pair from the post-allocation snapshot above; the
             // bitmap covers `[FIRST_DATA_PAGE, page_high_water)`.
             manifest.free_list_head = fl_run[0];
-            manifest.page_high_water = device_high_water;
+            manifest.page_high_water = free_bitmap.0;
         } else {
             // v24: sample the page high-water AFTER every allocation this commit
             // made (checkpoint roots + the catalog chains just built above), so
@@ -488,7 +550,8 @@ impl ManifestStore {
         }
         let mut page = Page::new(PageHeader::new(PageType::Manifest, new_sequence));
         manifest.encode(&mut page, vol_chain[0], snap_chain[0])?;
-        page.seal();
+        page.set_birth_lsn(self.page_store.seals().since);
+        page.seal_at(target_slot, new_sequence);
 
         Ok(PreparedManifestCommit {
             new_sequence,
@@ -501,6 +564,7 @@ impl ManifestStore {
             volume_free: vol_free,
             snapshot_free: snap_free,
             free_list_free: fl_free,
+            free_bitmap,
             is_device,
         })
     }
@@ -530,6 +594,7 @@ impl ManifestStore {
             volume_free,
             snapshot_free,
             free_list_free,
+            free_bitmap,
             is_device,
         } = prepared;
         let idx = slot_index(target_slot);
@@ -541,13 +606,19 @@ impl ManifestStore {
         self.page_store.sync()?;
         self.faults.inject(FaultPoint::ManifestFsyncAfter)?;
 
-        // 4. Durable — point of no return. Advance bookkeeping.
+        // 4. Durable — point of no return. Advance bookkeeping. What this manifest
+        //    does not name can be written over from here on, with a new epoch.
+        self.page_store.begin_seal_epoch(new_sequence, None);
         self.sequence = new_sequence;
         self.next_slot = other_slot(target_slot);
         self.slot_volume_chain[idx] = volume_chain;
         self.slot_snapshot_chain[idx] = snapshot_chain;
         if is_device {
+            let (high_water, bitmap) = free_bitmap;
+            self.slot_free_list_reserve[idx] =
+                free_list_run.len() - catalog::free_list_run_data_pages(bitmap.len());
             self.slot_free_list_run[idx] = free_list_run;
+            self.set_published(high_water, bitmap);
         }
 
         let mut pages = volume_free;
@@ -576,35 +647,15 @@ impl ManifestStore {
     }
 }
 
-fn load_slot_header(page_store: &PageStore, slot: PageId) -> Option<u64> {
-    let page = page_store.read_page_unchecked(slot).ok()?;
-    page.verify(slot).ok()?;
-    let header = page.header().ok()?;
-    if header.page_type != PageType::Manifest {
-        return None;
-    }
-    Some(header.generation)
-}
-
-fn load_slot_body(page_store: &PageStore, slot: PageId, sequence: u64) -> Result<LoadedManifest> {
-    let page = page_store.read_page_unchecked(slot)?;
-    page.verify(slot)?;
-    let header = page.header()?;
-    if header.page_type != PageType::Manifest {
-        return Err(MetaDbError::Corruption(format!(
-            "manifest slot {slot} is {:?}, not Manifest",
-            header.page_type,
-        )));
-    }
-    if header.generation != sequence {
-        return Err(MetaDbError::Corruption(format!(
-            "manifest slot {slot} sequence changed while loading: header={} candidate={sequence}",
-            header.generation,
-        )));
-    }
+fn load_slot_body(
+    page_store: &PageStore,
+    slot: PageId,
+    sequence: u64,
+    page: &Page,
+) -> Result<LoadedManifest> {
     Ok(LoadedManifest {
         slot,
         sequence,
-        manifest: Manifest::decode(&page, page_store)?,
+        manifest: Manifest::decode(page, page_store)?,
     })
 }

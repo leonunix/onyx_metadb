@@ -77,6 +77,15 @@ impl LifecycleWriter {
         }
     }
 
+    /// See [`RingJournal::check`]. Files have one copy, and a checksum that the
+    /// next start looks at.
+    pub fn check(&self) -> Result<(u64, Vec<u64>)> {
+        match self {
+            LifecycleWriter::File(_) => Ok((0, Vec::new())),
+            LifecycleWriter::Ring(r) => r.check(),
+        }
+    }
+
     /// Current ring head (device path bookkeeping / tests). `File` → `None`.
     pub fn ring_head(&self) -> Option<u64> {
         match self {

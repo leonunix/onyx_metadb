@@ -309,7 +309,7 @@ impl PageStore {
 
             for (pid, entry) in &pages[idx..end] {
                 let mut page = Page::new(PageHeader::new(PageType::Free, entry.generation));
-                page.seal();
+                page.seal_at(*pid, self.seal_epoch());
                 sealed.push((*pid, Arc::new(page)));
             }
             let count = end - idx;

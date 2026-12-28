@@ -420,7 +420,7 @@ fn a_drop_reads_neither_leaves_nor_unrelated_volumes() {
         reads_of(&|| db.drop_volume(single).is_err()),
     ] {
         for pid in reads {
-            assert!(!unrelated.contains(&pid), "read page {pid} of another volume");
+            assert!(!unrelated.contains(pid), "read page {pid} of another volume");
             match db.page_store.read_page_unchecked(pid).unwrap().header() {
                 Ok(h) if h.page_type == PageType::PagedLeaf => panic!("read leaf {pid}"),
                 Ok(h) if h.page_type == PageType::PagedIndex => index_pages += 1,

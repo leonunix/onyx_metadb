@@ -358,8 +358,12 @@ impl Db {
             let snapshot_wms = self.snapshot_wms(vol_ord);
             // BFG: the clone COW-kill pinner set, built from the
             // SAME `volumes` snapshot this lane operates on (empty for non-clones).
-            let clone_cow_pinners =
-                crate::db::volume::clone_cow_pinners_from(volumes, vol_ord, snapshot_wms.clone());
+            let clone_cow_pinners = crate::db::volume::clone_cow_pinners_from(
+                volumes,
+                vol_ord,
+                snapshot_wms.clone(),
+                rc_authoritative,
+            );
             let snap_pins = snap_pins
                 .entry(vol_ord)
                 .or_insert_with(|| self.snap_pins(vol_ord))

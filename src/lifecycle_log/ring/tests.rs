@@ -162,7 +162,7 @@ fn prune_frees_blocks_and_advances_head() {
     assert_eq!(j.ring_head(), 3);
     assert_eq!(j.used_blocks(), 2);
     // Replay from the new head sees only seqs 4,5.
-    let got = collect(&device, new_head, 0);
+    let got = collect(&device, new_head, 3);
     assert_eq!(got, vec![(4, b"r3".to_vec()), (5, b"r4".to_vec())]);
 }
 
@@ -186,7 +186,7 @@ fn wrap_around_reuses_pruned_blocks() {
 
     // Replay from the current head (2) must yield seqs 3..=6 in order,
     // straddling the ring wrap.
-    let got = collect(&device, j.ring_head(), 0);
+    let got = collect(&device, j.ring_head(), 2);
     assert_eq!(
         got,
         vec![
@@ -226,6 +226,42 @@ fn an_empty_ring_that_has_wrapped_reopens_empty() {
     let mut j = RingJournal::open(device, head, 6, 11).unwrap();
     assert_eq!(j.used_blocks(), 4);
     assert!(matches!(j.append(b"one more"), Err(MetaDbError::OutOfSpace)));
+}
+
+/// Of the last lap only the beginning is whole: what was being appended when the power went
+/// is there in part. The next record goes to where the head is all the same.
+#[test]
+fn an_empty_ring_with_a_gap_in_the_last_lap_reopens_empty() {
+    for (gap, durable) in (0..8).flat_map(|gap| (8..=11).map(move |durable| (gap, durable))) {
+        let device = dev(8);
+        let mut j = RingJournal::open(device.clone(), 0, 0, 1).unwrap();
+        for seq in 1..=durable {
+            assert_eq!(j.append(b"old").unwrap(), seq);
+            j.prune(seq).unwrap();
+        }
+        let head = j.ring_head();
+        device.write_block((head + gap) % 8, &[0xEE; BLOCK_SIZE]).unwrap();
+        let mut j = RingJournal::open(device.clone(), head, durable, durable + 1).unwrap();
+        assert_eq!((j.used_blocks(), j.next_seq()), (0, durable + 1), "gap at {gap}");
+        assert_eq!(j.append(b"new").unwrap(), durable + 1);
+        assert_eq!(collect(&device, head, durable), [(durable + 1, b"new".to_vec())]);
+        assert_eq!(RingJournal::recover(&device, head, durable).unwrap(), RingRecovery::default());
+    }
+}
+
+/// Records that the manifest covers are kept until the next prune, and count.
+#[test]
+fn covered_records_that_were_not_pruned_stay() {
+    let device = dev(8);
+    let mut j = RingJournal::open(device.clone(), 0, 0, 1).unwrap();
+    for seq in 1..=5 {
+        assert_eq!(j.append(b"old").unwrap(), seq);
+    }
+    j.prune(2).unwrap();
+    for durable in [2, 4, 5] {
+        let j = RingJournal::open(device.clone(), j.ring_head(), durable, 6).unwrap();
+        assert_eq!((j.used_blocks(), j.next_seq()), (3, 6), "{durable}");
+    }
 }
 
 /// A ring with one block that cannot be read, and a count of the reads.
@@ -278,7 +314,7 @@ fn a_long_replay_reads_ahead_and_stops_at_the_tail() {
     let reads = *flaky.reads.lock();
     assert!(reads < last as usize / 20, "{reads} reads for {last} records");
     assert_eq!(j.prune(last - 5).unwrap(), j.ring_head());
-    assert_eq!(collect(&device, j.ring_head(), 0).len(), 5);
+    assert_eq!(collect(&device, j.ring_head(), last - 5).len(), 5);
 }
 
 #[test]
@@ -297,4 +333,267 @@ fn frame_is_wire_compatible_with_file_journal() {
         decoded,
         LifecycleOp::PromotionComplete { vol_ord: 7 }
     ));
+}
+
+/// Records on a device with two copies of each block, which can be damaged one by
+/// one.
+mod two_copies {
+    use super::*;
+    use crate::testing::two_copies::{Damage, TwoCopies};
+
+    const RING: usize = 32;
+    const DAMAGES: [Damage; 4] = [
+        Damage::Bit,
+        Damage::Garbage,
+        Damage::Zeros,
+        // Not written by the tests.
+        Damage::Other(RING),
+    ];
+
+    fn on(two: &Arc<TwoCopies>) -> Arc<dyn JournalDevice> {
+        two.window(0, RING)
+    }
+
+    fn body(seq: u64, blocks: usize) -> Vec<u8> {
+        vec![seq as u8; blocks * BLOCK_SIZE - WAL_HEADER_SIZE - 8]
+    }
+
+    /// Records from number 1 on, that many blocks long, from the start of the ring.
+    fn written(blocks: &[usize]) -> Arc<TwoCopies> {
+        let two = TwoCopies::new(RING + 1, 1);
+        for copy in 0..2 {
+            two.put(copy, RING, &[0xEE; BLOCK_SIZE]);
+        }
+        let mut ring = RingJournal::open(on(&two), 0, 0, 1).unwrap();
+        for (seq, &blocks) in (1..).zip(blocks) {
+            assert_eq!(ring.append(&body(seq, blocks)).unwrap(), seq);
+        }
+        two
+    }
+
+    fn recover(two: &Arc<TwoCopies>) -> RingRecovery {
+        RingJournal::recover(&on(two), 0, 0).unwrap()
+    }
+
+    fn assert_has(two: &Arc<TwoCopies>, blocks: &[usize]) {
+        // Several times, since a read gets one copy or the other.
+        for _ in 0..8 {
+            let records = collect(&on(two), 0, 0);
+            let expected: Vec<_> = (1..).zip(blocks).map(|(seq, &n)| (seq, body(seq, n))).collect();
+            assert!(records == expected, "{:?}", records.iter().map(|r| r.0).collect::<Vec<_>>());
+        }
+    }
+
+    fn assert_same(two: &TwoCopies) {
+        assert!((0..RING).all(|block| two.is_same(block)));
+    }
+
+    #[test]
+    fn a_record_damaged_in_one_copy_is_taken_from_the_other() {
+        let blocks = [1, 3, 1, 2];
+        let used: usize = blocks.iter().sum();
+        let whole = written(&blocks);
+        for damage in DAMAGES {
+            for block in 0..used {
+                for copy in 0..2 {
+                    let two = whole.fork();
+                    two.damage(copy, block, damage);
+                    let last = block >= used - 2;
+                    // The last one may have been on its way to that copy.
+                    let repaired = u64::from(!last);
+                    assert_eq!(recover(&two), RingRecovery { repaired, lost: None });
+                    assert_same(&two);
+                    assert_has(&two, &blocks);
+                }
+            }
+            // Every record in another copy than the next, and within them too.
+            let two = whole.fork();
+            for block in 0..used {
+                two.damage(block % 2, block, damage);
+            }
+            assert_eq!(recover(&two), RingRecovery { repaired: 3, lost: None });
+            assert_same(&two);
+            assert_has(&two, &blocks);
+        }
+    }
+
+    /// Half of the last record here, the other half there, or all of it in one only:
+    /// it is taken, and no crash later on ends the journal in front of it.
+    #[test]
+    fn the_last_record_may_be_in_one_copy_only() {
+        let before = written(&[1, 2]);
+        let after = before.fork();
+        RingJournal::open(on(&after), 0, 0, 3).unwrap().append(&body(3, 3)).unwrap();
+        for arrived in 0..1 << 6 {
+            let two = before.fork();
+            for (i, block) in (0..6).map(|i| (i, 3 + i / 2)) {
+                if arrived & 1 << i != 0 {
+                    two.put(i % 2, block, &after.block(i % 2, block));
+                }
+            }
+            let is_whole = (0..3).all(|block| arrived >> (2 * block) & 3 != 0);
+            let expected: &[usize] = if is_whole { &[1, 2, 3] } else { &[1, 2] };
+            assert_eq!(recover(&two), RingRecovery::default(), "{arrived:b}");
+            assert_has(&two, expected);
+            for _ in 0..4 {
+                let two = two.crash();
+                assert_eq!(recover(&two), RingRecovery::default());
+                assert_has(&two, expected);
+            }
+            // And it goes on behind it.
+            let next = expected.len() as u64 + 1;
+            let mut ring = RingJournal::open(on(&two), 0, 0, 1).unwrap();
+            assert_eq!(ring.append(&body(next, 1)).unwrap(), next);
+            assert_has(&two, &[expected, &[1]].concat());
+        }
+    }
+
+    #[test]
+    fn a_record_damaged_in_both_copies_is_lost_if_there_are_more_behind_it() {
+        let blocks = [1, 3, 1, 2];
+        let whole = written(&blocks);
+        // By number: the block it starts at.
+        for (seq, at) in [(1, 0), (2, 1), (3, 4)] {
+            for damage in DAMAGES {
+                let two = whole.fork();
+                two.damage(0, at, damage);
+                two.damage(1, at, damage);
+                assert_eq!(recover(&two).lost, Some(seq), "{seq} {damage:?}");
+                // Without it, those behind it are gone for good too.
+                RingJournal::erase_behind(&on(&two), 0, 0).unwrap();
+                assert_eq!(recover(&two), RingRecovery::default());
+                let left = &blocks[..seq as usize - 1];
+                assert_has(&two, left);
+                let mut ring = RingJournal::open(on(&two), 0, 0, 1).unwrap();
+                ring.append(&body(seq, blocks[seq as usize - 1])).unwrap();
+                assert_has(&two, &blocks[..seq as usize]);
+            }
+        }
+        // Behind the last one there is nothing: as if it had not been finished.
+        for damage in DAMAGES {
+            let two = whole.fork();
+            two.damage(0, 5, damage);
+            two.damage(1, 6, damage);
+            assert_eq!(recover(&two).lost, None);
+            assert_has(&two, &blocks);
+            for copy in 0..2 {
+                two.damage(copy, 6, damage);
+            }
+            assert_eq!(recover(&two).lost, None);
+            assert_has(&two, &blocks[..3]);
+        }
+    }
+
+    /// The number is all that tells an old record from a new one, and the checksum
+    /// of the body does not cover it.
+    #[test]
+    fn a_damaged_number_is_noticed() {
+        let two = written(&[1, 1, 1]);
+        // An empty ring, with an old record at the head.
+        for (head, durable) in [(0, 1), (1, 1), (2, 3), (0, 0)] {
+            let live = collect(&on(&two), head, durable);
+            for bit in 0..64 {
+                for block in 0..4 {
+                    for copy in 0..2 {
+                        let two = two.fork();
+                        let mut damaged = two.block(copy, block);
+                        damaged[bit / 8] ^= 1 << (bit % 8);
+                        two.put(copy, block, &damaged);
+                        let found = RingJournal::recover(&on(&two), head, durable).unwrap();
+                        assert_eq!(found.lost, None, "{head} {block} {bit}");
+                        assert_eq!(collect(&on(&two), head, durable), live);
+                    }
+                }
+            }
+        }
+        // Records that an older version wrote have nothing behind the body.
+        for copy in 0..2 {
+            for block in 0..3 {
+                let mut old = two.block(copy, block);
+                let end = WAL_HEADER_SIZE + parse_header(&old).1 as usize;
+                assert_ne!(old[end..end + 8], [0; 8]);
+                old[end..end + 8].fill(0);
+                two.put(copy, block, &old);
+            }
+        }
+        assert_eq!(collect(&on(&two), 0, 0).len(), 3);
+    }
+
+    /// A block that a disk has put where another one belongs is whole, and at the head,
+    /// where covered records may still be, its number can look right too.
+    #[test]
+    fn a_record_in_the_wrong_place_is_not_taken() {
+        let whole = written(&[1, 1, 2, 1, 1]);
+        for durable in 0..=5 {
+            let live = collect(&on(&whole), 0, durable);
+            assert_eq!(live.len() as u64, 5 - durable);
+            for (from, to) in (0..8).flat_map(|from| (0..8).map(move |to| (from, to))) {
+                for copy in 0..2 {
+                    let two = whole.fork();
+                    two.damage(copy, to, Damage::Other(from));
+                    let context = format!("{from} at {to}, durable {durable}");
+                    for _ in 0..2 {
+                        let found = RingJournal::recover(&on(&two), 0, durable).unwrap();
+                        assert_eq!(found.lost, None, "{context}");
+                        assert!(collect(&on(&two), 0, durable) == live, "{context}");
+                    }
+                    let mut ring = RingJournal::open(on(&two), 0, durable, 1).unwrap();
+                    assert_eq!((ring.used_blocks(), ring.next_seq()), (6, 6), "{context}");
+                    ring.append(&body(6, 1)).unwrap();
+                    assert_eq!(collect(&on(&two), 0, 5), [(6, body(6, 1))], "{context}");
+                }
+            }
+        }
+        // With nothing in place of it that is right, what is behind it is not lost in silence.
+        whole.damage(0, 0, Damage::Garbage);
+        whole.damage(1, 0, Damage::Other(1));
+        assert_eq!(RingJournal::recover(&on(&whole), 0, 1).unwrap().lost, Some(3));
+    }
+
+    /// Old records of the last lap behind the tail are none that is missing.
+    #[test]
+    fn what_is_left_of_the_last_lap_is_no_loss() {
+        let two = TwoCopies::new(RING + 1, 5);
+        let mut ring = RingJournal::open(on(&two), 0, 0, 1).unwrap();
+        let mut seq = 0;
+        for n in 0..200 {
+            seq = ring.append(&body(seq + 1, 1 + n % 5)).unwrap();
+            if n % 4 == 3 {
+                ring.prune(seq - 2).unwrap();
+            }
+            let head = ring.ring_head();
+            let durable = ring.records.front().unwrap().0 - 1;
+            let live = collect(&on(&two), head, durable);
+            for image in [two.fork(), two.crash()] {
+                // Of the live ones, damage a copy.
+                image.damage(n % 2, head as usize, Damage::Bit);
+                let found = RingJournal::recover(&on(&image), head, durable).unwrap();
+                assert_eq!(found.lost, None, "{n}");
+                assert_eq!(collect(&on(&image), head, durable), live, "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_repairs_live_records_only() {
+        let two = written(&[1, 3, 1, 2]);
+        let mut ring = RingJournal::open(on(&two), 0, 0, 1).unwrap();
+        assert_eq!(ring.check().unwrap(), (0, vec![]));
+        two.damage(0, 0, Damage::Bit);
+        two.damage(1, 2, Damage::Garbage);
+        two.damage(0, 6, Damage::Zeros);
+        assert_eq!(ring.check().unwrap(), (3, vec![]));
+        assert_same(&two);
+        assert_eq!(ring.check().unwrap(), (0, vec![]));
+        for copy in 0..2 {
+            two.damage(copy, 3, Damage::Garbage);
+        }
+        assert_eq!(ring.check().unwrap(), (0, vec![2]));
+        // With a checkpoint nobody needs it any more. Where it ends is known without it.
+        assert_eq!(ring.prune_target(2).unwrap(), 4);
+        assert_eq!(ring.prune(2).unwrap(), 4);
+        assert_eq!(ring.check().unwrap(), (0, vec![]));
+        assert_eq!(ring.used_blocks(), 3);
+        assert_eq!(collect(&on(&two), 4, 2), [(3, body(3, 1)), (4, body(4, 2))]);
+    }
 }

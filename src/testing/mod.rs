@@ -10,6 +10,7 @@
 
 pub mod faults;
 pub mod onyx_model;
+pub mod two_copies;
 
 /// The mapping of an uncompressed 4 KiB block, different in every field that
 /// can be for different `n`.

@@ -583,7 +583,7 @@ impl<'a> CuckooTxn<'a> {
             };
             header.generation = generation.max(header.generation);
             p.page.write_header(&header);
-            p.page.seal();
+            p.page.seal_at(pid, self.table.page_store.seal_epoch());
             if p.old_pid != 0 {
                 replaced.push(p.old_pid);
             }

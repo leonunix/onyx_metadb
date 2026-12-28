@@ -294,7 +294,13 @@ impl Db {
             .promoted_log_tail_pid
             .load(std::sync::atomic::Ordering::Acquire);
         let start_pid = self.page_store.allocate_run(page_count)?;
-        let pages = crate::livelist::build_segment_pages(start_pid, &records, prev_tail, lsn);
+        let pages = crate::livelist::build_segment_pages(
+            start_pid,
+            &records,
+            prev_tail,
+            lsn,
+            self.page_store.seal_epoch(),
+        );
         let sealed: Vec<(crate::types::PageId, std::sync::Arc<crate::page::Page>)> = pages
             .into_iter()
             .map(|(pid, page)| (pid, std::sync::Arc::new(page)))

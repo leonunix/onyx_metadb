@@ -40,15 +40,19 @@ pub struct RefcountAudit {
     pub matching: u64,
     /// rc below the claim count — a reclaim trusting rc frees a live block.
     pub under: u64,
-    /// rc above the claim count — leaked (never reclaimed).
+    /// rc above the claim count — leaked (never reclaimed). With snapshots or
+    /// clones around that says nothing: what only they hold counts too.
     pub over: u64,
+    /// There are snapshots or clones, so a claim is only the least that a count
+    /// has to be: see [`Db::audit_refcounts`].
+    pub has_snapshots: bool,
     /// `(pba, rc, claims)` for up to `sample_limit` mismatches.
     pub samples: Vec<(Pba, u32, u32)>,
 }
 
 impl RefcountAudit {
     pub fn is_clean(&self) -> bool {
-        self.under == 0 && self.over == 0
+        self.under == 0 && (self.over == 0 || self.has_snapshots)
     }
 }
 
@@ -61,19 +65,17 @@ impl Db {
     /// refcount array), so the audit is exact at any quiescent point, not only
     /// right after a checkpoint. Holds `drop_gate.write` (no commit can apply)
     /// for the duration, and takes two bytes of memory per block of the pool.
-    /// Refuses databases with snapshots or clones, whose snapshot-pin suppression
-    /// and promotion edges this rule does not model.
+    ///
+    /// With snapshots or clones around the claims are a lower bound: those of the
+    /// dedup index and of the volumes that are no clones as above, and at least
+    /// one on whatever a snapshot or a clone maps. Less than that is a block that
+    /// is or will be given away while something refers to it.
     pub fn audit_refcounts(&self, sample_limit: usize) -> Result<RefcountAudit> {
         let _drop_guard = self.drop_gate.write();
         self.wait_apply_idle();
         let manifest = self.manifest();
-        if !manifest.snapshots.is_empty()
-            || manifest.volumes.iter().any(|v| v.parent_vol_ord.is_some())
-        {
-            return Err(MetaDbError::InvalidArgument(
-                "audit_refcounts does not model snapshots or clones".into(),
-            ));
-        }
+        let has_snapshots = !manifest.snapshots.is_empty()
+            || manifest.volumes.iter().any(|v| v.parent_vol_ord.is_some());
         // Deltas that no page holds yet: read these PBAs one by one.
         let mut pending: Vec<Pba> = Vec::new();
         for shard in self.refcount_shards.iter() {
@@ -102,42 +104,84 @@ impl Db {
 
         let claims = Counts::new(end);
         if self.rc_authoritative_reclaim {
-            self.count_l2p_claims(&claims)?;
+            let volumes: Vec<_> = self.volumes.read().values().cloned().collect();
+            let is_clone = |volume: &&Arc<Volume>| volume.parent_vol_ord.read().is_some();
+            for volume in volumes.iter().filter(|volume| !is_clone(volume)) {
+                count_l2p_claims(volume, &claims)?;
+            }
+            // Which of its mappings a clone has from its snapshot does not matter
+            // for this.
+            let held = Counts::new(end);
+            for volume in volumes.iter().filter(is_clone) {
+                count_l2p_claims(volume, &held)?;
+            }
+            self.count_snapshot_claims(&held)?;
+            claims.raise_where(&held);
         }
         self.dedup_index.for_each_parallel(AUDIT_THREADS, |_hash, value| {
             claims.add(value.head_pba(), 1);
             Ok(())
         })?;
-        Ok(compare(&rcs, &claims, sample_limit))
+        let mut audit = compare(&rcs, &claims, sample_limit, has_snapshots);
+        audit.has_snapshots = has_snapshots;
+        Ok(audit)
     }
 
-    /// Count every live mapping on its head PBA. Zero-flag values carry no PBA
-    /// reference (`stage_rc_net`).
-    fn count_l2p_claims(&self, claims: &Counts) -> Result<()> {
-        let claimed = |value: &L2pValue| (value.0[27] & 0x02 == 0).then(|| value.head_pba());
-        let volumes: Vec<_> = self.volumes.read().values().cloned().collect();
-        for shard in volumes.iter().flat_map(|volume| volume.shards.iter()) {
-            let (view, _active_read) = super::l2p::acquire_l2p_read_view(shard);
-            let parents = view.leaf_parents(0)?;
-            crate::par::for_each_index(AUDIT_THREADS, parents.len(), |i| {
-                view.visit_leaf_parent(&parents[i], |_| true, |leaf, _| {
-                    crate::paged::format::leaf_for_each(leaf, |value| {
-                        claimed(&value).into_iter().for_each(|pba| claims.add(pba, 1));
-                        Ok(())
+    /// Count every mapping of the snapshots on its head PBA, once for each page
+    /// that has it. Of a snapshot on its way out, what it still holds.
+    fn count_snapshot_claims(&self, claims: &Counts) -> Result<()> {
+        let _views = self.snapshot_views.read();
+        let _pin = self.page_store.epoch().pin();
+        let seen = super::l2p::SeenPages::new(self.page_store.high_water());
+        for snapshot in &self.snapshots() {
+            for &root in snapshot.l2p_shard_roots.iter() {
+                let view = crate::paged::ReadView::of_durable_root(root, &self.page_cache)?;
+                let parents = view.leaf_parents(snapshot.released_below)?;
+                crate::par::for_each_index(AUDIT_THREADS, parents.len(), |i| {
+                    view.visit_leaf_parent(&parents[i], |pid| seen.insert(pid), |leaf, below| {
+                        crate::paged::format::leaf_for_each_at(leaf, |lba, value| {
+                            if lba >= below {
+                                claimed(&value).into_iter().for_each(|pba| claims.add(pba, 1));
+                            }
+                            Ok(())
+                        })
                     })
-                })
-            })?;
-            // The tree still has the value a buffered entry replaces.
-            for (lba, entry) in shard.l2p_buffer.merged() {
-                let replaced = view.get(lba)?;
-                replaced.as_ref().and_then(claimed).into_iter().for_each(|pba| claims.take(pba));
-                if !entry.tombstone {
-                    claimed(&entry.value).into_iter().for_each(|pba| claims.add(pba, 1));
-                }
+                })?;
             }
         }
         Ok(())
     }
+}
+
+/// The block whose count a mapping is in. Zero-flag values have none
+/// (`stage_rc_net`).
+fn claimed(value: &L2pValue) -> Option<Pba> {
+    (value.0[27] & 0x02 == 0).then(|| value.head_pba())
+}
+
+/// Count every live mapping of a volume on its head PBA.
+fn count_l2p_claims(volume: &Volume, claims: &Counts) -> Result<()> {
+    for shard in volume.shards.iter() {
+        let (view, _active_read) = super::l2p::acquire_l2p_read_view(shard);
+        let parents = view.leaf_parents(0)?;
+        crate::par::for_each_index(AUDIT_THREADS, parents.len(), |i| {
+            view.visit_leaf_parent(&parents[i], |_| true, |leaf, _| {
+                crate::paged::format::leaf_for_each(leaf, |value| {
+                    claimed(&value).into_iter().for_each(|pba| claims.add(pba, 1));
+                    Ok(())
+                })
+            })
+        })?;
+        // The tree still has the value a buffered entry replaces.
+        for (lba, entry) in shard.l2p_buffer.merged() {
+            let replaced = view.get(lba)?;
+            replaced.as_ref().and_then(claimed).into_iter().for_each(|pba| claims.take(pba));
+            if !entry.tombstone {
+                claimed(&entry.value).into_iter().for_each(|pba| claims.add(pba, 1));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Threads of the audit's walks. Each reads in batches.
@@ -187,14 +231,38 @@ impl Counts {
         }
     }
 
+    /// Count at least one wherever `other`, made for the same `end`, has something.
+    fn raise_where(&self, other: &Counts) {
+        crate::par::for_each_index(AUDIT_THREADS, other.chunks.len(), |index| {
+            for (i, held) in other.chunk(index).iter().enumerate() {
+                if held.load(Ordering::Relaxed) > 0 {
+                    let pba = index as Pba * Self::CHUNK + i as Pba;
+                    let cell = self.cell(pba).expect("the same end");
+                    cell.fetch_max(1, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        })
+        .expect("counting cannot fail");
+        let mut rest = self.rest.lock();
+        for (&pba, _) in other.rest.lock().iter().filter(|&(_, &held)| held > 0) {
+            // Those below the end are in the bytes too.
+            if self.cell(pba).is_none() {
+                let count = rest.entry(pba).or_default();
+                *count = (*count).max(1);
+            }
+        }
+    }
+
     /// What the bytes of chunk `index` hold; empty for one that was never used.
     fn chunk(&self, index: usize) -> &[AtomicU8] {
         self.chunks[index].get().map_or(&[], |cells| cells)
     }
 }
 
-/// Compare counts made for the same `end`.
-fn compare(rcs: &Counts, claims: &Counts, sample_limit: usize) -> RefcountAudit {
+/// Compare counts made for the same `end`. `is_least`: what is above its claims is
+/// no example of anything.
+fn compare(rcs: &Counts, claims: &Counts, sample_limit: usize, is_least: bool) -> RefcountAudit {
     let audit = Mutex::new(RefcountAudit::default());
     let (more_rc, more_claims) = (rcs.rest.lock(), claims.rest.lock());
     let more = |map: &HashMap<Pba, u32>, pba| map.get(&pba).copied().unwrap_or(0);
@@ -205,7 +273,7 @@ fn compare(rcs: &Counts, claims: &Counts, sample_limit: usize) -> RefcountAudit 
             std::cmp::Ordering::Less => audit.under += 1,
             std::cmp::Ordering::Greater => audit.over += 1,
         }
-        if rc != want && audit.samples.len() < sample_limit {
+        if rc != want && !(is_least && rc > want) && audit.samples.len() < sample_limit {
             audit.samples.push((pba, rc, want));
         }
     };
@@ -260,11 +328,16 @@ impl Db {
     /// Repair the refcount ledger to the claims [`Self::audit_refcounts`]
     /// counts: stage `claims - rc` for every mismatching PBA as one rc-only
     /// commit, then force a checkpoint and re-audit. `dry_run` only audits.
-    /// Same scope as the audit (no snapshots / clones); meant for an offline
+    /// Refuses databases with snapshots or clones; meant for an offline
     /// open — nothing may commit concurrently, since the claims are computed
     /// before the deltas are staged.
     pub fn repair_refcounts(&self, dry_run: bool, sample_limit: usize) -> Result<RefcountRepair> {
         let before = self.audit_refcounts(usize::MAX)?;
+        if before.has_snapshots && !dry_run {
+            return Err(MetaDbError::InvalidArgument(
+                "repair_refcounts cannot tell what a count should be with snapshots or clones".into(),
+            ));
+        }
         let mut repair = RefcountRepair {
             before: before.clone(),
             ..RefcountRepair::default()

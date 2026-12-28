@@ -131,7 +131,7 @@ pub fn build_catalog_chain(
             p[8..16].copy_from_slice(&(next_pid).to_le_bytes());
             p[CHAIN_HEADER_BYTES..CHAIN_HEADER_BYTES + chunk.len()].copy_from_slice(chunk);
         }
-        page.seal();
+        page.seal_at(pid, page_store.seal_epoch());
         sealed.push((pid, Arc::new(page)));
     }
 
@@ -213,6 +213,7 @@ pub fn seal_free_list_run(
     run: &[PageId],
     bitmap: &[u8],
     generation: Lsn,
+    epoch: u64,
 ) -> Result<Vec<(PageId, Arc<Page>)>> {
     let data_pages = free_list_run_data_pages(bitmap.len());
     if data_pages > run.len() {
@@ -235,7 +236,7 @@ pub fn seal_free_list_run(
         let start = i * PAGE_PAYLOAD_SIZE;
         let end = ((i + 1) * PAGE_PAYLOAD_SIZE).min(stream.len());
         page.payload_mut()[..end - start].copy_from_slice(&stream[start..end]);
-        page.seal();
+        page.seal_at(pid, epoch);
         sealed.push((pid, Arc::new(page)));
     }
     Ok(sealed)
@@ -244,6 +245,7 @@ pub fn seal_free_list_run(
 /// Validate `start` is a free-list run head and read its self-describing
 /// `(byte_len, capacity_pages)` header. Header-only (one page read).
 fn free_list_run_header(page_store: &PageStore, start: PageId) -> Result<(usize, u64)> {
+    page_store.settle_after_crash(start, 1)?;
     let page = page_store.read_page(start)?;
     let h = page.header()?;
     if h.page_type != PageType::ManifestCatalog || h.key_count != CatalogKind::FreeList.marker() {
@@ -275,6 +277,7 @@ fn free_list_run_header(page_store: &PageStore, start: PageId) -> Result<(usize,
 pub fn read_free_list_run(page_store: &PageStore, start: PageId) -> Result<Vec<u8>> {
     let (byte_len, _capacity) = free_list_run_header(page_store, start)?;
     let data_pages = free_list_run_data_pages(byte_len);
+    page_store.settle_after_crash(start, data_pages as u64)?;
     let ids: Vec<PageId> = (start..start + data_pages as u64).collect();
     let pages = page_store.read_pages(&ids)?;
     let mut stream = Vec::with_capacity(data_pages * PAGE_PAYLOAD_SIZE);
@@ -343,6 +346,7 @@ fn walk(
             )));
         }
         on_page(next);
+        page_store.settle_after_crash(next, 1)?;
         let page = page_store.read_page(next)?;
         let header = page.header()?;
         if header.page_type != PageType::ManifestCatalog || header.key_count != kind.marker() {
@@ -516,7 +520,7 @@ mod tests {
         let run = store.allocate_frontier_pages(capacity).unwrap();
         assert_eq!(run, (run[0]..run[0] + capacity as u64).collect::<Vec<_>>());
 
-        let sealed = seal_free_list_run(&run, &bitmap, 7).unwrap();
+        let sealed = seal_free_list_run(&run, &bitmap, 7, 1).unwrap();
         assert_eq!(sealed.len(), data_pages, "only data pages are written");
         store.write_sealed_page_runs(sealed).unwrap();
         store.sync().unwrap();

@@ -27,7 +27,7 @@ pub(crate) fn write_snapshot_roots_page(
         let off = i * 8;
         p[off..off + 8].copy_from_slice(&root.to_le_bytes());
     }
-    page.seal();
+    page.seal_at(pid, page_store.seal_epoch());
     page_store.write_page(pid, &page)?;
     Ok(pid)
 }

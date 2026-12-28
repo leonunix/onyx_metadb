@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::error::{MetaDbError, Result};
-use crate::page::PageType;
+use crate::page::{Page, PageType};
 use crate::page_store::PageStore;
 use crate::paged::format::{
     expect_leaf_at, index_children, leaf_entry_count, leaf_for_each, page_level,
@@ -21,6 +21,22 @@ pub fn check_tree(page_store: &PageStore, root: PageId) -> Result<()> {
     let root_level = page_level(&root_page)?;
     let mut seen = HashSet::new();
     check_subtree(page_store, root, root_level, &mut seen)
+}
+
+/// Does it map as many LBAs as it says?
+pub(crate) fn check_leaf(page: &Page, pid: PageId) -> Result<()> {
+    let mut mapped = 0;
+    leaf_for_each(page, |_| {
+        mapped += 1;
+        Ok(())
+    })?;
+    if mapped != leaf_entry_count(page) || mapped == 0 {
+        return Err(MetaDbError::Corruption(format!(
+            "paged leaf {pid} maps {mapped} LBAs, its header says {}",
+            leaf_entry_count(page),
+        )));
+    }
+    Ok(())
 }
 
 fn check_subtree(
@@ -46,17 +62,7 @@ fn check_subtree(
                     "paged leaf {pid} reached at nonzero level {expected_level}",
                 )));
             }
-            let mut mapped = 0;
-            leaf_for_each(&page, |_| {
-                mapped += 1;
-                Ok(())
-            })?;
-            if mapped != leaf_entry_count(&page) || mapped == 0 {
-                return Err(MetaDbError::Corruption(format!(
-                    "paged leaf {pid} maps {mapped} LBAs, its header says {}",
-                    leaf_entry_count(&page),
-                )));
-            }
+            check_leaf(&page, pid)?;
         }
         PageType::PagedIndex => {
             if expected_level == 0 {

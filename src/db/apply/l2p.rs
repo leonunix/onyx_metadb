@@ -274,7 +274,10 @@ pub(in crate::db) fn apply_l2p_remap(
     // range-delete replay) pass real `snap_infos`, so the real pinner set is
     // correct here — there is no empty-on-replay path through this function.
     tree.set_clone_cow_pinners(crate::db::volume::clone_cow_pinners_from(
-        volumes, vol_ord, snap_wms,
+        volumes,
+        vol_ord,
+        snap_wms,
+        rc_authoritative,
     ));
 
     if let Some((gp, min_rc)) = guard {
@@ -640,7 +643,10 @@ pub(in crate::db) fn apply_l2p_remap_range(
         tree.set_snapshot_wms(snap_wms.clone());
         // BFG: page-rc-independent clone COW-kill operand.
         tree.set_clone_cow_pinners(crate::db::volume::clone_cow_pinners_from(
-            volumes, vol_ord, snap_wms,
+            volumes,
+            vol_ord,
+            snap_wms,
+            rc_authoritative,
         ));
         for &i in indices {
             let lba = start_lba + i as u64;
@@ -819,7 +825,10 @@ pub(in crate::db) fn apply_l2p_range_delete(
         // open-time range-delete replay (open.rs) rebuilds real `snap_infos`, so
         // the real pinner set is correct on both the live and replay paths.
         tree.set_clone_cow_pinners(crate::db::volume::clone_cow_pinners_from(
-            volumes, vol_ord, snap_wms,
+            volumes,
+            vol_ord,
+            snap_wms,
+            rc_authoritative,
         ));
         for &idx in indices {
             let (lba, value) = captured[idx];

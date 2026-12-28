@@ -229,6 +229,7 @@ pub fn build_segment_pages(
     records: &[DeadRecord],
     prev_seg_pid: PageId,
     flush_lsn: Lsn,
+    epoch: u64,
 ) -> Vec<(PageId, Page)> {
     if records.is_empty() {
         return Vec::new();
@@ -266,8 +267,9 @@ pub fn build_segment_pages(
             n
         };
         cursor += take;
-        page.seal();
-        pages.push((start_pid + page_ix as u64, page));
+        let pid = start_pid + page_ix as u64;
+        page.seal_at(pid, epoch);
+        pages.push((pid, page));
     }
     debug_assert_eq!(cursor, records.len());
     pages
@@ -535,7 +537,7 @@ mod tests {
     #[test]
     fn single_page_segment_round_trip() {
         let records = vec![rec(10, 1, 100), rec(11, 2, 101), rec(12, 3, 102)];
-        let pages = build_segment_pages(FIRST_DATA_PAGE, &records, NULL_PAGE, 999);
+        let pages = build_segment_pages(FIRST_DATA_PAGE, &records, NULL_PAGE, 999, 1);
         assert_eq!(pages.len(), 1);
         let (pid, page) = &pages[0];
         assert_eq!(*pid, FIRST_DATA_PAGE);
@@ -560,7 +562,7 @@ mod tests {
         let records: Vec<DeadRecord> = (0..total as u64)
             .map(|i| rec(i, i * 2, i * 2 + 1))
             .collect();
-        let pages = build_segment_pages(FIRST_DATA_PAGE, &records, 42, 1000);
+        let pages = build_segment_pages(FIRST_DATA_PAGE, &records, 42, 1000, 1);
         let header = SegmentHeader::decode(pages[0].1.payload()).unwrap();
         assert_eq!(header.seg_page_count as usize, pages.len());
         assert_eq!(header.prev_seg_pid, 42);

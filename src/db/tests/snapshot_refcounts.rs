@@ -95,6 +95,8 @@ fn assert_counts(db: &Db, when: &str) {
 /// For a test that maps blocks up to `end`.
 pub(super) fn assert_counts_below(db: &Db, end: Pba, when: &str) {
     assert_eq!(stored_counts_below(db, end), mapped_counts(db), "{when}");
+    let audit = db.audit_refcounts(4).unwrap();
+    assert!(audit.is_clean(), "{when}: {audit:?}");
 }
 
 fn volume_with_clone(db: &Db) -> (VolumeOrdinal, SnapshotId, VolumeOrdinal) {
@@ -359,6 +361,49 @@ fn a_large_restore_brings_every_mapping_back() {
 
 /// Random operations on a few volumes, snapshots and clones, against a model of
 /// what each of them maps.
+/// A restore of one volume while another one is written: that one reads what it wrote, and
+/// its counts stay right.
+#[test]
+fn a_restore_leaves_the_other_volumes_alone() {
+    let (_f, db) = Fixture::new(true, 256);
+    db.set_rc_freed_sink(Arc::new(|_| {}));
+    let [restored, written] = [(); 2].map(|()| db.create_volume().unwrap());
+    write(&db, restored, &[(0, 1), (700, 2)], 1);
+    let snapshot = db.take_snapshot(restored).unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut rng = StdRng::seed_from_u64(5);
+            let mut has = BTreeMap::new();
+            let mut tag = 0;
+            while !stop.load(Ordering::Relaxed) {
+                tag += 1;
+                let new: Vec<(Lba, Pba)> =
+                    (0..30).map(|_| (random_lba(&mut rng), rng.gen_range(3..BLOCKS))).collect();
+                write(&db, written, &new, tag);
+                has.extend(new);
+                for (&lba, &pba) in &has {
+                    let read = db.get(written, lba).unwrap().map(|value| value.head_pba());
+                    assert_eq!(read, Some(pba), "LBA {lba} after {tag} commits");
+                }
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut restores = 0;
+        while Instant::now() < end {
+            restores += 1;
+            write(&db, restored, &[(0, 2), (700, restores % 3), (1400, 1)], restores as u32);
+            db.restore_volume_to_snapshot(snapshot).unwrap();
+            assert_eq!(db.get(restored, 0).unwrap().unwrap().head_pba(), 1);
+            assert_eq!(db.get(restored, 1400).unwrap(), None);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(restores > 5, "{restores}");
+    });
+    db.flush().unwrap();
+    assert_counts(&db, "at the end");
+}
+
 fn random_operations(seed: u64, threads: bool) {
     let mut rng = StdRng::seed_from_u64(seed);
     let (f, mut db) = Fixture::new(threads, 64);
@@ -559,6 +604,184 @@ fn crashes_under_concurrent_operations(rc_async: bool) {
     });
     db.flush().unwrap();
     assert_eq!(db.rc_async_stats().commits > 0, rc_async);
+    assert_counts(&db, "at the end");
+}
+
+fn lost_pages(db: &Db) -> usize {
+    let report = db.verify(crate::verify::VerifyOptions::default()).unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
+    report.orphan_pages.len()
+}
+
+fn wipe_and_drop(db: &Db, vol: VolumeOrdinal) {
+    db.range_delete(vol, 0, Lba::MAX).unwrap();
+    db.drop_volume(vol).unwrap().unwrap();
+}
+
+/// The two volumes have nothing to do with each other. That one was cloned must
+/// not keep pages of the other from being freed.
+#[test]
+fn unrelated_clones_keep_no_pages() {
+    let (_f, db) = Fixture::new(true, 64);
+    let [a, b] = [(); 2].map(|()| db.create_volume().unwrap());
+    let mut tag = 0;
+    let mut fill = |vol| {
+        tag += 1;
+        let mappings: Vec<(Lba, Pba)> = (0..40).map(|i| (i * 600, i)).collect();
+        write(&db, vol, &mappings, tag);
+        db.flush().unwrap();
+    };
+    fill(a);
+    fill(b);
+    let of_a = db.take_snapshot(a).unwrap();
+    let clone_of_a = db.clone_volume(of_a).unwrap();
+    // Pages younger than the one snapshot and older than the other …
+    fill(a);
+    fill(clone_of_a);
+    let of_b = db.take_snapshot(b).unwrap();
+    let clone_of_b = db.clone_volume(of_b).unwrap();
+    // … which nobody has any more.
+    fill(a);
+    fill(clone_of_a);
+    assert_eq!(lost_pages(&db), 0, "with the clones");
+    wipe_and_drop(&db, clone_of_b);
+    db.drop_snapshot(of_b).unwrap().unwrap();
+    wipe_and_drop(&db, clone_of_a);
+    db.drop_snapshot(of_a).unwrap().unwrap();
+    db.flush().unwrap();
+    assert_eq!(lost_pages(&db), 0, "without them");
+    assert_counts(&db, "at the end");
+}
+
+/// A clone of a clone, and one of its source: each overwrites what it shares with
+/// the others.
+#[test]
+fn clones_read_what_the_others_overwrote() {
+    let (_f, db) = Fixture::new(true, 64);
+    let vol = db.create_volume().unwrap();
+    let mut tag = 0;
+    let mut fill = |vol| {
+        tag += 1;
+        let mappings: Vec<(Lba, Pba)> = (0..40).map(|i| (i * 600, u64::from(tag))).collect();
+        write(&db, vol, &mappings, tag);
+        db.flush().unwrap();
+        u64::from(tag)
+    };
+    let mut volumes = vec![(vol, fill(vol))];
+    let mut snapshots = Vec::new();
+    for parent in [0, 1, 0, 2, 3] {
+        let (source, has) = volumes[parent];
+        snapshots.push(db.take_snapshot(source).unwrap());
+        volumes.push((db.clone_volume(*snapshots.last().unwrap()).unwrap(), has));
+        volumes[parent].1 = fill(source);
+    }
+    let check = |db: &Db, volumes: &[(VolumeOrdinal, Pba)]| {
+        for &(vol, has) in volumes {
+            for i in 0..40 {
+                assert_eq!(db.get(vol, i * 600).unwrap().unwrap().head_pba(), has, "volume {vol}");
+            }
+        }
+        assert_eq!(lost_pages(db), 0);
+        assert_counts(db, "all along");
+    };
+    check(&db, &volumes);
+    for i in [5, 1, 3, 2, 4, 0] {
+        volumes[i].1 = fill(volumes[i].0);
+        check(&db, &volumes);
+    }
+    // The youngest first, as each depends on the one it was cloned from.
+    while let Some(snapshot) = snapshots.pop() {
+        wipe_and_drop(&db, volumes.pop().unwrap().0);
+        db.drop_snapshot(snapshot).unwrap().unwrap();
+        db.flush().unwrap();
+        check(&db, &volumes);
+    }
+}
+
+#[test]
+fn a_crash_loses_no_pages() {
+    crashes_under_snapshots_and_clones(false);
+}
+
+#[test]
+fn a_crash_loses_no_pages_with_the_settings_of_onyx() {
+    crashes_under_snapshots_and_clones(true);
+}
+
+fn crashes_under_snapshots_and_clones(as_onyx: bool) {
+    let (mut f, db) = Fixture::new(true, 256);
+    drop(db);
+    if as_onyx {
+        f.cfg.async_reclaim_enabled = true;
+        f.cfg.l2p_writeback_enabled = true;
+        f.cfg.rc_delta_run_persist_enabled = true;
+        f.cfg.rc_checkpoint_streaming_enabled = true;
+        f.cfg.l2p_checkpoint_pipeline_enabled = true;
+        f.cfg.parallel_l2p_drain_enabled = true;
+    }
+    f.pages = Arc::new(crate::page_store::MemDevice::new(65_536));
+    f.journal = Arc::new(crate::lifecycle_log::MemJournalDevice::new(256));
+    let (cfg, faults) = (f.cfg.clone(), f.faults.clone());
+    let db = Db::create_on_device_with_faults(cfg, faults, f.pages.clone(), f.journal.clone());
+    let db = db.unwrap();
+    db.set_rc_freed_sink(Arc::new(|_| {}));
+    let stop = AtomicBool::new(false);
+    let running = || !stop.load(Ordering::Relaxed);
+    let write_some = |vol, rng: &mut StdRng| {
+        let mappings: Vec<(Lba, Pba)> = (0..rng.gen_range(1..40))
+            .map(|_| (rng.gen_range(0..400) * 600, rng.gen_range(0..BLOCKS)))
+            .collect();
+        write(&db, vol, &mappings, rng.r#gen());
+    };
+    // Snapshots, clones and drops of one volume, on its own thread.
+    let come_and_go = |vol, rng: &mut StdRng| {
+        while running() {
+            let snapshot = db.take_snapshot(vol).unwrap();
+            if rng.gen_bool(0.7) {
+                let clone = db.clone_volume(snapshot).unwrap();
+                for _ in 0..rng.gen_range(1..20) {
+                    write_some(clone, rng);
+                    if rng.gen_bool(0.2) {
+                        db.flush().unwrap();
+                    }
+                }
+                wipe_and_drop(&db, clone);
+            }
+            db.drop_snapshot(snapshot).unwrap().unwrap();
+        }
+    };
+    std::thread::scope(|scope| {
+        for seed in 0..3u64 {
+            let vol = db.create_volume().unwrap();
+            let (running, write_some, come_and_go, db) = (&running, &write_some, &come_and_go, &db);
+            scope.spawn(move || come_and_go(vol, &mut StdRng::seed_from_u64(seed)));
+            scope.spawn(move || {
+                let mut rng = StdRng::seed_from_u64(100 + seed);
+                while running() {
+                    write_some(vol, &mut rng);
+                    if rng.gen_bool(0.1) {
+                        let start = rng.gen_range(0..400) * 600;
+                        db.range_delete(vol, start, start + rng.gen_range(1..2000)).unwrap();
+                    }
+                }
+            });
+        }
+        scope.spawn(|| {
+            while running() {
+                db.flush().unwrap();
+            }
+        });
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(4) {
+                assert_eq!(lost_pages(&f.open_crashed_copy()), 0);
+            }
+        }));
+        stop.store(true, Ordering::Relaxed);
+        checked.unwrap();
+    });
+    db.flush().unwrap();
+    assert_eq!(lost_pages(&db), 0, "at the end");
     assert_counts(&db, "at the end");
 }
 

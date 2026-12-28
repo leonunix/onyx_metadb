@@ -239,7 +239,7 @@ fn flush_one_shard_chunk(inner: &StreamingFlusherInner, shard: &super::L2pShard)
     }
 
     let seal_started = Instant::now();
-    let flushed = match snapshot.seal() {
+    let flushed = match snapshot.seal(inner.page_store.seal_epoch()) {
         Ok(f) => f,
         Err(err) => {
             inner.metrics.record_l2p_writeback_error();

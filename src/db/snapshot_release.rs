@@ -57,16 +57,7 @@ impl Db {
         // A clone leaves what it inherited to be counted by its source. The
         // first step makes the snapshot unusable for new ones, so until then the
         // check is repeated under its gates.
-        let refuse_if_cloned = || {
-            let clones = self.clones_of_snapshot(id);
-            if clones.is_empty() {
-                return Ok(());
-            }
-            Err(MetaDbError::InvalidArgument(format!(
-                "snapshot {id} still has clones (volume ordinals {clones:?}); drop them first",
-            )))
-        };
-        refuse_if_cloned()?;
+        self.refuse_if_cloned(id)?;
         let volume = self.volume(snapshot.vol_ord)?;
         let views = snapshot
             .l2p_shard_roots
@@ -87,7 +78,7 @@ impl Db {
             let released = self.mappings_only_in_snapshot(&volume, id, start..end)?.len();
             let op = LifecycleOp::ReleaseSnapshot { id, start, end };
             let due = || {
-                refuse_if_cloned()?;
+                self.refuse_if_cloned(id)?;
                 let manifest = &self.manifest_state.lock().manifest;
                 Ok(manifest.find_snapshot(id).is_some_and(|s| s.released_below < end))
             };
@@ -121,6 +112,16 @@ impl Db {
             Ok(done)
         })?;
         Ok(())
+    }
+
+    pub(super) fn refuse_if_cloned(&self, id: SnapshotId) -> Result<()> {
+        let clones = self.clones_of_snapshot(id);
+        if clones.is_empty() {
+            return Ok(());
+        }
+        Err(MetaDbError::InvalidArgument(format!(
+            "snapshot {id} still has clones (volume ordinals {clones:?}); drop them first",
+        )))
     }
 
     fn mappings_only_in_snapshot(

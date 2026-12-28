@@ -47,7 +47,9 @@ mod tests;
 
 pub use journal::{LifecycleJournal, LifecycleRecord};
 pub use op::LifecycleOp;
-pub use ring::{BLOCK_SIZE as RING_BLOCK_SIZE, JournalDevice, MemJournalDevice, RingJournal};
+pub use ring::{
+    BLOCK_SIZE as RING_BLOCK_SIZE, JournalDevice, MemJournalDevice, RingJournal, RingRecovery,
+};
 pub use writer::LifecycleWriter;
 
 /// Refuse a record body the frame format cannot carry.

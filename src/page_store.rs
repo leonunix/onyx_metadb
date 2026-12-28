@@ -50,6 +50,7 @@ use crate::types::{FIRST_DATA_PAGE, Lsn, PageId};
 
 mod accessors;
 mod allocation;
+mod copies;
 mod device;
 mod free_pages;
 mod open;
@@ -60,7 +61,11 @@ mod reclaim;
 mod submitter;
 mod sync;
 
-pub use device::{BlockPageDevice, FileDevice, MemDevice, PageBlockIo, PageDevice};
+pub use copies::PageCheck;
+pub(crate) use copies::Published;
+pub use device::{
+    BlockPageDevice, ChooseCopy, FileDevice, MemDevice, PageBlockIo, PageDevice, Settled,
+};
 use free_pages::FreePages;
 use raw_io::is_zero_page;
 pub use submitter::{DEFAULT_IO_SUBMITTER_POOL_SIZE, IoLaneClass};
@@ -110,6 +115,7 @@ pub struct PageStore {
     /// fixed-capacity device cannot hide background reclaim behind the same
     /// chunklet stripe locks as the final manifest page write.
     publish_io_barrier: RwLock<()>,
+    copies: copies::Copies,
     /// Set once during `Db` construction (after `MetaMetrics::new`),
     /// then read-only for the lifetime of the store. Use `Option::ok()`
     /// in IO paths so unit tests that build a bare `PageStore` still

@@ -152,7 +152,7 @@ fn checkpoint_protected_private_pages_cow_before_mutation() {
     t.insert(key, v(2)).unwrap();
     let checkpoint = t.begin_checkpoint();
     let snap_root = checkpoint.root;
-    let flushed = checkpoint.write_dirty_pages().unwrap();
+    let flushed = checkpoint.write_dirty_pages(1).unwrap();
     let mut sealed_pages = Vec::new();
     flushed.append_sealed_pages(&mut sealed_pages);
     ps.write_sealed_page_runs(sealed_pages).unwrap();
@@ -356,7 +356,7 @@ fn writeback_promotes_unchanged_arcs_and_persists_to_disk() {
     let snap = t.writeback_dirty_snapshot();
     let pages_attempted = snap.pages_count();
     assert_eq!(pages_attempted, dirty_before);
-    let flushed = snap.write().unwrap();
+    let flushed = snap.write(1).unwrap();
     let mut sealed = Vec::new();
     flushed.append_sealed_pages(&mut sealed);
     ps.write_sealed_page_runs(sealed).unwrap();
@@ -391,7 +391,7 @@ fn writeback_keeps_pages_dirty_when_arc_changed_mid_io() {
     t.insert(1, v(99)).unwrap();
     t.insert(500_000, v(88)).unwrap();
 
-    let flushed = snap.write().unwrap();
+    let flushed = snap.write(1).unwrap();
     let mut sealed = Vec::new();
     flushed.append_sealed_pages(&mut sealed);
     ps.write_sealed_page_runs(sealed).unwrap();
@@ -419,7 +419,7 @@ fn writeback_on_clean_tree_is_a_noop() {
 
     let snap = t.writeback_dirty_snapshot();
     assert!(snap.is_empty());
-    let flushed = snap.write().unwrap();
+    let flushed = snap.write(1).unwrap();
     assert_eq!(flushed.pages_count(), 0);
     let (promoted, kept) = t.install_writeback(&flushed);
     assert_eq!((promoted, kept), (0, 0));

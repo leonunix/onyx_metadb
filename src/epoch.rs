@@ -33,22 +33,22 @@
 //!
 //! # Slot table
 //!
-//! Pin epochs live in a fixed `Box<[AtomicU64]>`. Each thread that ever
-//! pins claims one slot via `next_slot.fetch_add(1)` and keeps it for
-//! the rest of its life — slot lookup is a thread-local pointer compare,
-//! so the hot path is one atomic load + one atomic store. The bound is
-//! [`DEFAULT_SLOT_COUNT`]; onyx's worker pools stay under that even on
-//! high-core-count NVMe hosts.
-//! Exhaustion panics rather than silently sharing slots (sharing would
-//! let one thread's pin clobber another's, breaking `min_active_pin`).
+//! Every thread that pins has a slot for its pin epoch, from its first pin to its end: slot
+//! lookup is a thread-local compare, so the hot path is one atomic load + one atomic store.
+//! Then the slot goes to the next thread. An engine makes and ends threads as long as it runs,
+//! some with every volume and every scan, so slots that are not given back run out. The table
+//! grows with the number of threads that are there at once.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-/// Default slot table size. Each slot is 8 bytes; 1024 covers high-core-count
-/// hosts with many ublk queues, read-pool workers, flusher lanes, and metadb
-/// apply threads while staying tiny in memory.
-pub const DEFAULT_SLOT_COUNT: usize = 1024;
+use parking_lot::Mutex;
+
+/// Slots are made that many at a time.
+const CHUNK: usize = 1024;
+/// More threads than Linux has process ids.
+const CHUNKS: usize = (1 << 22) / CHUNK;
 
 /// Sentinel for "slot is not currently pinned." The global epoch starts
 /// at 1 so a real pin never collides with this value.
@@ -63,64 +63,93 @@ static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 pub struct EpochManager {
     id: u64,
     global: AtomicU64,
-    slots: Box<[AtomicU64]>,
-    next_slot: AtomicUsize,
+    slots: Arc<Slots>,
+    /// The slot of [`Self::hold`].
+    held: AtomicU64,
+}
+
+/// Outlives the manager as long as there are threads with a slot.
+struct Slots {
+    chunks: Box<[OnceLock<Box<[AtomicU64]>>]>,
+    /// Slots that a thread has or had. Those behind were never pinned.
+    used: AtomicUsize,
+    /// Of threads that have ended.
+    free: Mutex<Vec<usize>>,
+}
+
+impl Slots {
+    fn at(&self, idx: usize) -> &AtomicU64 {
+        &self.chunks[idx / CHUNK].get().expect("made before it was used")[idx % CHUNK]
+    }
+
+    fn take(&self) -> usize {
+        let mut free = self.free.lock();
+        if let Some(idx) = free.pop() {
+            return idx;
+        }
+        let idx = self.used.load(Ordering::Relaxed);
+        let chunk = self.chunks.get(idx / CHUNK).expect("more threads than there can be");
+        chunk.get_or_init(|| (0..CHUNK).map(|_| AtomicU64::new(UNPINNED)).collect());
+        // Before the thread that asks for it can pin.
+        self.used.store(idx + 1, Ordering::SeqCst);
+        idx
+    }
+}
+
+/// The slot of a thread.
+struct Lease {
+    manager: u64,
+    idx: usize,
+    slots: Arc<Slots>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // It goes to another manager while it has a pin here.
+        if self.slots.at(self.idx).load(Ordering::Relaxed) == UNPINNED {
+            self.slots.free.lock().push(self.idx);
+        }
+    }
 }
 
 /// RAII handle. Drop releases the slot back to `UNPINNED`.
 pub struct Guard<'a> {
-    mgr: &'a EpochManager,
-    slot_idx: usize,
+    slot: &'a AtomicU64,
 }
 
 impl EpochManager {
-    /// Construct an empty epoch manager with [`DEFAULT_SLOT_COUNT`] slots.
     pub fn new() -> Self {
-        Self::with_slots(DEFAULT_SLOT_COUNT)
-    }
-
-    /// Same as [`new`](Self::new) but with an explicit slot count.
-    pub fn with_slots(slot_count: usize) -> Self {
-        assert!(slot_count > 0, "epoch slot count must be > 0");
-        // One more than the threads get: the slot of `hold`.
-        let slots = (0..=slot_count)
-            .map(|_| AtomicU64::new(UNPINNED))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
         Self {
             id: NEXT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
             global: AtomicU64::new(1),
-            slots,
-            next_slot: AtomicUsize::new(0),
+            slots: Arc::new(Slots {
+                chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
+                used: AtomicUsize::new(0),
+                free: Mutex::new(Vec::new()),
+            }),
+            held: AtomicU64::new(UNPINNED),
         }
     }
 
     /// Pin the current global epoch into this thread's slot until the
     /// returned guard drops. Cheap: one atomic load + one atomic store.
     pub fn pin(&self) -> Guard<'_> {
-        let slot_idx = self.thread_slot();
+        let slot = self.slots.at(self.thread_slot());
         let epoch = self.global.load(Ordering::Acquire);
         // Release-store so a subsequent reclaimer that loads slots with
         // Acquire sees this pin published before its safety check.
-        self.slots[slot_idx].store(epoch, Ordering::Release);
-        Guard {
-            mgr: self,
-            slot_idx,
-        }
+        slot.store(epoch, Ordering::Release);
+        Guard { slot }
     }
 
     /// A pin of the operation rather than of the calling thread. Pins do not
     /// nest (a thread has one slot), so a long operation whose callees pin for
     /// themselves holds its epoch with this. One holder at a time.
     pub(crate) fn hold(&self) -> Guard<'_> {
-        let slot_idx = self.slots.len() - 1;
         let epoch = self.global.load(Ordering::Acquire);
-        let held = self.slots[slot_idx].swap(epoch, Ordering::AcqRel);
+        let held = self.held.swap(epoch, Ordering::AcqRel);
         assert_eq!(held, UNPINNED, "epoch hold taken twice");
-        Guard {
-            mgr: self,
-            slot_idx,
-        }
+        Guard { slot: &self.held }
     }
 
     /// Read-and-bump the global epoch. Returns the **pre-bump** value;
@@ -138,34 +167,24 @@ impl EpochManager {
     /// Smallest active pin epoch, or `u64::MAX` if no thread is pinned.
     /// Reclaim drains entries with `tag < min_active_pin`.
     pub fn min_active_pin(&self) -> u64 {
-        let mut min = u64::MAX;
-        for slot in self.slots.iter() {
-            let v = slot.load(Ordering::Acquire);
-            if v != UNPINNED && v < min {
-                min = v;
-            }
-        }
-        min
+        let used = self.slots.used.load(Ordering::SeqCst);
+        let chunks = self.slots.chunks.iter().map_while(OnceLock::get).flat_map(|chunk| chunk.iter());
+        let slots = chunks.take(used).chain([&self.held]);
+        let pinned = slots.map(|slot| slot.load(Ordering::Acquire)).filter(|epoch| *epoch != UNPINNED);
+        pinned.min().unwrap_or(u64::MAX)
     }
 
     fn thread_slot(&self) -> usize {
         thread_local! {
-            static SLOT: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+            static LEASE: RefCell<Option<Lease>> = const { RefCell::new(None) };
         }
-        SLOT.with(|s| {
-            if let Some((idx, mgr_id)) = s.get() {
-                if mgr_id == self.id {
-                    return idx;
-                }
+        LEASE.with_borrow_mut(|lease| match lease {
+            Some(lease) if lease.manager == self.id => lease.idx,
+            _ => {
+                let idx = self.slots.take();
+                *lease = Some(Lease { manager: self.id, idx, slots: self.slots.clone() });
+                idx
             }
-            let idx = self.next_slot.fetch_add(1, Ordering::Relaxed);
-            assert!(
-                idx < self.slots.len() - 1,
-                "epoch slot table exhausted (slot_count={}); raise DEFAULT_SLOT_COUNT or audit thread spawn pattern",
-                self.slots.len() - 1
-            );
-            s.set(Some((idx, self.id)));
-            idx
         })
     }
 }
@@ -181,7 +200,7 @@ impl std::fmt::Debug for EpochManager {
         f.debug_struct("EpochManager")
             .field("id", &self.id)
             .field("global", &self.global.load(Ordering::Relaxed))
-            .field("slots", &self.slots.len())
+            .field("slots", &self.slots.used.load(Ordering::Relaxed))
             .field("min_active_pin", &self.min_active_pin())
             .finish()
     }
@@ -189,7 +208,7 @@ impl std::fmt::Debug for EpochManager {
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        self.mgr.slots[self.slot_idx].store(UNPINNED, Ordering::Release);
+        self.slot.store(UNPINNED, Ordering::Release);
     }
 }
 
@@ -272,7 +291,7 @@ mod tests {
     #[test]
     fn each_thread_owns_its_slot() {
         // Concurrent pins from many threads must not clobber each other.
-        let m = Arc::new(EpochManager::with_slots(8));
+        let m = Arc::new(EpochManager::new());
         let mut handles = Vec::new();
         for _ in 0..8 {
             let m = m.clone();
@@ -293,8 +312,8 @@ mod tests {
 
     #[test]
     fn separate_managers_use_independent_slot_pools() {
-        let a = EpochManager::with_slots(2);
-        let b = EpochManager::with_slots(2);
+        let a = EpochManager::new();
+        let b = EpochManager::new();
         let _ga = a.pin();
         let _gb = b.pin();
         assert_eq!(a.min_active_pin(), 1);
@@ -302,23 +321,45 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "epoch slot table exhausted")]
-    fn exhausted_slot_table_panics() {
-        let m = Arc::new(EpochManager::with_slots(1));
-        let mut handles = Vec::new();
-        for _ in 0..2 {
+    fn a_thread_that_ends_leaves_its_slot_to_the_next() {
+        let m = Arc::new(EpochManager::new());
+        for _ in 0..3 * CHUNK {
             let m = m.clone();
-            handles.push(thread::spawn(move || {
-                let _g = m.pin();
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }));
+            thread::spawn(move || drop(m.pin())).join().unwrap();
         }
-        for h in handles {
-            // One of them must have panicked while trying to claim a slot.
-            // Propagate that panic out so the test sees it.
-            if let Err(payload) = h.join() {
-                std::panic::resume_unwind(payload);
+        assert_eq!(m.slots.used.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn there_are_slots_for_all_threads_that_are_there_at_once() {
+        const THREADS: usize = CHUNK + 100;
+        let m = EpochManager::new();
+        let all_pinned = std::sync::Barrier::new(THREADS + 1);
+        thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let _pin = m.pin();
+                    all_pinned.wait();
+                    all_pinned.wait();
+                });
             }
+            all_pinned.wait();
+            m.advance();
+            let _later = m.pin();
+            assert_eq!(m.min_active_pin(), 1);
+            assert_eq!(m.slots.used.load(Ordering::Relaxed), THREADS + 1);
+            all_pinned.wait();
+        });
+        assert_eq!(m.min_active_pin(), u64::MAX);
+    }
+
+    #[test]
+    fn a_thread_can_go_back_and_forth_between_managers() {
+        let (a, b) = (EpochManager::new(), EpochManager::new());
+        for _ in 0..100 {
+            drop(a.pin());
+            drop(b.pin());
         }
+        assert_eq!(a.slots.used.load(Ordering::Relaxed), 1);
     }
 }

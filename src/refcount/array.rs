@@ -587,8 +587,8 @@ impl PagedRefcountArray {
             .into_iter()
             .map(|(at, mut page)| {
                 max_lsn = max_lsn.max(page.generation());
-                page.seal();
                 let pid = pids.pop().expect("one per page");
+                page.seal_at(pid, self.page_store.seal_epoch());
                 (PageAt { pid, ..at }, Arc::new(page))
             })
             .unzip();
@@ -705,7 +705,15 @@ impl PagedRefcountArray {
         }
         let mut pids = self.page_store.allocate_batch(pages.len())?;
         pids.reverse();
-        let sealed = pids.iter().copied().zip(pages).collect();
+        let epoch = self.page_store.seal_epoch();
+        let sealed = pids
+            .iter()
+            .zip(pages)
+            .map(|(&pid, mut page)| {
+                Arc::make_mut(&mut page).seal_at(pid, epoch);
+                (pid, page)
+            })
+            .collect();
         if let Err(err) = self
             .page_store
             .write_sealed_page_runs_for_class(sealed, IoLaneClass::Refcount)

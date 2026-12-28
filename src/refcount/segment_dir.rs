@@ -243,7 +243,7 @@ pub(crate) fn build_directory_chain(
             p[8..16].copy_from_slice(&next_pid.to_le_bytes());
             p[CHAIN_HEADER_BYTES..CHAIN_HEADER_BYTES + chunk.len()].copy_from_slice(chunk);
         }
-        page.seal();
+        page.seal_at(pid, page_store.seal_epoch());
         sealed.push((pid, Arc::new(page)));
     }
     Ok((new_chain, sealed, to_free))

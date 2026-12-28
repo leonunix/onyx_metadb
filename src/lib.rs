@@ -19,6 +19,7 @@ pub mod bfg;
 pub mod cache;
 pub mod ckpt_pool;
 pub mod config;
+pub mod copies;
 pub mod db;
 pub mod deadlist;
 pub mod dedup;
@@ -77,7 +78,10 @@ pub use page::{
     PagePoolStats, PageType, page_pool_enabled, page_pool_stats, set_page_pool_enabled,
     set_page_pool_max_free_bytes,
 };
-pub use page_store::{BlockPageDevice, PageBlockIo, PageDevice, PageStore, ReclaimOutcome};
+pub use page_store::{
+    BlockPageDevice, ChooseCopy, PageBlockIo, PageCheck, PageDevice, PageStore, ReclaimOutcome,
+    Settled,
+};
 pub use paged::leaf::seq_clamps;
 pub use paged::{DiffEntry, L2pValue, PagedL2p};
 pub use tx::{ApplyOutcome, FreedMappings, OnFreed, Transaction};

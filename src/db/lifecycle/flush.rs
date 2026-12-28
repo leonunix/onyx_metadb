@@ -1374,7 +1374,7 @@ impl Db {
                             Some(results) => results
                                 .next()
                                 .expect("one presealed result per selected L2P shard"),
-                            None => checkpoint.write_dirty_pages(),
+                            None => checkpoint.write_dirty_pages(self.page_store.seal_epoch()),
                         };
                         // The parallel seal records its whole phase once.
                         let serial = presealed.is_none();
@@ -1592,12 +1592,14 @@ impl Db {
                             recs,
                             entry.old_tail,
                             wal_checkpoint,
+                            self.page_store.seal_epoch(),
                         ),
                         DrainRecords::Live(recs) => crate::livelist::build_segment_pages(
                             start_pid,
                             recs,
                             entry.old_tail,
                             wal_checkpoint,
+                            self.page_store.seal_epoch(),
                         ),
                     };
                     for (pid, page) in pages {
@@ -2689,10 +2691,11 @@ impl Db {
             return None;
         }
         let started = std::time::Instant::now();
+        let epoch = self.page_store.seal_epoch();
         let results: Vec<Result<crate::paged::cache::FlushedSnapshot>> = pool.install(|| {
             use rayon::prelude::*;
             jobs.par_iter()
-                .map(|checkpoint| checkpoint.write_dirty_pages())
+                .map(|checkpoint| checkpoint.write_dirty_pages(epoch))
                 .collect()
         });
         self.metrics.record_flush_io_seal(started.elapsed());

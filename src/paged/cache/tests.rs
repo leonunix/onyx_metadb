@@ -97,7 +97,7 @@ fn install_flushed_snapshot_page_detaches_dirty_copy() {
     let v = v(0x42);
     fill(buf.modify(pid, 1).unwrap(), &[(5, v)]);
 
-    let flushed = buf.dirty_snapshot().write().unwrap();
+    let flushed = buf.dirty_snapshot().write(1).unwrap();
     let mut sealed_pages = Vec::new();
     flushed.append_sealed_pages(&mut sealed_pages);
     ps.write_sealed_page_runs(sealed_pages).unwrap();
@@ -125,7 +125,7 @@ fn install_flushed_snapshot_page_keeps_newer_dirty_copy() {
 
     let snapshot = buf.dirty_snapshot();
     fill(buf.modify(pid, 2).unwrap(), &[(5, first), (6, second)]);
-    let flushed = snapshot.write().unwrap();
+    let flushed = snapshot.write(1).unwrap();
 
     assert_eq!(
         buf.install_flushed_snapshot_page(&flushed, 0),
@@ -148,7 +148,7 @@ fn dirty_index_tracks_mutation_install_and_forget() {
 
     let snapshot = buf.dirty_snapshot_capped(1);
     assert_eq!(snapshot.pages_count(), 1);
-    let flushed = snapshot.write().unwrap();
+    let flushed = snapshot.write(1).unwrap();
     let mut sealed = Vec::new();
     flushed.append_sealed_pages(&mut sealed);
     ps.write_sealed_page_runs(sealed).unwrap();
@@ -260,7 +260,7 @@ fn checkpoint_install_invalidates_stale_leaf_cache_entry() {
     let v = v(0x44);
     fill(buf.modify(leaf, 2).unwrap(), &[(9, v)]);
 
-    let flushed = buf.dirty_snapshot().write().unwrap();
+    let flushed = buf.dirty_snapshot().write(1).unwrap();
     let mut sealed_pages = Vec::new();
     flushed.append_sealed_pages(&mut sealed_pages);
     buf.page_store.write_sealed_page_runs(sealed_pages).unwrap();

@@ -503,41 +503,13 @@ impl Db {
             .unwrap_or_default()
     }
 
-    /// v21 (BFG): the page-rc-INDEPENDENT pinner-LSN set
-    /// for `vol`'s CLONE COW-kill (`tree.set_clone_cow_pinners`). Empty for a
-    /// non-clone (it never reads this — its COW-kill uses `snapshot_wms`). For a
-    /// clone C with `B_C = branched_at_lsn`:
-    ///
-    /// ```text
-    /// {B_C} ∪ {capture_watermark(S) : S a live snapshot of C}
-    ///       ∪ {branched_at_lsn(V) : V another clone-lineage volume, branched_at_lsn(V) > B_C}
-    /// ```
-    ///
-    /// * `{B_C}` pins origin pages (`birth <= B_C`, shared with the parent / an
-    ///   ancestor snapshot).
-    /// * C's own snapshot watermarks (reused from `snapshot_wms`) pin pages C
-    ///   captured.
-    /// * the descendant branch points pin born>B_C pages a surviving descendant
-    ///   clone still references. We use the CONSERVATIVE superset "all other
-    ///   clone-lineage volumes that branched after B_C" rather than
-    ///   `parent_vol_ord == Some(C)`, because a PROMOTED ex-descendant has its
-    ///   `parent_vol_ord` cleared and can no longer be identified as C's
-    ///   descendant — yet it still shares C's pages (promotion bumps only global
-    ///   PBA rc, never restructures the page tree). Missing it is the descendant-share
-    ///   premature-free case. Every true descendant `V` has
-    ///   `branched_at_lsn(V) = (a snapshot in C's lineage).created_lsn > B_C`, and
-    ///   `branched_at_lsn(V) >= birth(P)` for every C-page P that V shares, so the
-    ///   set is a complete superset; including unrelated clones only over-pins
-    ///   (benign). Scanned from the in-memory `self.volumes` (carries
-    ///   `branched_at_lsn` + the sticky CLONE_LINEAGE flag) so no `manifest_state`
-    ///   lock is taken inside the fold.
+    /// Up to which births `vol`'s L2P pages can be in another tree, besides
+    /// those its own snapshots hold; see [`clone_cow_pinners_from`].
     pub(crate) fn clone_cow_pinners(&self, vol: VolumeOrdinal) -> Vec<Lsn> {
-        // Compute the clone's own snapshot watermarks FIRST (takes
-        // `snap_info_cache`), then take `volumes.read()` for `B_C` + descendant
-        // branch points — the two locks are never held simultaneously.
+        // One lock after the other, never both.
         let own_snap_wms = self.snapshot_wms(vol);
         let volumes = self.volumes.read();
-        clone_cow_pinners_from(&volumes, vol, own_snap_wms)
+        clone_cow_pinners_from(&volumes, vol, own_snap_wms, self.rc_authoritative_reclaim)
     }
 
     /// Recompute the cache entry for `vol` from `manifest.snapshots`. The
@@ -830,62 +802,53 @@ impl Db {
     }
 }
 
-/// Build the clone COW-kill clone COW-kill pinner-LSN set from a borrowed volume map plus
-/// the clone's own snapshot watermarks (`own_snap_wms`). Free helper so both
-/// [`Db::clone_cow_pinners`] (locks `self.volumes`) and `apply_op_bare` (already
-/// holds a `&HashMap`) share one definition without a double `volumes.read()`.
-/// Returns empty for a non-clone — its COW-kill never reads this set. See
-/// [`Db::clone_cow_pinners`] for the completeness argument. `own_snap_wms` is
-/// consumed and extended (no extra allocation).
+/// The LSNs that make the copy-on-write of `vol` keep an L2P page: one born at
+/// or before such an LSN, and overwritten after it, may be in another tree.
+///
+/// * For a clone, where it branched off: what is older it inherited.
+/// * For a clone, `own_snap_wms`, the watermarks of its own snapshots. (The tree
+///   has those of a volume that is no clone already.)
+/// * Where the volume's descendants branched off, unless its own snapshots hold
+///   what they share anyway. With authoritative refcounts they do: a clone keeps
+///   its source snapshot, and that snapshot its volume, for as long as it exists.
+///   Without, a promoted clone survives both and forgets where it came from, so
+///   every clone there is counts.
+///
+/// One LSN too few and a page is reused under another tree. One too many and the
+/// page is lost: the volume keeps it for a tree that does not have it, and that
+/// nobody will ever free (`reclaim_orphans_on_open` finds such pages).
 pub(in crate::db) fn clone_cow_pinners_from(
     volumes: &HashMap<VolumeOrdinal, Arc<Volume>>,
     vol: VolumeOrdinal,
-    mut own_snap_wms: Vec<Lsn>,
+    own_snap_wms: Vec<Lsn>,
+    rc_authoritative: bool,
 ) -> Vec<Lsn> {
     use std::sync::atomic::Ordering;
+
+    use crate::manifest::{VOLUME_FLAG_CLONE_LINEAGE, VOLUME_FLAG_CLONE_SOURCE};
     let Some(target) = volumes.get(&vol) else {
         return Vec::new();
     };
-    if target.flags.load(Ordering::Relaxed) & crate::manifest::VOLUME_FLAG_CLONE_LINEAGE != 0 {
-        // CLONE arm (clone COW-kill): `{B_C} ∪ own-snap watermarks ∪ {descendant branch
-        // points > B_C}`.
-        let b_c = target.branched_at_lsn;
-        own_snap_wms.push(b_c);
-        for (&other_ord, other) in volumes.iter() {
-            if other_ord != vol
-                && other.flags.load(Ordering::Relaxed) & crate::manifest::VOLUME_FLAG_CLONE_LINEAGE
-                    != 0
-                && other.branched_at_lsn > b_c
-            {
-                own_snap_wms.push(other.branched_at_lsn);
-            }
-        }
-        return own_snap_wms;
-    }
-    // BFG (clone-SOURCE arm — replaces the deleted page-rc `rc > 1`
-    // floor for `repro_drop_free`): a NON-clone volume can still share L2P pages
-    // with a clone of one of its (possibly already-dropped) snapshots — onyx
-    // allows dropping a snapshot that has live clones, and promotion is lite
-    // (clears `parent_vol_ord`, never COW-divides the page tree), so after the
-    // linking snapshot is gone nothing else pins those shared pages. Without a
-    // pin the non-clone COW-kill would recycle a page a clone still reads =
-    // premature free. Pin conservatively on EVERY clone's branch point: a clone
-    // born at `B` shares all origin pages born `<= B`, and a precise lineage walk
-    // can't see a promoted ex-clone (sticky flag, cleared `parent_vol_ord`), so —
-    // exactly as the CLONE arm's descendant term — take the all-clone superset.
-    // The resulting over-COW is benign. A volume that was never cloned takes
-    // none of it: its page dead list then holds exactly what its own snapshots
-    // pin, which `drop_snapshot` relies on.
-    if target.flags.load(Ordering::Relaxed) & crate::manifest::VOLUME_FLAG_CLONE_SOURCE == 0 {
+    let flags = target.flags.load(Ordering::Relaxed);
+    let (mut pinners, branched_at) = if flags & VOLUME_FLAG_CLONE_LINEAGE != 0 {
+        let mut pinners = own_snap_wms;
+        pinners.push(target.branched_at_lsn);
+        (pinners, Some(target.branched_at_lsn))
+    } else if flags & VOLUME_FLAG_CLONE_SOURCE != 0 {
+        (Vec::new(), None)
+    } else {
+        // Never cloned: its page dead list holds exactly what its snapshots pin,
+        // which `drop_snapshot` relies on.
         return Vec::new();
-    }
-    let mut clone_branches = Vec::new();
-    for other in volumes.values() {
-        if other.flags.load(Ordering::Relaxed) & crate::manifest::VOLUME_FLAG_CLONE_LINEAGE != 0 {
-            clone_branches.push(other.branched_at_lsn);
-        }
-    }
-    clone_branches
+    };
+    let descendants = volumes.values().filter(|other| {
+        other.ord != vol
+            && other.flags.load(Ordering::Relaxed) & VOLUME_FLAG_CLONE_LINEAGE != 0
+            && branched_at.is_none_or(|lsn| other.branched_at_lsn > lsn)
+            && !(rc_authoritative && other.source_snapshot().is_some())
+    });
+    pinners.extend(descendants.map(|other| other.branched_at_lsn));
+    pinners
 }
 
 /// Result of [`Db::drop_volume`].

@@ -101,19 +101,11 @@ pub struct PagedL2p {
     /// the page-deadlist drain classification (`drain_page_deaths_into`), NOT the
     /// clone COW-kill (that reads `clone_cow_pinners`). Defaults to empty.
     snapshot_wms: Vec<Lsn>,
-    /// BFG: the page-rc-INDEPENDENT pinner-LSN set for
-    /// the CLONE COW-kill, SORTED ascending. Only meaningful when
-    /// `clone_birth_lsn.is_some()`. The set is `{B_C} ∪ {capture_watermark(S) : S
-    /// a live snapshot of C} ∪ {branched_at_lsn(V) : V another clone-lineage
-    /// volume, branched_at_lsn(V) > B_C}` (built by `Db::clone_cow_pinners`). A
-    /// clone page P dying at `D` is snapshot-pinned iff some pinner `p` has
-    /// `birth_lsn(P) <= p < D` — i.e. `birth_lsn(P) <= youngest_clone_pinner_below(D)`.
-    /// Kept SEPARATE from `snapshot_wms` so widening it for the COW-kill does not
-    /// perturb the deadlist drain (which must stay C-own-snapshots). Set per-op by
-    /// the apply / fold layer alongside `set_snapshot_wms`; empty on replay
-    /// (durable pages are `checkpoint_protected`, so the term must not fire) and
-    /// for non-clones. The `effective_rc > 1` page-rc floor is kept ALONGSIDE this
-    /// term until page-rc removal (inverted shadow), so the term can only ADD preservation.
+    /// Births up to which, besides `snapshot_wms`, another tree may hold a page
+    /// (`Db::clone_cow_pinners`), SORTED ascending: a page P dying at `D` is kept
+    /// iff some pinner `p` has `birth_lsn(P) <= p < D`. Separate from
+    /// `snapshot_wms`, which also decides what goes on a clone's page dead list.
+    /// Set per-op by the apply / fold layer alongside `set_snapshot_wms`.
     clone_cow_pinners: Vec<Lsn>,
 }
 
@@ -131,8 +123,9 @@ impl Checkpoint {
         self.retired_pages.iter().copied()
     }
 
-    pub(crate) fn write_dirty_pages(&self) -> Result<FlushedSnapshot> {
-        let flushed = self.dirty.write()?;
+    /// The dirty pages, sealed. `epoch`: see [`PageStore::seal_epoch`].
+    pub(crate) fn write_dirty_pages(&self, epoch: u64) -> Result<FlushedSnapshot> {
+        let flushed = self.dirty.write(epoch)?;
         Ok(flushed)
     }
 
@@ -407,20 +400,8 @@ impl PagedL2p {
         //     pinner-LSN operand, `birth <= youngest_clone_pinner_below(lsn)`.
         //     The pinner set
         //     (`clone_cow_pinners`, fed by `Db::clone_cow_pinners`) is
-        //     `{B_C} ∪ {C's live snapshot capture_watermarks} ∪ {descendant
-        //     branch points}` — the page-rc-independent completion of "P is
-        //     shared with a survivor". The `{B_C}` term pins origin pages
-        //     (`birth <= B_C`, shared with the parent); the descendant branch
-        //     points pin born>B_C pages a survivor clone (incl. a PROMOTED
-        //     ex-clone whose `parent_vol_ord` is cleared) still references after
-        //     C's own snapshot is dropped — the descendant-share premature-free case a pure-birth
-        //     `max(B_C, youngest_snap(C))` operand misses (`clone_birth_shadow`).
-        //     page-rc removal dropped the legacy `effective_rc > 1` floor (page-rc deleted):
-        //     the pinner-set term is now the sole, authoritative clone operand.
-        //     Benign origin-fallthrough over-COW: an origin page that
-        //     became C-exclusive (`birth <= B_C`, rc==1) is preserved rather than
-        //     recycled — correctness-safe, reclaimed by orphan-reclaim; the
-        //     shadow does NOT flag this direction. NO drain perturbation: the
+        //     `{B_C} ∪ {C's live snapshot capture_watermarks}`, plus the branch
+        //     points of clones that outlived the snapshot they came from. The
         //     deadlist classification keeps reading `snapshot_wms` (C's own
         //     snapshots), not this wider set.
         //   * NON-CLONE: birth-authoritative. A page COW'd (dying) at `lsn` is
@@ -479,11 +460,10 @@ impl PagedL2p {
             // > 1` floor; the pin is `birth <= max(youngest_snap_below(lsn),
             // youngest_clone_pinner_below(lsn)) && !private`. The clone term is
             // the page-rc removal replacement for the rc floor's clone-SOURCE coverage: a
-            // non-clone volume that shares L2P pages with a clone (of a possibly
-            // already-dropped snapshot) is fed every clone's branch point in
+            // non-clone volume that shares L2P pages with a clone of an
+            // already-dropped snapshot is fed that clone's branch point in
             // `clone_cow_pinners` (see `clone_cow_pinners_from`), so an origin
-            // page born at/before a clone's branch is preserved, not recycled
-            // under it (repro_drop_free). Empty when no clones exist.
+            // page born at/before the branch is preserved, not recycled under it.
             None => {
                 let pin = self
                     .youngest_snap_below(lsn)
@@ -628,13 +608,7 @@ impl PagedL2p {
         }
     }
 
-    /// BFG: set this clone shard's COW-kill pinner-LSN
-    /// set (`{B_C} ∪ own-snap watermarks ∪ descendant branch points`, built by
-    /// [`Db::clone_cow_pinners`]). Stored SORTED ascending for
-    /// [`youngest_clone_pinner_below`](Self::youngest_clone_pinner_below). Fed
-    /// per-op alongside [`set_snapshot_wms`](Self::set_snapshot_wms); empty for
-    /// non-clones and on replay. SEPARATE from `snapshot_wms` so the deadlist
-    /// drain (`drain_page_deaths_into`, C-own-snapshots) is untouched.
+    /// Set what [`Self::youngest_clone_pinner_below`] looks at; in any order.
     pub(crate) fn set_clone_cow_pinners(&mut self, mut pinners: Vec<Lsn>) {
         pinners.sort_unstable();
         self.clone_cow_pinners = pinners;

@@ -243,8 +243,13 @@ impl Db {
         // the very overwrites we must roll back are invisible and the restore
         // silently no-ops. The caller's quiescence guarantee means no new writes
         // form between the sync and the diff.
+        //
+        // That is all this volume needs. Not `force_compact_l2p_buffers`: it empties
+        // the buffers of all volumes and is for callers that keep commits away. The
+        // others are being written here, and what they commit would find an older
+        // mapping under the one it takes out: a read returns that, and the counts are
+        // wrong from then on.
         self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
-        self.force_compact_l2p_buffers()?;
 
         let mut lbas_remapped: u64 = 0;
         let mut lbas_deleted: u64 = 0;
@@ -656,7 +661,13 @@ pub(in crate::db) fn seal_page_dead_list_accumulator(
     let sealed = (|| -> Result<PageId> {
         let page_count = crate::deadlist::segment_pages_for(records.len());
         let start = page_store.allocate_run(page_count)?;
-        let pages = crate::deadlist::build_segment_pages(start, &records, old_tail, cut);
+        let pages = crate::deadlist::build_segment_pages(
+            start,
+            &records,
+            old_tail,
+            cut,
+            page_store.seal_epoch(),
+        );
         let sealed_pages: Vec<(PageId, Arc<crate::page::Page>)> =
             pages.into_iter().map(|(p, pg)| (p, Arc::new(pg))).collect();
         page_store.write_sealed_page_runs(sealed_pages)?;
@@ -711,7 +722,13 @@ pub(in crate::db) fn seal_page_live_list(
     let sealed = (|| -> Result<PageId> {
         let page_count = crate::livelist::segment_pages_for(records.len());
         let start = page_store.allocate_run(page_count)?;
-        let pages = crate::livelist::build_segment_pages(start, &records, old_tail, cut);
+        let pages = crate::livelist::build_segment_pages(
+            start,
+            &records,
+            old_tail,
+            cut,
+            page_store.seal_epoch(),
+        );
         let sealed_pages: Vec<(PageId, Arc<crate::page::Page>)> =
             pages.into_iter().map(|(p, pg)| (p, Arc::new(pg))).collect();
         page_store.write_sealed_page_runs(sealed_pages)?;

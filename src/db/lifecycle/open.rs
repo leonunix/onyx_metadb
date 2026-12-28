@@ -206,6 +206,9 @@ impl Db {
             promoted_log_tail_pid: crate::types::NULL_PAGE,
         }];
         manifest.next_volume_ord = BOOTSTRAP_VOLUME_ORD + 1;
+        // The new trees keep some pages in reserve, which nobody knows of after a restart.
+        let reserves = l2p_shards.iter().map(|shard| shard.tree.read().unused_allocation_ids());
+        manifest_store.stage_free_after_restart(reserves.flatten().collect());
         manifest_store.commit(&mut manifest)?;
 
         let lsn_alloc = LsnAllocator::new(manifest.checkpoint_lsn + 1);
@@ -518,6 +521,7 @@ impl Db {
                 PageStore::open_on_device(page_device.clone())?
             }
         });
+        page_store.accept_loss(cfg.accept_metadata_loss);
         let page_cache = Arc::new(PageCache::new_with_pin_budget(
             page_store.clone(),
             cfg.page_cache_bytes,
@@ -605,7 +609,9 @@ impl Db {
                     entry.dead_list_tail_pid,
                     entry.parent_vol_ord,
                     entry.branched_at_lsn,
-                    entry.source_snapshot,
+                    // One dropped while refcounts were not authoritative holds
+                    // nothing for the clone (`clone_cow_pinners_from`).
+                    entry.source_snapshot.filter(|&id| manifest.find_snapshot(id).is_some()),
                     entry.promotion_cursor,
                     entry.page_dead_list_head_pid,
                     entry.page_dead_list_tail_pid,
@@ -880,6 +886,23 @@ impl Db {
         if should_replay {
             let from_seq = manifest.lifecycle_replay_seq;
             let ring_head = manifest.journal_ring_head;
+            if let MetaBacking::Device { journal_device, .. } = &backing {
+                let found = RingJournal::recover(journal_device, ring_head, from_seq)?;
+                page_store.note_journal(found.repaired, &[]);
+                if let Some(seq) = found.lost {
+                    let lost = format!(
+                        "record {seq} of the lifecycle journal is damaged in all copies, and \
+                         there are more behind it"
+                    );
+                    if page_store.refuses_loss() {
+                        return Err(MetaDbError::Corruption(format!(
+                            "{lost}. Config::accept_metadata_loss opens without them"
+                        )));
+                    }
+                    tracing::error!("metadb: {lost}. Opening without them");
+                    RingJournal::erase_behind(journal_device, ring_head, from_seq)?;
+                }
+            }
             let outcome = replay_lifecycle_journal_into(
                 &backing,
                 &cfg.path,

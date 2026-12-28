@@ -108,6 +108,12 @@ let lsn = db.cleanup_dedup_for_dead_pbas(&dead_pbas)?;
 let audit  = db.audit_refcounts(16)?;                  // under / over / samples
 let repair = db.repair_refcounts(/* dry_run */ false, 16)?;
 
+// Devices with several copies of everything (`PageBlockIo::settle_copies`): a damaged page is read
+// from another copy and repaired. What no read notices, a scrub does; next: where to go on.
+let check    = db.check_pages(/* from */ 0, /* pages */ 4096)?;   // repaired / bad / next
+let repaired = db.meta_pages_repaired();               // since the start
+let bad      = db.meta_pages_bad();                    // without a good copy
+
 // Diagnostics
 let cache   = db.cache_stats();
 let metrics = db.metrics_snapshot();

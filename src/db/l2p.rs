@@ -169,17 +169,17 @@ pub(super) fn l2p_buffer_overlay(
 }
 
 /// Page ids a walk has been to, one bit each.
-struct SeenPages(Vec<AtomicU64>);
+pub(super) struct SeenPages(Vec<AtomicU64>);
 
 impl SeenPages {
-    fn new(high_water: PageId) -> Self {
+    pub(super) fn new(high_water: PageId) -> Self {
         let words = (high_water / 64 + 1) as usize;
         Self((0..words).map(|_| AtomicU64::new(0)).collect())
     }
 
     /// `true` the first time. A page allocated after the walk began has no bit
     /// and always counts as new.
-    fn insert(&self, pid: PageId) -> bool {
+    pub(super) fn insert(&self, pid: PageId) -> bool {
         let bit = 1 << (pid % 64);
         self.0
             .get((pid / 64) as usize)

@@ -45,11 +45,11 @@ impl DirtySnapshot {
         self.pages.is_empty()
     }
 
-    pub(crate) fn seal(&self) -> Result<FlushedSnapshot> {
+    pub(crate) fn seal(&self, epoch: u64) -> Result<FlushedSnapshot> {
         let mut flushed = Vec::with_capacity(self.pages.len());
         for page in &self.pages {
             let mut sealed = (*page.original).clone();
-            sealed.seal();
+            sealed.seal_at(page.pid, epoch);
             flushed.push(FlushedSnapshotPage {
                 pid: page.pid,
                 original: page.original.clone(),
@@ -545,7 +545,7 @@ impl PageBuf {
                 unreachable!("dirty list mismatched pages content");
             };
             let page = Arc::make_mut(arc);
-            page.seal();
+            page.seal_at(*pid, self.page_store.seal_epoch());
             flushed.push((*pid, arc.clone()));
         }
         self.page_store.write_sealed_page_runs(flushed.clone())?;
@@ -703,11 +703,11 @@ impl Drop for PageBuf {
 }
 
 impl DirtySnapshot {
-    pub(crate) fn write(&self) -> Result<FlushedSnapshot> {
+    pub(crate) fn write(&self, epoch: u64) -> Result<FlushedSnapshot> {
         if self.pages.is_empty() {
             return Ok(FlushedSnapshot { pages: Vec::new() });
         }
-        let flushed = self.seal()?;
+        let flushed = self.seal(epoch)?;
         Ok(flushed)
     }
 }

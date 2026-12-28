@@ -181,6 +181,31 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   （`(capacity − high_water + free − capacity/32) / 2`，按 `condense_page_estimate` 计价），超出的 shard 改
   append segment，计数 `flush_rc_condense_deferred_headroom`。
 
+### 多副本设备（`src/copies.rs`、`src/page_store/copies.rs`，2026-12-28 起）
+
+- 设备是镜像时，一份坏了读到哪份不一定。**凡是有校验的读都不能只看一份就下结论**：页走 `PageStore::read_page(s)`（自动换另一份并
+  改好），恢复 / 审计工具走 `read_page_of_any_copy`，不要直接用 `read_page_unchecked` 判断"坏了 / 空的 / 没写过"。
+- **写页一律 `Page::seal_at(pid, page_store.seal_epoch())`，pid 定了才能封**：`flags` 里存"属于哪个位置"和"第几个 manifest
+  之前写的"。前者认出写错地方的页（251 个里漏 1 个），后者在两份都完整但不同时选出新的。`generation` 不能用来比新旧：
+  L2P 页是 0，有的可以重复。debug 编译会检查位置。
+- 换过来的那份要 sync 才算数（`check_pages` 会做），不然崩溃后坏的回来，再坏另一份就都没了。
+- 打开时最新的 manifest 或日志中间的记录**所有副本都坏**：拒绝打开，不退回旧的（旧 manifest 指的页可能已经给了别人）。
+  `Config::accept_metadata_loss` 才会退。只有一份的设备（文件）分不清坏和没写完，还是照旧退回。
+- 断电时如果盘把 manifest 那 4 KiB 只写了一半、而且两份都这样，也会拒绝打开（分不清是没写完还是写完又坏了）；这时用
+  `accept_metadata_loss` 退回去是安全的。现在的盘写缓存不怕断电，不太可能发生。
+- 日志环绕过一圈、已经空了的时候，头后面全是上一圈的旧记录；旧记录中间断了也一样是空的（`RingJournal::open` 按 `durable_seq` 判断）。
+  头上那块两份拷贝都完整但序号不同时，取**能往下接得最远**的那个（`first_record`）：序号大的可能是盘写串了位置的，取它会悄悄丢掉后面的记录。
+- 日志记录的 crc 只管内容；序号由跟在内容后面的 `header_check` 管（旧记录那里是 0）。
+- 平时没人读的页由 `Db::check_meta_pages`（onyx 的巡检调它）一轮轮读：两份都看，坏的那份改好。`is_page_in_use` 判断一页是不是还有人用，
+  空闲页里的旧内容不算坏。
+- 改这里跑 `db::tests::copies`（`CRASH_SEED=n CRASH_SEEDS=30`，几十个进程并行）和 `lifecycle_log::ring::tests::two_copies`。
+
+### 离线审计（`src/verify.rs`、`src/verify/walk.rs`）
+
+- 三遍扫描（L2P 树、dedup 页、剩下的页）各用 64 个线程，按批读；free list 里已经有的页不再读。大池子从几小时降到几分钟。
+- `orphans` = 没人引用、free list 里也没有的页。不影响数据，但永远收不回来；正常应该是 0。
+- `Db::audit_refcounts` 认识 snapshot 和 clone：按"snapshot 范围"里那条计数规则对账。
+
 ### Snapshot 范围
 
 - **只有 L2P 支持 snapshot**。Refcount 是累计量、dedup 是 global，都不做 point-in-time。
@@ -191,6 +216,11 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   **比较两条映射一律用 `L2pValue::is_same_mapping`，不能用 `==`**：leaf 里 seq 相差超过 2^32 时旧的会被抬高
   （9 万写/秒约 13 小时就到），卷和 snapshot 里的同一条映射 seq 就不一样了，用 `==` 会把还在用的块放掉（2026-12-27 修）。
   源 snapshot 按 id 认（`VolumeEntry::source_snapshot`），不能用 `created_lsn`：中间没有 commit 的两个 snapshot 这个值相同。
+  **谁还拿着旧页，也按这条算**（`clone_cow_pinners_from`，2026-12-28 修）：源 snapshot 还在的 clone 不算，那个
+  snapshot 自己就拿着它们共享的页；只有源 snapshot 已经不在的 clone 才算。以前系统里每个 clone 都算，两个互不相干的卷都有 clone
+  时，被覆盖的旧页没人放也没人记，永远丢掉（只丢空间，不丢数据）。`verify.rs::clone_birth_shadow_findings` 用同一条规则，两处要一起改。
+  一页被几棵树共用时只读一次，但每棵树要的层级都要核对（被提前释放又另作他用的页，只对其中一棵是对的）。
+  丢页的测试是 `snapshot_refcounts.rs` 里 `a_crash_loses_no_pages*`、`unrelated_clones_keep_no_pages`。
   因此覆盖 / 删除时必须先问 `any_snap_pins`（自己的 snapshot + clone 的源 snapshot，`SnapInfo::of_volume`）；
   有 pin 的卷整批走 serial apply（`batch_requires_serial_apply`），lane 路径不做这个判断。
 - **`drop_snapshot` 先还 rc 再删页**（`src/db/snapshot_release.rs`）：按 `CHUNK_LBAS` 分段，每段一条只带范围的
@@ -205,6 +235,22 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 - 一棵树要死时该释放哪些页，由 `src/db/exclusive.rs` 按位置对比 index 页得出（不读 leaf、不碰
   无关卷）；依赖"页在树里从不换位置"。能跨卷共享页的只有带 `VOLUME_FLAG_CLONE_LINEAGE` /
   `VOLUME_FLAG_CLONE_SOURCE` 的卷。
+
+### 正常运行时不能用 `force_compact_l2p_buffers`
+
+- 它清空**所有卷**的写缓冲，而且先清空、后更新读视图，只给不会有提交进来的场合用（打开时重放之后、没有后台线程的模式）。
+  恢复快照以前也调它（2026-12-28 去掉）：别的卷正在写的话，会短暂读到旧映射，提交时也拿旧映射当"上一个"，引用计数从此就错了，
+  还在用的块会被当成没人用。测试是 `a_restore_leaves_the_other_volumes_alone`。
+- 要让一个卷的内容都进树，`flush_with_gate(Forced)` 就够了。
+
+### epoch 槽位（`src/epoch.rs`）
+
+- 每个进过 epoch 的线程占一个槽位，**线程结束时还回来**（2026-12-28 起），不够就加一批（1024 个一批）。以前不还，总数 1024：每个卷的块设备有
+  64 个以上的线程，建删十几个卷之后提交线程就 panic，只能重启。
+
+### 建库时没用上的预留页
+
+- `create_core` 给新树预留的页，用不完的要在第一次提交之前登记成空闲（`stage_free_after_restart`），不然每个 pool 一建好就丢约 500 页。
 
 ## Soak 门控（持续生效，不只是 Phase 8a）
 

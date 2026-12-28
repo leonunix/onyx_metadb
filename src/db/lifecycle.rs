@@ -1390,6 +1390,46 @@ impl Db {
         self.page_store.grow_device_capacity(new_pages)
     }
 
+    /// Compare the copies that the device keeps of everything the newest manifest
+    /// uses, from page `from` on, and overwrite what is damaged or was never
+    /// written with the good one. Looks at about `budget` pages; go on with
+    /// [`PageCheck::next`](crate::page_store::PageCheck::next). From 0 on it starts
+    /// with the manifest slots and the live records of the lifecycle journal.
+    ///
+    /// Everything else can go on meanwhile; nothing goes through the caches. With
+    /// one copy only it finds what is damaged and repairs nothing. An error means that
+    /// the device does not work, not that something on it is damaged.
+    pub fn check_pages(&self, from: PageId, budget: usize) -> Result<crate::page_store::PageCheck> {
+        let mut journal = (0, Vec::new());
+        if from == 0
+            && let Some(writer) = &self.lifecycle_journal
+        {
+            journal = writer.lock().check()?;
+            self.page_store.note_journal(journal.0, &journal.1);
+        }
+        let mut check = self.page_store.check_pages(from, budget)?;
+        check.repaired += journal.0;
+        check.bad_journal_records = journal.1;
+        Ok(check)
+    }
+
+    /// Whether [`Self::check_pages`] looks at this page: the newest manifest uses it.
+    pub fn is_page_in_use(&self, page_id: PageId) -> bool {
+        self.page_store.is_published(page_id)
+    }
+
+    /// Pages and lifecycle journal records of which one copy was damaged, or older
+    /// than the other, and was overwritten with the good one, since the start. Both
+    /// by [`Self::check_pages`] and when something was read.
+    pub fn meta_pages_repaired(&self) -> u64 {
+        self.page_store.pages_repaired()
+    }
+
+    /// Pages and lifecycle journal records known to have no good copy.
+    pub fn meta_pages_bad(&self) -> usize {
+        self.page_store.pages_bad()
+    }
+
     /// Fixed page capacity of a device-backed store (`None` for a growable
     /// file): with [`Self::high_water`] and [`Self::free_list_len`], the free
     /// headroom a copy-on-write checkpoint can still allocate from.

@@ -24,6 +24,7 @@ impl PageStore {
             deferred_free: Mutex::new(BTreeMap::new()),
             parked: Mutex::default(),
             publish_io_barrier: RwLock::new(()),
+            copies: Default::default(),
             metrics: OnceLock::new(),
         }
     }
@@ -283,8 +284,34 @@ pub(super) fn scan_free_list(
                 free_list.push(page_id);
             }
         }
+        if device.copies() > 1 {
+            high_water = high_water.max(keep_used_in_a_copy(device, &mut free_list, chunk_start)?);
+        }
         chunk_start = chunk_end;
     }
     free_list.retain(|pid| *pid < high_water);
     Ok((high_water, free_list))
+}
+
+/// Of the pages in `free_list` from `from` on, drop those that are in use according
+/// to another copy than the one that was read. Returns the end of the last of them.
+fn keep_used_in_a_copy(
+    device: &dyn PageDevice,
+    free_list: &mut Vec<PageId>,
+    from: PageId,
+) -> Result<PageId> {
+    let candidates = free_list.split_off(free_list.partition_point(|&pid| pid < from));
+    let mut end = 0;
+    let at_once = (crate::copies::MAX_SETTLE_BYTES / PAGE_SIZE) as PageId;
+    for pages in candidates.chunk_by(|&a, &b| (a - from) / at_once == (b - from) / at_once) {
+        let (first, last) = (pages[0], pages[pages.len() - 1]);
+        let free = copies::free_in_all_copies(device, first, (last + 1 - first) as usize)?;
+        for &page_id in pages {
+            match &free {
+                Some(free) if !free[(page_id - first) as usize] => end = page_id + 1,
+                _ => free_list.push(page_id),
+            }
+        }
+    }
+    Ok(end)
 }

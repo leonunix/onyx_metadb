@@ -139,9 +139,8 @@ pub(crate) fn measure_shadow_run_with_context(
 
 /// Encode a sorted frozen slot into sealed [`PageType::RefcountDeltaRun`] pages
 /// for the DURABLE persist path (v27). The caller assigns a [`PageId`] to each
-/// returned page and writes them via `write_sealed_page_runs_for_class`; the
-/// page CRC is pid-independent (`Page::verify(pid)` uses the pid only for error
-/// reporting), so sealing before allocation is sound. Returns the run stats
+/// returned page, seals it again for that place ([`Page::seal_at`]) and writes
+/// them via `write_sealed_page_runs_for_class`. Returns the run stats
 /// (records / pages / payload_bytes; timing fields stay zero) beside the pages.
 pub(crate) fn encode_run_pages(
     context: DeltaRunContext,

@@ -16,7 +16,7 @@
 //!   5     1     version = 1
 //!   6     2     key_count (interpretation per page_type)
 //!   8     4     crc32c (zeroed during computation)
-//!  12     4     flags (reserved)
+//!  12     4     flags: where and when it was sealed, see [`Page::seal_at`]
 //!  16     8     generation (LSN at which the page was written)
 //!  24     4     refcount (number of parents pointing to this page)
 //!  28     4     reserved
@@ -28,7 +28,14 @@
 //! zeroed during the hash. This way we can verify the header plus every
 //! byte of payload with one pass and one field; we don't have to remember
 //! "which bytes are covered" per page type.
+//!
+//! The CRC says that a page is whole, not that it is the one that belongs
+//! there: a write that never arrived leaves the last page, one that went astray
+//! brings another, and both are whole. Nor does `generation` say which of two
+//! pages is newer: L2P pages have none, and what is an LSN in one type is a
+//! sequence number in another. That is what the seal in `flags` is for.
 
+use std::cmp::Ordering;
 use std::mem::ManuallyDrop;
 
 use crate::config::PAGE_SIZE;
@@ -72,6 +79,127 @@ pub(crate) const OFF_GENERATION: usize = 16;
 // serving the WAL/COW idempotency guards.
 pub(crate) const OFF_BIRTH: usize = 24;
 pub(crate) const OFF_TYPE_HEADER: usize = 32;
+
+/// The seal in `flags`: one byte for the page id, 0 if the page has no seal, and
+/// 24 bits of the number of the manifest that was to be published next.
+const SEAL_EPOCH: u32 = 0x00FF_FFFF;
+/// A prime, so that ids a little or a power of two apart differ in it.
+const SEAL_PLACES: u64 = 251;
+
+pub(crate) fn is_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&byte| byte == 0)
+}
+
+fn seal_of(page_id: PageId, epoch: u64) -> u32 {
+    (1 + (page_id % SEAL_PLACES) as u32) << 24 | (epoch as u32 & SEAL_EPOCH)
+}
+
+/// What there is to know about the seals of a database, see [`Page::seal_at`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Seals {
+    /// Number of the manifest that is published next.
+    pub(crate) epoch: u64,
+    /// Since which one every page is written with a seal of its own. A version of
+    /// this code without seals copies them along with the page when it rewrites one.
+    pub(crate) since: u64,
+}
+
+/// What the seal says about the place that a page was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    /// It belongs elsewhere: a write went astray.
+    Wrong,
+    Unknown,
+    Right,
+}
+
+impl Seals {
+    /// How many manifests ago the page was sealed. A page of another database that
+    /// was here before may come from the future: that is as long ago as can be.
+    fn age(self, page: &[u8]) -> u32 {
+        (self.epoch as u32).wrapping_sub(u32_le(page, OFF_FLAGS)) & SEAL_EPOCH
+    }
+
+    fn place(self, page: &[u8], page_id: PageId) -> Place {
+        let place = u32_le(page, OFF_FLAGS) >> 24;
+        if place == seal_of(page_id, 0) >> 24 {
+            Place::Right
+        } else if place != 0 && u64::from(self.age(page)) <= self.epoch.saturating_sub(self.since) {
+            Place::Wrong
+        } else {
+            Place::Unknown
+        }
+    }
+
+    /// [`Page::verify`], and that it belongs there.
+    pub(crate) fn verify(self, page: &[u8], page_id: PageId) -> Result<()> {
+        verify(page, page_id)?;
+        self.verify_place(page, page_id)
+    }
+
+    /// The part of [`Self::verify`] that does not look at the content.
+    pub(crate) fn verify_place(self, page: &[u8], page_id: PageId) -> Result<()> {
+        if self.place(page, page_id) == Place::Wrong {
+            return Err(MetaDbError::Corruption(format!(
+                "page {page_id} holds a page that was written for another place"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Which of `copies`, all read from the place of `page_id`, is the page that
+    /// was written there last: its index, and whether that is certain. `None`: none
+    /// of them is whole and belongs there.
+    pub(crate) fn newest_copy(self, page_id: PageId, copies: &[&[u8]]) -> Option<(usize, bool)> {
+        let mut newest: Option<(usize, bool)> = None;
+        for (i, copy) in copies.iter().enumerate() {
+            if self.verify(copy, page_id).is_err() {
+                continue;
+            }
+            let Some((best, sure)) = newest else {
+                newest = Some((i, true));
+                continue;
+            };
+            if copies[best] == *copy {
+                continue;
+            }
+            newest = match self.written_order(page_id, copy, copies[best]) {
+                Ordering::Greater => Some((i, true)),
+                Ordering::Less => Some((best, sure)),
+                Ordering::Equal => Some((best, false)),
+            };
+        }
+        newest
+    }
+
+    /// Whether nothing was written to the place of `page_id` yet, which one copy says
+    /// that is all zeros. Not if there are the remains of a page in another one: then
+    /// that copy never got the page, which is lost.
+    pub(crate) fn is_unwritten(self, page_id: PageId, copies: &[&[u8]]) -> bool {
+        let is_page = |copy: &&[u8]| {
+            u32_le(copy, OFF_MAGIC) == PAGE_MAGIC && self.place(copy, page_id) != Place::Wrong
+        };
+        copies.iter().any(|copy| is_zero(copy)) && !copies.iter().any(is_page)
+    }
+
+    /// Which of two different pages was written to the place of `page_id` later.
+    /// `Equal`: they do not tell, like two from before the same manifest.
+    fn written_order(self, page_id: PageId, a: &[u8], b: &[u8]) -> Ordering {
+        let in_place = |page: &[u8]| {
+            let kind = page[OFF_PAGE_TYPE];
+            kind == PageType::Manifest as u8 || kind == PageType::ManifestCatalog as u8
+        };
+        match (self.place(a, page_id), self.place(b, page_id)) {
+            (Place::Right, Place::Right) => self.age(b).cmp(&self.age(a)),
+            // Without seals only these say when they were written.
+            (Place::Unknown, Place::Unknown) if in_place(a) && in_place(b) => {
+                u64_le(a, OFF_GENERATION).cmp(&u64_le(b, OFF_GENERATION))
+            }
+            // One without a seal is from before there were seals.
+            (a, b) => a.cmp(&b),
+        }
+    }
+}
 
 // Compile-time layout guards. If any of these fail, the page header has
 // been reshuffled and the codec needs a fresh round of review.
@@ -436,12 +564,7 @@ impl Page {
     /// Compute the CRC32C over the page buffer with the CRC field zeroed.
     /// Pure; does not mutate the page.
     pub fn compute_crc(&self) -> u32 {
-        let b = &self.bytes[..];
-        let mut c: u32 = 0;
-        c = crc32c::crc32c_append(c, &b[..OFF_CRC]);
-        c = crc32c::crc32c_append(c, &[0u8; 4]);
-        c = crc32c::crc32c_append(c, &b[OFF_CRC + 4..]);
-        c
+        crc_of(&self.bytes[..])
     }
 
     /// Write the CRC into the header, making the page ready for on-disk
@@ -451,32 +574,75 @@ impl Page {
         put_u32_le(&mut self.bytes[..], OFF_CRC, crc);
     }
 
+    /// [`Self::seal`] for the page that is written at `page_id` before manifest
+    /// number `epoch` is published, see
+    /// [`PageStore::seal_epoch`](crate::page_store::PageStore::seal_epoch).
+    ///
+    /// With this a page tells whether it belongs to the place it was read from, but
+    /// for one in 251 that went astray. And of two pages at one place it tells which
+    /// is the newer one: a page that a manifest names is not overwritten before the
+    /// next manifest is published.
+    pub fn seal_at(&mut self, page_id: PageId, epoch: u64) {
+        self.set_flags(seal_of(page_id, epoch));
+        self.seal();
+    }
+
+    /// Whether this is a manifest, whole, that belongs in `slot`. Whatever writes
+    /// one starts from an empty page, so another place in the seal is wrong for sure.
+    pub(crate) fn is_manifest_of(&self, slot: PageId) -> bool {
+        self.verify(slot).is_ok()
+            && self.bytes[OFF_PAGE_TYPE] == PageType::Manifest as u8
+            && self.seal_place().is_none_or(|place| place == seal_of(slot, 0) >> 24)
+    }
+
+    fn seal_place(&self) -> Option<u32> {
+        Some(self.flags() >> 24).filter(|&place| place != 0)
+    }
+
+    /// Since which manifest all pages have seals, says manifest number `number`.
+    pub(crate) fn sealed_since(&self, number: u64) -> u64 {
+        match self.seal_place() {
+            Some(_) => self.birth_lsn(),
+            None => number + 1,
+        }
+    }
+
     /// Full integrity check: magic, version, then CRC32C. `page_id` is used
     /// only to enrich the error; it is not otherwise consulted.
     pub fn verify(&self, page_id: PageId) -> Result<()> {
-        let b = &self.bytes[..];
-        let magic = u32_le(b, OFF_MAGIC);
-        if magic != PAGE_MAGIC {
-            return Err(MetaDbError::PageMagicMismatch {
-                page_id,
-                found: magic,
-            });
-        }
-        let version = b[OFF_VERSION];
-        if version != PAGE_VERSION {
-            return Err(MetaDbError::PageVersionUnsupported { page_id, version });
-        }
-        let stored = u32_le(b, OFF_CRC);
-        let computed = self.compute_crc();
-        if stored != computed {
-            return Err(MetaDbError::PageChecksumMismatch {
-                page_id,
-                expected: stored,
-                actual: computed,
-            });
-        }
-        Ok(())
+        verify(&self.bytes[..], page_id)
     }
+}
+
+fn crc_of(b: &[u8]) -> u32 {
+    let c = crc32c::crc32c_append(0, &b[..OFF_CRC]);
+    let c = crc32c::crc32c_append(c, &[0u8; 4]);
+    crc32c::crc32c_append(c, &b[OFF_CRC + 4..])
+}
+
+/// [`Page::verify`] for the bytes of a page.
+pub(crate) fn verify(b: &[u8], page_id: PageId) -> Result<()> {
+    let magic = u32_le(b, OFF_MAGIC);
+    if magic != PAGE_MAGIC {
+        return Err(MetaDbError::PageMagicMismatch {
+            page_id,
+            found: magic,
+        });
+    }
+    let version = b[OFF_VERSION];
+    if version != PAGE_VERSION {
+        return Err(MetaDbError::PageVersionUnsupported { page_id, version });
+    }
+    let stored = u32_le(b, OFF_CRC);
+    let computed = crc_of(b);
+    if stored != computed {
+        return Err(MetaDbError::PageChecksumMismatch {
+            page_id,
+            expected: stored,
+            actual: computed,
+        });
+    }
+    Ok(())
 }
 
 // -------- little-endian byte helpers ---------------------------------------

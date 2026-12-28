@@ -1,16 +1,20 @@
 //! Offline consistency verifier plus helpers reused by recovery/open.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::PagedL2p;
 use crate::error::{MetaDbError, Result};
 use crate::manifest::{LoadedManifest, Manifest, ManifestStore, load_snapshot_roots};
 use crate::page::PageType;
 use crate::page_store::PageStore;
-use crate::paged::format::{expect_leaf_at, index_children, page_level};
+use crate::page_set::PageSet;
 use crate::types::{FIRST_DATA_PAGE, Lsn, NULL_PAGE, PageId, Pba};
+
+mod walk;
 
 #[derive(Clone, Debug, Default)]
 pub struct VerifyOptions {
@@ -70,21 +74,6 @@ impl VerifyReport {
     }
 }
 
-#[derive(Default)]
-struct LivePages {
-    refs: BTreeMap<PageId, u32>,
-}
-
-impl LivePages {
-    fn mark(&mut self, pid: PageId) {
-        *self.refs.entry(pid).or_insert(0) += 1;
-    }
-
-    fn contains(&self, pid: PageId) -> bool {
-        self.refs.contains_key(&pid)
-    }
-}
-
 pub fn verify_path(path: impl AsRef<Path>, options: VerifyOptions) -> Result<VerifyReport> {
     let path = path.as_ref();
     let page_store = Arc::new(PageStore::open(path.join("pages.onyx_meta"))?);
@@ -130,7 +119,7 @@ pub fn verify_page_store(
     // What the open store may hand out. After an open that is more than the
     // manifest lists: a replayed drop has freed its pages, for example.
     let (high_water, bitmap) = page_store.snapshot_free_bitmap_and_high_water();
-    let mut free_pages: BTreeSet<PageId> =
+    let mut free_pages: PageSet =
         crate::manifest::catalog::decode_free_list_bitmap(&bitmap, high_water)
             .into_iter()
             .collect();
@@ -142,11 +131,6 @@ pub fn verify_page_store(
         crate::manifest::free_list_reserve_pids_all_slots(page_store)
             .into_iter()
             .collect();
-    // BFG: per-L2P-page refcounting was DELETED, so verify no longer
-    // cross-checks an array rc. The scan just records which pids passed verify
-    // (used below to flag a live page that didn't survive the byte scan).
-    let mut scanned_pids: HashSet<PageId> = HashSet::new();
-    let mut typed_pages: BTreeMap<PageId, PageType> = BTreeMap::new();
     // Device backends persist the free list as a bitmap, and that also lists pages
     // superseded or awaiting reclaim when the manifest was written: free after
     // a restart. Nothing in the pages themselves says so, and one that was never
@@ -164,40 +148,10 @@ pub fn verify_page_store(
                 .push(format!("persisted free-list bitmap unreadable: {err}")),
         }
     }
-    for pid in FIRST_DATA_PAGE..page_store.high_water() {
-        report.scanned_pages += 1;
-        let raw = match page_store.read_page_unchecked(pid) {
-            Ok(page) => page,
-            Err(err) => {
-                report.issues.push(format!("page {pid} unreadable: {err}"));
-                continue;
-            }
-        };
-        if raw.bytes().iter().all(|b| *b == 0) {
-            free_pages.insert(pid);
-            continue;
-        }
-        if let Err(err) = raw.verify(pid) {
-            if !free_pages.contains(&pid) && !free_list_reserve.contains(&pid) {
-                report
-                    .issues
-                    .push(format!("page {pid} failed verify: {err}"));
-            }
-            continue;
-        }
-        match raw.header() {
-            Ok(header) => {
-                if header.page_type == PageType::Free {
-                    free_pages.insert(pid);
-                }
-                typed_pages.insert(pid, header.page_type);
-                scanned_pids.insert(pid);
-            }
-            Err(err) => report
-                .issues
-                .push(format!("page {pid} header decode failed: {err}")),
-        }
-    }
+    let scan = walk::scan_pages(page_store, page_store.high_water(), &free_pages, &free_list_reserve)?;
+    report.scanned_pages = scan.read;
+    report.issues.extend(scan.issues.into_iter().map(|(_, issue)| issue));
+    free_pages.union_with(&scan.free);
     report.free_pages = free_pages.len();
 
     // BFG: per-L2P-page refcounting was DELETED, so there is no
@@ -207,11 +161,11 @@ pub fn verify_page_store(
     // (pages reachable from no live root). The page-rc-INDEPENDENT shadows
     // (`check_birth_shadow`, and `check_exclusive_pages` /
     // `check_clone_livelist` in `db/drop.rs`) are the structural-soundness oracles now.
-    match collect_live_pages(page_store, manifest) {
+    match collect_live_pages(page_store, &manifest.manifest) {
         Ok(live) => {
-            report.live_pages = live.refs.len();
-            for (pid, _expected) in &live.refs {
-                if free_list_reserve.contains(pid) {
+            report.live_pages = live.len();
+            for pid in live.iter() {
+                if free_list_reserve.contains(&pid) {
                     // Reserved bitmap capacity carries no live bytes. It was never
                     // written, or Free-stamped by an older buggy open that
                     // installed it from a stale bitmap; device-open ownership
@@ -222,24 +176,16 @@ pub fn verify_page_store(
                     report
                         .issues
                         .push(format!("page {pid} is both live and on the free list"));
-                }
-                if !scanned_pids.contains(pid) {
+                } else if !scan.good.contains(pid) {
                     report
                         .issues
                         .push(format!("live page {pid} did not pass the page scan"));
-                    continue;
                 }
             }
-
-            for pid in FIRST_DATA_PAGE..page_store.high_water() {
-                if free_pages.contains(&pid) || live.contains(pid) {
-                    continue;
-                }
-                report.orphan_pages.push(pid);
-                if let Some(page_type) = typed_pages.get(&pid) {
-                    report.orphan_page_types.push((pid, *page_type));
-                }
-            }
+            let known = |pid: &PageId| free_pages.contains(*pid) || live.contains(*pid);
+            let all = FIRST_DATA_PAGE..page_store.high_water();
+            report.orphan_pages = all.filter(|pid| !known(pid)).collect();
+            report.orphan_page_types = walk::types_of(page_store, &report.orphan_pages);
         }
         Err(err) => report.issues.push(format!("live-page walk failed: {err}")),
     }
@@ -341,9 +287,9 @@ fn check_clone_livelist(
         // from its current roots whose immutable birth is after the branch.
         let reachable = reachable_l2p_pages(page_store, &volume.l2p_shard_roots)?;
         let mut clone_private: HashSet<(PageId, Lsn)> = HashSet::new();
-        for pid in &reachable {
+        for pid in reachable.iter() {
             let header = match page_store
-                .read_page_unchecked(*pid)
+                .read_page_of_any_copy(pid)
                 .and_then(|p| p.header())
             {
                 Ok(h) => h,
@@ -352,7 +298,7 @@ fn check_clone_livelist(
             if matches!(header.page_type, PageType::PagedLeaf | PageType::PagedIndex)
                 && header.birth_lsn > b
             {
-                clone_private.insert((*pid, header.birth_lsn));
+                clone_private.insert((pid, header.birth_lsn));
             }
         }
 
@@ -424,16 +370,16 @@ fn check_birth_shadow(
 
         let head_set = reachable_l2p_pages(page_store, &volume.l2p_shard_roots)?;
         let snap_set = match youngest {
-            None => HashSet::new(),
+            None => PageSet::default(),
             Some(snap) => {
                 let roots = snapshot_roots(page_store, snap.l2p_roots_page, &snap.l2p_shard_roots)?;
                 reachable_l2p_pages(page_store, &roots)?
             }
         };
 
-        for pid in &head_set {
+        for pid in head_set.iter() {
             let header = match page_store
-                .read_page_unchecked(*pid)
+                .read_page_of_any_copy(pid)
                 .and_then(|p| p.header())
             {
                 Ok(h) => h,
@@ -458,72 +404,53 @@ fn check_birth_shadow(
     Ok(())
 }
 
-/// Clone COW-kill birth-operand SHADOW (BFG —
-/// READ-ONLY characterization, page-rc stays authoritative). `check_birth_shadow`
-/// skips clones because a per-volume birth comparison cannot see cross-volume
-/// DAG sharing; this audit measures exactly that gap for the candidate
-/// post-page-rc clone COW-kill operand.
+/// Would copy-on-write reuse a page of a volume's head that another tree holds?
+/// `check_birth_shadow` cannot tell for volumes related by cloning, as it looks at
+/// one volume only.
 ///
-/// For each clone C (`VOLUME_FLAG_CLONE_LINEAGE`) the clone COW-kill operand is
-/// `COW iff birth(P) <= B_eff`, where `B_eff` is the MAX of the page-rc-independent
-/// pinner-LSN set the runtime `cow_for_write` actually uses (built by
-/// `Db::clone_cow_pinners`):
+/// For each clone and each volume that was cloned: a page also reachable from
+/// another head or any snapshot must have been born no later than the youngest of
+/// the LSNs `clone_cow_pinners_from` and the volume's snapshots give, computed
+/// here from the manifest. The reverse, a page kept though no other tree holds it,
+/// shows as an orphan once it has been overwritten.
 ///
-/// ```text
-/// B_eff = max( branched_at_lsn(C),
-///              max{ snapshot.created_lsn : snapshot of C },
-///              max{ branched_at_lsn(V)   : V another clone-lineage volume,
-///                                          branched_at_lsn(V) > branched_at_lsn(C) } )
-/// ```
-///
-/// The third term — descendant branch points (incl. PROMOTED ex-descendants whose
-/// `parent_vol_ord` is cleared) — is what makes the operand sufficient for the
-/// DAG: it pins a born>B page a surviving descendant still references after C's own
-/// snapshot is dropped (the descendant-share premature-free the pure-birth `max(B, youngest_snap)`
-/// operand misses). The page-rc-INDEPENDENT ground truth "P is pinned" = P
-/// reachable from any OTHER live volume head or any snapshot tree (a pinned page
-/// MUST be COW'd or a clone write clobbers a shared page).
-///
-/// Only the SAFETY direction is a finding: `pinned(P) && birth(P) > B_eff` — the
-/// operand would write in place over a shared page (the parent/sibling corruption
-/// hazard). The reverse (`birth(P) <= B_eff` but unpinned — e.g. a origin-fallthrough sole-owned
-/// origin page) is a benign conservative over-COW and is NOT flagged.
-///
-/// An EMPTY result proves the clone COW-kill clone operand is safe for the audited manifest.
+/// Empty: every page that has to be kept is.
 pub(crate) fn clone_birth_shadow_findings(
     page_store: &Arc<PageStore>,
     manifest: &Manifest,
 ) -> Result<Vec<String>> {
+    use crate::manifest::{VOLUME_FLAG_CLONE_LINEAGE, VOLUME_FLAG_CLONE_SOURCE};
     let mut findings = Vec::new();
     for volume in &manifest.volumes {
-        if volume.flags & crate::manifest::VOLUME_FLAG_CLONE_LINEAGE == 0 {
+        if volume.flags & (VOLUME_FLAG_CLONE_LINEAGE | VOLUME_FLAG_CLONE_SOURCE) == 0 {
             continue;
         }
         let vol = volume.ord;
+        // 0 for a volume that is no clone.
         let b = volume.branched_at_lsn;
-        let youngest_snap_clone = manifest
+        let youngest_snap = manifest
             .snapshots
             .iter()
             .filter(|s| s.vol_ord == vol)
             .map(|s| s.created_lsn)
             .max()
             .unwrap_or(0);
-        // Descendant branch points (the clone COW-kill completion): max over every OTHER
-        // clone-lineage volume that branched after C — the conservative superset
-        // of C's descendants that also covers promoted ex-descendants. Mirrors
-        // `Db::clone_cow_pinners`'s third term.
-        let max_descendant_branch = manifest
+        // Clones whose source snapshot is gone, or that forgot it: what they
+        // share, no snapshot need hold.
+        let max_loose_branch = manifest
             .volumes
             .iter()
             .filter(|other| {
+                let source = other.parent_vol_ord.and(other.source_snapshot);
                 other.ord != vol
-                    && other.flags & crate::manifest::VOLUME_FLAG_CLONE_LINEAGE != 0
+                    && other.flags & VOLUME_FLAG_CLONE_LINEAGE != 0
                     && other.branched_at_lsn > b
+                    && source.is_none_or(|id| manifest.find_snapshot(id).is_none())
             })
             .map(|other| other.branched_at_lsn)
             .max()
             .unwrap_or(0);
-        let b_eff = b.max(youngest_snap_clone).max(max_descendant_branch);
+        let b_eff = b.max(youngest_snap).max(max_loose_branch);
 
         let head_set = reachable_l2p_pages(page_store, &volume.l2p_shard_roots)?;
 
@@ -548,13 +475,13 @@ pub(crate) fn clone_birth_shadow_findings(
         }
         let pinner_set = reachable_l2p_pages(page_store, &pinner_roots)?;
 
-        for pid in &head_set {
+        for pid in head_set.iter() {
             // Skip unreadable/undecodable pages (mirrors `check_birth_shadow`):
             // acceptable here because this is a read-only characterization, not
             // an `is_clean()` gate — a marginally-corrupt page is a verify-scan
             // concern, not a clone-COW-operand data point.
             let header = match page_store
-                .read_page_unchecked(*pid)
+                .read_page_of_any_copy(pid)
                 .and_then(|p| p.header())
             {
                 Ok(h) => h,
@@ -567,8 +494,8 @@ pub(crate) fn clone_birth_shadow_findings(
             let pinned = pinner_set.contains(pid);
             if pinned && !operand_cows {
                 findings.push(format!(
-                    "clone-birth-shadow vol {vol} (B={b} youngest_snap={youngest_snap_clone} \
-                     max_descendant_branch={max_descendant_branch} B_eff={b_eff}) page {pid}: \
+                    "clone-birth-shadow vol {vol} (B={b} youngest_snap={youngest_snap} \
+                     max_loose_branch={max_loose_branch} B_eff={b_eff}) page {pid}: \
                      birth_lsn={} > B_eff but page is reachable from a surviving pinner (the \
                      clone COW-kill would clobber a shared page)",
                     header.birth_lsn
@@ -680,13 +607,14 @@ fn check_page_deadlist(
         // cutover (deadlist drives the free) would leak. Index + leaf pages
         // both COW, so both are in scope.
         let head_set = reachable_l2p_pages(page_store, &volume.l2p_shard_roots)?;
-        let mut pinned: HashSet<PageId> = HashSet::new();
+        let mut pinned = PageSet::default();
         for snap in manifest.snapshots.iter().filter(|s| s.vol_ord == vol) {
             let roots = snapshot_roots(page_store, snap.l2p_roots_page, &snap.l2p_shard_roots)?;
-            pinned.extend(reachable_l2p_pages(page_store, &roots)?);
+            pinned.union_with(&reachable_l2p_pages(page_store, &roots)?);
         }
-        for pid in pinned.difference(&head_set) {
-            if !chain_pids.contains(pid) {
+        pinned.subtract(&head_set);
+        for pid in pinned.iter() {
+            if !chain_pids.contains(&pid) {
                 report.issues.push(format!(
                     "page-deadlist vol {vol}: page {pid} is snapshot-pinned and off the head \
                      but absent from every deadlist chain (completeness hole)"
@@ -698,24 +626,15 @@ fn check_page_deadlist(
 }
 
 /// Set of every L2P page reachable from `roots` (roots + all descendants),
-/// reusing [`walk_paged_tree`]. Membership only — no multiplicity. Exposed
+/// each checked on the way. Exposed
 /// `pub(crate)` so the debug checks of a drop (`Db::check_exclusive_pages`,
 /// `Db::check_clone_livelist`) can build their independent reachability
 /// oracle from the same walk verify uses.
 pub(crate) fn reachable_l2p_pages(
     page_store: &Arc<PageStore>,
     roots: &[PageId],
-) -> Result<HashSet<PageId>> {
-    let mut live = LivePages::default();
-    let mut seen: HashSet<PageId> = HashSet::new();
-    for &root in roots {
-        if root == NULL_PAGE {
-            continue;
-        }
-        live.mark(root);
-        walk_paged_tree(page_store, root, &mut live, &mut seen)?;
-    }
-    Ok(live.refs.into_keys().collect())
+) -> Result<PageSet> {
+    walk::l2p_pages(page_store, roots)
 }
 
 /// BFG: the set of data-PBA `head_pba`s mapped by any
@@ -749,15 +668,6 @@ pub(crate) fn reachable_l2p_head_pbas(
     Ok(pbas)
 }
 
-fn live_pages_of(page_store: &Arc<PageStore>, manifest: &Manifest) -> Result<LivePages> {
-    let loaded = LoadedManifest {
-        slot: NULL_PAGE,
-        sequence: 0,
-        manifest: manifest.clone(),
-    };
-    collect_live_pages(page_store, &loaded)
-}
-
 /// The pages of `range` that the manifest does not lead to. They are free,
 /// whatever is in them.
 pub(crate) fn pages_nothing_reaches(
@@ -765,7 +675,7 @@ pub(crate) fn pages_nothing_reaches(
     manifest: &Manifest,
     range: std::ops::Range<PageId>,
 ) -> Result<Vec<PageId>> {
-    let live = live_pages_of(page_store, manifest)?;
+    let live = collect_live_pages(page_store, manifest)?;
     Ok(range.filter(|pid| !live.contains(*pid)).collect())
 }
 
@@ -774,7 +684,7 @@ pub(crate) fn reclaim_orphan_pages(
     manifest: &Manifest,
     generation: Lsn,
 ) -> Result<usize> {
-    let live = live_pages_of(page_store, manifest)?;
+    let live = collect_live_pages(page_store, manifest)?;
     let mut reclaimed = 0usize;
     for pid in FIRST_DATA_PAGE..page_store.high_water() {
         // Already free: e.g. a page an unpublished checkpoint wrote after the
@@ -782,7 +692,7 @@ pub(crate) fn reclaim_orphan_pages(
         if live.contains(pid) || page_store.is_on_free_list(pid) {
             continue;
         }
-        let is_free = match page_store.read_page_unchecked(pid) {
+        let is_free = match page_store.read_page_of_any_copy(pid) {
             Ok(page) => {
                 page.bytes().iter().all(|b| *b == 0)
                     || matches!(page.header(), Ok(header) if header.page_type == PageType::Free)
@@ -798,10 +708,11 @@ pub(crate) fn reclaim_orphan_pages(
     Ok(reclaimed)
 }
 
-fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> Result<LivePages> {
-    let manifest = &loaded.manifest;
-    let mut live = LivePages::default();
-    let mut seen_paged: HashSet<PageId> = HashSet::new();
+/// Every page `manifest` leads to; the L2P trees and dedup tables are checked on
+/// the way.
+fn collect_live_pages(page_store: &Arc<PageStore>, manifest: &Manifest) -> Result<PageSet> {
+    let mut live = PageSet::default();
+    let mut l2p_roots: Vec<PageId> = Vec::new();
 
     // v23: the volume catalog + snapshot table live in per-slot chains anchored
     // in each manifest slot's body (not inline in the manifest page anymore).
@@ -810,19 +721,11 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
     // as orphaned and `reclaim_orphan_pages` (run on open) frees it out from
     // under that generation. Pure anchor pages, unreachable via any tree walk.
     for pid in crate::manifest::catalog_chain_pids_all_slots(page_store) {
-        live.mark(pid);
+        live.insert(pid);
     }
 
     for volume in &manifest.volumes {
-        for &root in volume.l2p_shard_roots.iter() {
-            if root == NULL_PAGE {
-                continue;
-            }
-            live.mark(root);
-            walk_paged_tree(page_store, root, &mut live, &mut seen_paged)?;
-            let tree = PagedL2p::open(page_store.clone(), root, 1)?;
-            tree.check_invariants()?;
-        }
+        l2p_roots.extend(&volume.l2p_shard_roots);
         walk_dead_list_chain(
             page_store,
             volume.dead_list_head_pid,
@@ -852,7 +755,7 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
             for pid in crate::livelist::walk_chain_pages(volume.page_live_list_tail_pid, |p| {
                 page_store.read_page(p)
             })? {
-                live.mark(pid);
+                live.insert(pid);
             }
         }
         // BFG: the promoted-PBA log is a FOURTH
@@ -863,18 +766,22 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
             for pid in crate::livelist::walk_chain_pages(volume.promoted_log_tail_pid, |p| {
                 page_store.read_page(p)
             })? {
-                live.mark(pid);
+                live.insert(pid);
             }
         }
     }
-    let rc_shards = manifest.refcount_shard_roots.len();
-    for (shard, &root) in manifest.refcount_shard_roots.iter().enumerate() {
-        if root == NULL_PAGE {
-            continue;
+    let rc_roots = &manifest.refcount_shard_roots;
+    let rc_pages = Mutex::new(Vec::new());
+    crate::par::for_each_index(rc_roots.len(), rc_roots.len(), |shard| {
+        if rc_roots[shard] != NULL_PAGE {
+            let keys = crate::refcount::RcKeys::new(shard, rc_roots.len());
+            let mut pages = Vec::new();
+            crate::refcount::array::walk_pages(page_store, keys, rc_roots[shard], |pid| pages.push(pid))?;
+            rc_pages.lock().append(&mut pages);
         }
-        let keys = crate::refcount::RcKeys::new(shard, rc_shards);
-        crate::refcount::array::walk_pages(page_store, keys, root, |pid| live.mark(pid))?;
-    }
+        Ok(())
+    })?;
+    live.extend(rc_pages.into_inner());
     // v27: mark every page each shard's un-condensed delta-run segment DIRECTORY
     // occupies + references — the COW chain framing pages AND the segment data
     // pages — so orphan reclaim / the device free-list rebuild never frees a live
@@ -886,29 +793,20 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
         // Assert the covered LSN ranges are well-formed + monotone oldest→newest.
         crate::refcount::segment_dir::verify_directory(page_store, head)?;
         for pid in crate::refcount::segment_dir::collect_live_pages(page_store, head)? {
-            live.mark(pid);
+            live.insert(pid);
         }
     }
     // BFG: the v17 L2P-page-rc shard group is deleted, so there are no
     // page-rc meta chains to mark live here.
 
     for snapshot in &manifest.snapshots {
-        let l2p_roots = snapshot_roots(
+        l2p_roots.extend(snapshot_roots(
             page_store,
             snapshot.l2p_roots_page,
             &snapshot.l2p_shard_roots,
-        )?;
+        )?);
         if snapshot.l2p_roots_page != NULL_PAGE {
-            live.mark(snapshot.l2p_roots_page);
-        }
-        for &root in l2p_roots.iter() {
-            if root == NULL_PAGE {
-                continue;
-            }
-            live.mark(root);
-            walk_paged_tree(page_store, root, &mut live, &mut seen_paged)?;
-            let tree = PagedL2p::open(page_store.clone(), root, 1)?;
-            tree.check_invariants()?;
+            live.insert(snapshot.l2p_roots_page);
         }
         // v6 dropped per-snapshot refcount state; refcount tree is
         // walked once at the top level above.
@@ -921,7 +819,7 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
             for pid in crate::deadlist::walk_chain_pages(snapshot.page_dead_list_tail_pid, |p| {
                 page_store.read_page(p)
             })? {
-                live.mark(pid);
+                live.insert(pid);
             }
         }
     }
@@ -935,7 +833,7 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
         .and_then(|s| s.first().copied())
         .unwrap_or(NULL_PAGE);
     if dedup_index_meta_pid != NULL_PAGE {
-        walk_cuckoo_dedup_index(page_store, dedup_index_meta_pid, &mut live)?;
+        live.union_with(&walk::dedup_pages(page_store, dedup_index_meta_pid)?);
     }
     // v25 online resize: during a Growing phase the OLD (frozen) cuckoo table is
     // still live — reads fall through to it and the migration walker drains it —
@@ -944,8 +842,9 @@ fn collect_live_pages(page_store: &Arc<PageStore>, loaded: &LoadedManifest) -> R
     // meta + data pages and the allocator would re-hand them out, clobbering
     // still-referenced dedup entries (silent data loss).
     if manifest.dedup_migration_old_head != NULL_PAGE {
-        walk_cuckoo_dedup_index(page_store, manifest.dedup_migration_old_head, &mut live)?;
+        live.union_with(&walk::dedup_pages(page_store, manifest.dedup_migration_old_head)?);
     }
+    live.union_with(&walk::l2p_pages(page_store, &l2p_roots)?);
     Ok(live)
 }
 
@@ -966,36 +865,6 @@ pub(crate) fn snapshot_roots<'a>(
     Ok(loaded)
 }
 
-fn walk_paged_tree(
-    page_store: &PageStore,
-    root: PageId,
-    live: &mut LivePages,
-    seen: &mut HashSet<PageId>,
-) -> Result<()> {
-    if !seen.insert(root) {
-        return Ok(());
-    }
-    let page = page_store.read_page(root)?;
-    let level = page_level(&page)?;
-    let mut linked = 0usize;
-    for (slots, child) in index_children(&page) {
-        linked += slots.len();
-        live.mark(child);
-        if level > 1 {
-            walk_paged_tree(page_store, child, live, seen)?;
-        } else if seen.insert(child) {
-            expect_leaf_at(&page_store.read_page(child)?, child, &slots)?;
-        }
-    }
-    if level == 0 || linked != page.key_count() as usize {
-        return Err(MetaDbError::Corruption(format!(
-            "paged index {root} of level {level} has {linked} children, its header says {}",
-            page.key_count(),
-        )));
-    }
-    Ok(())
-}
-
 /// Walk a volume's dead-list segment chain backward from `tail_pid`
 /// through each segment's `prev_seg_pid`, marking every chain page as
 /// live and validating segment-header invariants (magic, non-empty
@@ -1005,7 +874,7 @@ fn walk_dead_list_chain(
     page_store: &PageStore,
     head_pid: PageId,
     tail_pid: PageId,
-    live: &mut LivePages,
+    live: &mut PageSet,
     // H1: `strict` enforces the "max_lsn strictly older going backward"
     // cross-segment ordering as a HARD Corruption. The PBA chain keeps it
     // (true); the page chain relaxes it to a warn (false) because per-shard
@@ -1067,7 +936,7 @@ fn walk_dead_list_chain(
             }
         }
         for i in 0..seg.seg_page_count as u64 {
-            live.mark(cur + i);
+            live.insert(cur + i);
         }
         if cur == head_pid {
             reached_head = true;
@@ -1096,43 +965,3 @@ fn walk_dead_list_chain(
     }
     Ok(())
 }
-
-/// Walk the dedup_index cuckoo page map (or legacy meta chain) + every
-/// allocated data page, marking them as live. Cuckoo data pages have no further
-/// outgoing references (no overflow chain like dedup_reverse).
-fn walk_cuckoo_dedup_index(
-    page_store: &PageStore,
-    meta_pid: PageId,
-    live: &mut LivePages,
-) -> Result<()> {
-    let (page_table, map_pids) = crate::page_map::load_table_any_format(
-        page_store,
-        meta_pid,
-        crate::page_map::PageMapKind::Cuckoo,
-        PageType::CuckooData,
-        0xFFFF,
-        24, // legacy chain head_extra: bucket_count + seed1 + seed2
-    )?;
-    for pid in map_pids {
-        live.mark(pid);
-    }
-    for pid in page_table {
-        // Cuckoo's page-table uses 0 (not NULL_PAGE) as the
-        // "unallocated" sentinel — a hole in the bucket → page
-        // mapping. Real data pages are always >= FIRST_DATA_PAGE.
-        if pid == 0 || pid == NULL_PAGE {
-            continue;
-        }
-        live.mark(pid);
-        let data_page = page_store.read_page(pid)?;
-        let dh = data_page.header()?;
-        if dh.page_type != PageType::CuckooData {
-            return Err(MetaDbError::Corruption(format!(
-                "cuckoo data page {pid} has wrong type {:?}",
-                dh.page_type
-            )));
-        }
-    }
-    Ok(())
-}
-

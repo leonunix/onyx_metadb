@@ -622,9 +622,13 @@ fn device_reconciles_and_verifies_free_list_reserve() {
     .unwrap();
     let bit = (reserve_pid - FIRST_DATA_PAGE) as usize;
     bitmap[bit / 8] |= 1 << (bit % 8);
-    let sealed =
-        crate::manifest::catalog::seal_free_list_run(&run, &bitmap, loaded.manifest.checkpoint_lsn)
-            .unwrap();
+    let sealed = crate::manifest::catalog::seal_free_list_run(
+        &run,
+        &bitmap,
+        loaded.manifest.checkpoint_lsn,
+        db.page_store.seal_epoch(),
+    )
+    .unwrap();
     db.page_store.write_sealed_page_runs(sealed).unwrap();
     db.page_store.sync().unwrap();
 

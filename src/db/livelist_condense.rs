@@ -214,7 +214,13 @@ fn condense_one(
     } else {
         let page_count = crate::livelist::segment_pages_for(live.len());
         let start = inner.page_store.allocate_run(page_count)?;
-        let pages = crate::livelist::build_segment_pages(start, &live, NULL_PAGE, checkpoint_lsn);
+        let pages = crate::livelist::build_segment_pages(
+            start,
+            &live,
+            NULL_PAGE,
+            checkpoint_lsn,
+            inner.page_store.seal_epoch(),
+        );
         let sealed: Vec<(PageId, Arc<Page>)> =
             pages.into_iter().map(|(p, pg)| (p, Arc::new(pg))).collect();
         inner.page_store.write_sealed_page_runs(sealed)?;

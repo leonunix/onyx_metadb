@@ -553,11 +553,44 @@ fn audit_counts_past_a_byte_and_past_the_refcount_pages() {
     assert!(db.audit_refcounts(8).unwrap().is_clean());
 }
 
+/// What only a snapshot or a clone holds counts too, and a repair does not know how much.
 #[test]
-fn audit_refuses_snapshots() {
+fn audit_finds_what_is_free_but_held_by_a_snapshot_or_a_clone() {
     let dir = TempDir::new().unwrap();
     let db = Db::create_with_config(cfg(dir.path())).unwrap();
+    let write = |vol, lba, pba| {
+        let mut tx = db.begin();
+        tx.l2p_remap(vol, lba, lv(pba), None);
+        tx.commit_with_outcomes().unwrap();
+    };
     populate(&db);
-    db.take_snapshot(0).unwrap();
-    assert!(db.audit_refcounts(8).is_err());
+    let snapshot = db.take_snapshot(0).unwrap();
+    let clone = db.clone_volume(snapshot).unwrap();
+    // Block 506 is left to the snapshot, 700 is the volume's, 800 the clone's.
+    for lba in [6, 13] {
+        write(0, lba, 700);
+    }
+    write(clone, 0, 800);
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        let audit = db.audit_refcounts(8).unwrap();
+        assert!(audit.has_snapshots && audit.is_clean(), "{audit:?}");
+        assert!(audit.samples.is_empty(), "{audit:?}");
+        for pba in [506, 700, 800, 501] {
+            let count = i64::from(db.get_refcount(pba).unwrap());
+            assert!(count > 0, "{pba}");
+            // One less is too little only where all of the claims are known.
+            let lost = if pba == 700 { 1 } else { count };
+            skew(&db, pba, -lost);
+            let audit = db.audit_refcounts(8).unwrap();
+            assert_eq!(audit.under, 1, "{pba}: {audit:?}");
+            assert_eq!(audit.samples[0].0, pba, "{audit:?}");
+            assert!(db.repair_refcounts(false, 8).is_err());
+            assert_eq!(db.repair_refcounts(true, 8).unwrap().before.under, 1);
+            skew(&db, pba, lost);
+        }
+    }
+    assert!(db.audit_refcounts(8).unwrap().is_clean());
 }

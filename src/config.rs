@@ -249,6 +249,13 @@ pub struct Config {
     /// reads stay correct and the inline flush folds segments into the base.
     pub offline_audit: bool,
 
+    /// Open a database on a device with several copies although the newest manifest
+    /// or a journal record is damaged in all of them, with the state before that.
+    /// What came after it is lost, and pages that were given to something else
+    /// since can turn up as garbage or as data of another volume: for getting out
+    /// what is left, not for going on. Without it the open fails. Default `false`.
+    pub accept_metadata_loss: bool,
+
     /// Number of buckets in the dedup_index cuckoo hash table. Each
     /// bucket holds 4 entries (`crate::dedup::cuckoo::ENTRIES_PER_BUCKET`),
     /// so the upper-bound capacity is `dedup_cuckoo_buckets * 4`. Pick
@@ -713,6 +720,7 @@ impl Config {
             reclaim_orphans_on_open: true,
             device_free_list_scan_on_open: false,
             offline_audit: false,
+            accept_metadata_loss: false,
             // 1 M buckets × 4 entries = 4 M cuckoo capacity at load
             // factor 1.0 (target ~3.4 M at 0.85). Sized for soak +
             // small production deployments; large production should
