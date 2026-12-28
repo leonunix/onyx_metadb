@@ -104,7 +104,7 @@ const _: () = {
 const BUCKET_LOCK_SHARDS: usize = 8192;
 
 /// Data pages a full walk reads per request.
-const WALK_BATCH_PAGES: usize = 256;
+pub(crate) const WALK_BATCH_PAGES: usize = 256;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]

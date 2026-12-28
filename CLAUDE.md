@@ -77,6 +77,8 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   新 page map 随本轮 manifest 发布后才 install。所有 cuckoo 写者（checkpoint、resize walker、
   begin/finish）串行在 `DedupIndex::ckpt_lock` 上，**锁序 ckpt_lock → apply_gate**。
   page-shard 锁只用来让 reader 和 install 的 `page_table` 换页互斥。
+- 去重表扩容中（两张表）重启：`for_each_parallel` 先把 NEW 的哈希收进内存再走 OLD（不能逐条去 NEW 查，2.2 亿条要 6 分钟），
+  顺便记下 OLD 开头有多少页已经搬完（`copied_pages`），walker 从那里接着搬。搬一遍要几小时，每次从头来的话经常重启的机器永远搬不完。
 - **refcount 的 shard 锁**（`refcount/shard.rs`；legacy `paged_reverse/` 遵守同样规则）：每
   shard 一组锁（delta lock + array lock）。apply lane worker 持 delta lock 简短地 merge
   ops、再持 array lock flush；read 路径只读 delta，miss 落 array。**改 lock 顺序 = 死

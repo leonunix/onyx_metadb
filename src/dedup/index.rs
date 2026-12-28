@@ -49,7 +49,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
@@ -64,7 +64,9 @@ use crate::types::{Bfg, Lsn, NULL_PAGE, PageId};
 
 #[cfg(test)]
 use super::cuckoo::CuckooPutEntry;
-use super::cuckoo::{CuckooHash, ENTRIES_PER_BUCKET, PutIfAbsentOutcome, TableCheckpoint};
+use super::cuckoo::{
+    CuckooHash, ENTRIES_PER_BUCKET, PutIfAbsentOutcome, TableCheckpoint, WALK_BATCH_PAGES,
+};
 use super::{filter_item, fp_of};
 use super::l1_cache::{L1HotCache, LookupResult};
 use super::sketch::FpSketch;
@@ -116,6 +118,27 @@ struct DedupState {
     new: Arc<CuckooHash>,
     /// The OLD (smaller, frozen) table during a resize; `None` in steady state.
     old: Option<Arc<CuckooHash>>,
+    /// Every entry on OLD's pages below this one was seen in NEW, so the walker
+    /// may start here. In memory only: the walk at open finds it again.
+    copied_pages: usize,
+}
+
+/// The hashes in a table, to ask for each hash of another table of the same
+/// size whether it is one of them. 8 bytes per entry, for the time of a walk.
+struct HashList(Vec<Vec<u64>>);
+
+impl HashList {
+    const PARTS: usize = 4096;
+
+    fn part(hash: &Hash8) -> (usize, u64) {
+        let hash = u64::from_be_bytes(*hash);
+        ((hash >> 52) as usize, hash)
+    }
+
+    fn contains(&self, hash: &Hash8) -> bool {
+        let (part, hash) = Self::part(hash);
+        self.0[part].binary_search(&hash).is_ok()
+    }
 }
 
 /// Proof that the caller holds the dedup checkpoint lock.
@@ -217,6 +240,7 @@ impl DedupIndex {
                 sketch: Arc::new(FpSketch::with_capacity(l0_capacity)),
                 new: Arc::new(cuckoo),
                 old: None,
+                copied_pages: 0,
             },
             l1_capacity,
             staging_shards,
@@ -263,6 +287,7 @@ impl DedupIndex {
                 sketch,
                 new: Arc::new(cuckoo),
                 old: None,
+                copied_pages: 0,
             },
             l1_capacity,
             staging_shards,
@@ -296,6 +321,7 @@ impl DedupIndex {
                 sketch,
                 new: Arc::new(new_table),
                 old: Some(Arc::new(old_table)),
+                copied_pages: 0,
             },
             l1_capacity,
             staging_shards,
@@ -803,19 +829,46 @@ impl DedupIndex {
     {
         let (_, new, old) = self.snapshot();
         let staged = self.staging.snapshot_all();
+        let copied: Option<Vec<Mutex<Vec<u64>>>> = old.as_ref().map(|_| {
+            let room = new.approx_len() as usize / HashList::PARTS * 9 / 8;
+            (0..HashList::PARTS).map(|_| Mutex::new(Vec::with_capacity(room))).collect()
+        });
         new.for_each_parallel(threads, |hash, value| {
+            if let Some(copied) = &copied {
+                let (part, key) = HashList::part(&hash);
+                copied[part].lock().push(key);
+            }
             if staged.contains_key(&hash) {
                 return Ok(());
             }
             visit(hash, value)
         })?;
-        if let Some(old) = &old {
-            old.for_each_parallel(threads, |hash, value| {
-                if staged.contains_key(&hash) || new.get(&hash)?.is_some() {
-                    return Ok(());
-                }
-                visit(hash, value)
+        if let (Some(old), Some(copied)) = (&old, copied) {
+            crate::par::for_each_index(threads, copied.len(), |part| {
+                copied[part].lock().sort_unstable();
+                Ok(())
             })?;
+            let copied = HashList(copied.into_iter().map(Mutex::into_inner).collect());
+            // Looking each one up in NEW took minutes for 200 M entries.
+            let first_open = AtomicUsize::new(old.walk_batches());
+            crate::par::for_each_index(threads, old.walk_batches(), |batch| {
+                let mut open = false;
+                old.visit_batch(batch, &mut |hash, value| {
+                    if copied.contains(&hash) {
+                        return Ok(());
+                    }
+                    open = true;
+                    if staged.contains_key(&hash) {
+                        return Ok(());
+                    }
+                    visit(hash, value)
+                })?;
+                if open {
+                    first_open.fetch_min(batch, Ordering::Relaxed);
+                }
+                Ok(())
+            })?;
+            self.note_copied(old, first_open.into_inner() * WALK_BATCH_PAGES);
         }
         for (hash, mutation) in staged {
             if let StagedMutation::Put { value, .. } = mutation {
@@ -823,6 +876,19 @@ impl DedupIndex {
             }
         }
         Ok(())
+    }
+
+    /// The first `pages` of OLD have nothing left to copy.
+    fn note_copied(&self, old: &Arc<CuckooHash>, pages: usize) {
+        let mut st = self.state.write();
+        if st.old.as_ref().is_some_and(|now| Arc::ptr_eq(now, old)) {
+            st.copied_pages = st.copied_pages.max(pages.min(old.page_count()));
+            tracing::info!(
+                copied_pages = st.copied_pages,
+                pages = old.page_count(),
+                "metadb dedup resize: continues where the walk found the first entry to copy"
+            );
+        }
     }
 
     /// Number of steps a lap with [`Self::visit_lap_step`] takes now.
@@ -994,6 +1060,7 @@ impl DedupIndex {
         )?;
         let demoted = st.new.clone();
         st.old = Some(demoted);
+        st.copied_pages = 0;
         st.new = Arc::new(new_table);
         // Deliberately KEEP the existing sketch: it covers OLD's fingerprints
         // and the front end keeps inserting NEW's, so reads stay correct (a
@@ -1033,8 +1100,10 @@ impl DedupIndex {
     /// Copy up to `max_pages` OLD pages (starting at `start_page`, wrapping)
     /// into NEW (put-if-absent, never overwriting a fresher NEW value). The
     /// copies go to fresh pids installed immediately and join NEW's map at the
-    /// next checkpoint; a crash before it loses only idempotent copies (the
-    /// reopened walker re-walks OLD from page 0).
+    /// next checkpoint; a crash before it loses only idempotent copies: a
+    /// reopened walker starts at OLD's page 0, or at the first page that
+    /// [`Self::for_each_parallel`] found something to copy on. (A lap takes
+    /// hours; starting over at each restart, it might never end.)
     pub(crate) fn migrate_step(
         &self,
         start_page: usize,
@@ -1042,9 +1111,9 @@ impl DedupIndex {
         lsn: Lsn,
     ) -> Result<MigrateStepStats> {
         let _guard = self.ckpt_lock();
-        let (new, old) = {
+        let (new, old, copied_pages) = {
             let st = self.state.read();
-            (st.new.clone(), st.old.clone())
+            (st.new.clone(), st.old.clone(), st.copied_pages)
         };
         let Some(old) = old else {
             return Ok(MigrateStepStats {
@@ -1055,7 +1124,7 @@ impl DedupIndex {
             });
         };
         let page_count = old.page_count();
-        if page_count == 0 || max_pages == 0 {
+        if copied_pages >= page_count || max_pages == 0 {
             return Ok(MigrateStepStats {
                 growing: true,
                 next_page: 0,
@@ -1064,9 +1133,9 @@ impl DedupIndex {
             });
         }
         let mut pi = if start_page >= page_count {
-            0
+            copied_pages
         } else {
-            start_page
+            start_page.max(copied_pages)
         };
         let mut acc = MigrateStepStats {
             growing: true,

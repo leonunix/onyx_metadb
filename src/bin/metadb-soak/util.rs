@@ -54,7 +54,7 @@ fn soak_db_config(path: &Path) -> onyx_metadb::Config {
     }
     // BFG gate: the soak defaults to direct-fold
     // (l2p_buffer_enabled=false), but every onyx/production config runs BUFFER
-    // mode (l2p_buffer_enabled=true; nvme-detailed.toml etc.). Setting
+    // mode (l2p_buffer_enabled=true; config/nvme-chunklet.toml). Setting
     // METADB_SOAK_L2P_BUFFER=1 makes the soak match production so the free-set
     // deadlist/reachability flip is validated in the mode it actually ships in.
     // A short max-interval keeps the compactor folding periodically so deaths
@@ -67,7 +67,7 @@ fn soak_db_config(path: &Path) -> onyx_metadb::Config {
             }
         }
     }
-    // Production (nvme-detailed.toml) runs bfg_threads_enabled=true: the fold is
+    // Production (onyx config/nvme-chunklet.toml) runs bfg_threads_enabled=true: the fold is
     // the background BfgSyncThread's `drain_syncing_slot_into_trees`, not the
     // inline `force_compact_l2p_buffers`. The soak defaults to threads-OFF, so
     // the production fold path is otherwise never crash/restart-exercised.

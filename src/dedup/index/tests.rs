@@ -730,6 +730,8 @@ fn for_each_parallel_visits_exactly_what_iter_returns() {
         idx.put(hash(n), dv(2), 2).unwrap();
     }
     assert_eq!(check("growing"), 5_100);
+    idx.migrate_step(3, 20, 3).unwrap();
+    assert_eq!(check("partly copied"), 5_100);
     idx.stage_put(1, hash(0), dv(3), 10).unwrap();
     idx.stage_delete(1, &hash(1), 11).unwrap();
     idx.stage_put(1, hash(9_999), dv(4), 12).unwrap();
@@ -796,4 +798,67 @@ fn has_room_stops_before_the_table_starts_dropping_puts() {
     idx.stage_delete(2, &0u64.to_be_bytes(), stored).unwrap();
     checkpoint(&idx, 2);
     assert!(idx.has_room());
+}
+
+/// A walk finds how far the copying had come, and it goes on from there; pages
+/// copied behind the first one with something left do not count.
+#[test]
+fn copying_goes_on_where_a_walk_found_the_first_entry_left() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pages");
+    let hash = |n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+    let entries = 50_000;
+    let batch = WALK_BATCH_PAGES;
+    let reopen = |heads: (PageId, PageId)| {
+        let ps = Arc::new(PageStore::open(&path).unwrap());
+        let pc = Arc::new(PageCache::new(ps.clone(), 64 << 20));
+        DedupIndex::open_growing(ps, pc, heads.0, heads.1, 16, 4).unwrap()
+    };
+    let heads = |idx: &DedupIndex| {
+        idx.write_maps_standalone().unwrap();
+        (idx.meta_page_id(), idx.old_meta_page_id().unwrap())
+    };
+    let walk = |idx: &DedupIndex| idx.for_each_parallel(4, |_, _| Ok(())).unwrap();
+
+    let ps = Arc::new(PageStore::create(&path).unwrap());
+    let pc = Arc::new(PageCache::new(ps.clone(), 64 << 20));
+    let idx = DedupIndex::create(ps, pc, 28 * 4 * batch as u64, 16, 1, 2, 4).unwrap();
+    for n in 0..entries {
+        idx.put(hash(n), dv(n as u8), 1).unwrap();
+    }
+    begin_grow(&idx, 28 * 8 * batch as u64, 1, 2).unwrap();
+    walk(&idx);
+    assert_eq!(idx.migrate_step(0, 1, 2).unwrap().next_page, 1, "nothing copied, so from the start");
+    // All of batch 0, a part of batch 1, all of batch 2.
+    idx.migrate_step(1, batch + 9, 2).unwrap();
+    idx.migrate_step(2 * batch, batch, 2).unwrap();
+    let at = heads(&idx);
+    drop(idx);
+
+    let idx = reopen(at);
+    let cold = idx.migrate_step(0, 1, 3).unwrap();
+    assert_eq!((cold.next_page, cold.inserted), (1, 0), "without a walk it starts over");
+    walk(&idx);
+    let step = idx.migrate_step(0, 20, 3).unwrap();
+    assert_eq!((step.next_page, step.wrapped), (batch + 20, false), "after the pages that are done");
+    assert!(step.already_present > 0 && step.inserted > 0);
+    // The rest, up to the end; the lap counts as a whole one.
+    let step = idx.migrate_step(step.next_page, 4 * batch, 3).unwrap();
+    assert!(step.wrapped && step.inserted > 0);
+    let at = heads(&idx);
+    drop(idx);
+
+    let idx = reopen(at);
+    walk(&idx);
+    let step = idx.migrate_step(0, 1, 4).unwrap();
+    assert!(step.wrapped && step.inserted == 0 && step.already_present == 0, "nothing is left");
+    idx.finish_swap_standalone().unwrap();
+    assert_eq!(idx.recount().unwrap(), entries);
+    for n in 0..entries {
+        assert_eq!(idx.get(&hash(n)).unwrap(), Some(dv(n as u8)));
+    }
+    // The next growth has everything to copy again.
+    begin_grow(&idx, 28 * 16 * batch as u64, 1, 2).unwrap();
+    let step = idx.migrate_step(0, 1, 5).unwrap();
+    assert!(step.next_page == 1 && step.inserted > 0);
 }
