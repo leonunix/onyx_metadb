@@ -339,6 +339,33 @@ impl Db {
         self.flush_with_gate(crate::metrics::FlushKind::Steady)
     }
 
+    /// Have the open BFG synced, and wait only for the one before it: whoever makes large
+    /// BFGs one after the other fills the next one meanwhile.
+    pub(in crate::db) fn flush_and_go_on(&self) -> Result<()> {
+        if !self.bfg_threads_enabled {
+            return self.flush_with_gate(crate::metrics::FlushKind::Forced).map(|_| ());
+        }
+        if let Some(err) = self.sync_poison_error() {
+            return Err(err);
+        }
+        let open = self.bfg.open_bfg();
+        self.bfg_quiesce_notifier.signal_force(open);
+        self.metrics.record_flush_attempt(crate::metrics::FlushKind::Forced);
+        self.wait_until_synced(open.saturating_sub(1))
+    }
+
+    fn wait_until_synced(&self, bfg: crate::types::Bfg) -> Result<()> {
+        if self.bfg.wait_until_synced(bfg) {
+            return Ok(());
+        }
+        // Aborted: the sync thread's cycle failed and poisoned the
+        // subsystem. Surface the restart-required error instead of
+        // reporting a clean flush.
+        Err(self.sync_poison_error().unwrap_or_else(|| {
+            MetaDbError::Corruption("bfg sync aborted; restart required".into())
+        }))
+    }
+
     /// BFG: `flush_with_gate` is now a thin
     /// shell. The actual per-BFG sync work lives in
     /// [`Db::run_sync_cycle`]. Two modes:
@@ -377,14 +404,7 @@ impl Db {
             // always runs to completion.
             let target = self.bfg.open_bfg();
             self.bfg_quiesce_notifier.signal_force(target);
-            if !self.bfg.wait_until_synced(target) {
-                // Aborted: the sync thread's cycle failed and poisoned the
-                // subsystem. Surface the restart-required error instead of
-                // reporting a clean flush.
-                return Err(self.sync_poison_error().unwrap_or_else(|| {
-                    MetaDbError::Corruption("bfg sync aborted; restart required".into())
-                }));
-            }
+            self.wait_until_synced(target)?;
             self.metrics.record_flush_attempt(kind);
             // Wall-time accounting kept consistent with the inline
             // path: every threaded `flush()` records as a completed

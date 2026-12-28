@@ -13,13 +13,13 @@ pub(super) const CHUNK_LBAS: u64 = 1 << 18;
 const MIN_CHUNK_LBAS: u64 = 1 << 12;
 const GATE_BUDGET: Duration = Duration::from_millis(400);
 
-/// Mappings given up since the last checkpoint above which the steps wait for
-/// the next one. The more it has to publish the longer it takes, and a client's
-/// write buffer gets no space back before it is done: while a volume of 12 TiB
-/// was deleted under load, four times as much made checkpoints of 3-17 s, took up
-/// to a quarter of the writes and stopped them for seconds at a time. With this
-/// many they are as fast as without the deletion, and an idle pool deletes just
-/// as fast.
+/// Mappings given up since the last checkpoint above which the steps ask for the
+/// next one, and wait if the one before is still at work. The more it has to
+/// publish the longer it takes, and a client's write buffer gets no space back
+/// before it is done: while a volume of 12 TiB was deleted under load, four times
+/// as much made checkpoints of 3-17 s, took up to a quarter of the writes and
+/// stopped them for seconds at a time. With this many they are as fast as without
+/// the deletion.
 const MAX_UNPUBLISHED: usize = 1 << 20;
 
 /// Mappings given up in the BFG that is open.
@@ -31,7 +31,7 @@ const MAX_UNPUBLISHED: usize = 1 << 20;
 pub(crate) struct GivenUp(Mutex<(crate::types::Bfg, usize)>);
 
 impl GivenUp {
-    /// Count more of them. True: the steps have to wait for a checkpoint.
+    /// Count more of them. True: a checkpoint is due.
     fn add(&self, open: crate::types::Bfg, mappings: usize) -> bool {
         let mut given_up = self.0.lock();
         if given_up.0 != open {
@@ -83,7 +83,7 @@ impl Db {
     /// A step gave up `mappings`. It must hold no gate.
     pub(super) fn gave_up(&self, mappings: usize) -> Result<()> {
         if self.given_up.add(self.bfg.open_bfg(), mappings) {
-            self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
+            self.flush_and_go_on()?;
         }
         Ok(())
     }

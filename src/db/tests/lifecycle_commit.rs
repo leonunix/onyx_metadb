@@ -605,6 +605,7 @@ fn range_delete_forces_a_checkpoint_only_for_what_it_gave_up() {
     for start in (TRIM..MAPPINGS).step_by(TRIM as usize) {
         db.range_delete(vol, start, (start + TRIM).min(MAPPINGS)).unwrap();
     }
+    assert!(db.bfg.wait_until_synced(before));
     assert_eq!(db.bfg.open_bfg(), before + 1, "one is due after {MAPPINGS} mappings");
 }
 
