@@ -293,6 +293,100 @@ fn scan_l2p_reachable_parallel_leaves_out_what_a_snapshot_gave_up() {
     }
 }
 
+/// Nothing waits for a scan that runs next to the load, and what it was called for stays what
+/// it was, whatever happens to the volume meanwhile.
+#[test]
+fn scan_l2p_reachable_now_keeps_nobody_waiting() {
+    let val = |n: u64| {
+        let mut value = L2pValue::ZERO;
+        value.0[..8].copy_from_slice(&n.to_be_bytes());
+        value
+    };
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::new(dir.path());
+    cfg.l2p_buffer_enabled = true;
+    let db = Db::create_with_config(cfg).unwrap();
+    let lbas: Vec<u64> = (0..6_000).chain((0..400).map(|i| 40_000 + i * 997)).collect();
+    let write = |db: &Db, round: u64| {
+        for &lba in &lbas {
+            db.insert(0, lba, val(round * 1_000_000 + lba)).unwrap();
+        }
+    };
+    write(&db, 1);
+    db.flush().unwrap();
+
+    let within = std::time::Duration::from_secs(60);
+    let (began, has_begun) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel();
+    let may_go_on = std::sync::Mutex::new(Some(may_go_on));
+    let seen = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let scan = scope.spawn(|| {
+            db.scan_l2p_reachable_now(3, |value| {
+                if let Some(may_go_on) = may_go_on.lock().unwrap().take() {
+                    began.send(()).unwrap();
+                    may_go_on.recv_timeout(within).expect("something waits for the scan");
+                }
+                seen.lock().unwrap().push(value.head_pba());
+                Ok(())
+            })
+        });
+        has_begun.recv_timeout(within).unwrap();
+        for round in 2..8 {
+            write(&db, round);
+            db.flush().unwrap();
+            db.take_snapshot(0).unwrap();
+        }
+        go_on.send(()).unwrap();
+        scan.join().unwrap().unwrap();
+    });
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort_unstable();
+    seen.dedup();
+    let missing = lbas.iter().filter(|&&lba| seen.binary_search(&(1_000_000 + lba)).is_err());
+    assert_eq!(missing.count(), 0);
+}
+
+/// A mapping that a volume loses while the scan is on its way to it is in the snapshot that was
+/// taken before that.
+#[test]
+fn scan_l2p_reachable_finds_what_goes_into_a_snapshot_meanwhile() {
+    use crate::db::l2p::TEST_SCAN_STEP;
+    for holds_shards in [false, true] {
+        for when in 0..2 {
+            let (_d, db) = mk_db();
+            for lba in 0..2_000 {
+                db.insert(0, lba, v((lba % 200) as u8)).unwrap();
+            }
+            let (busy, mut step) = (db.clone(), 0);
+            TEST_SCAN_STEP.set(Some(Box::new(move || {
+                if step == when {
+                    busy.take_snapshot(0).unwrap();
+                    for lba in 0..2_000 {
+                        busy.insert(0, lba, v(255)).unwrap();
+                    }
+                    busy.flush().unwrap();
+                }
+                step += 1;
+            })));
+            let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+            let note = |value: L2pValue| {
+                seen.lock().unwrap().insert(value.0);
+                Ok(())
+            };
+            if holds_shards {
+                db.scan_l2p_reachable_parallel(1, note).unwrap();
+            } else {
+                db.scan_l2p_reachable_now(1, note).unwrap();
+            }
+            TEST_SCAN_STEP.set(None);
+            let seen = seen.into_inner().unwrap();
+            let missing = (0..200).filter(|&n| !seen.contains(&v(n).0)).count();
+            assert_eq!(missing, 0, "step {when}, holds_shards {holds_shards}");
+        }
+    }
+}
+
 /// An error from the visitor stops the scan and is returned.
 #[test]
 fn scan_l2p_reachable_parallel_returns_the_visitor_error() {

@@ -55,6 +55,18 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+// Called between the steps of a scan by this thread, for a test to do something meanwhile.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SCAN_STEP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_scan_step() {
+    TEST_SCAN_STEP.with_borrow_mut(|step| step.iter_mut().for_each(|step| step()));
+}
+
 pub fn set_read_batch_enabled(enabled: bool) {
     READ_BATCH_ENABLED.store(enabled, Ordering::Relaxed);
 }
@@ -703,16 +715,40 @@ impl Db {
     /// leaf-parent page (up to 256 leaves, 32 Ki LBAs) is one work item and one
     /// batched read: the serial scan took 75 s for 77 M mappings on nvme-box,
     /// which is hours for a 40 TiB volume.
+    ///
+    /// ⚠ Checkpoints wait for a shard as long as this walks it, and commits wait for
+    /// them when a snapshot is taken. While there is load:
+    /// [`scan_l2p_reachable_now`](Self::scan_l2p_reachable_now).
     pub fn scan_l2p_reachable_parallel<F>(&self, threads: usize, f: F) -> Result<()>
     where
         F: Fn(L2pValue) -> Result<()> + Sync,
     {
-        // Snapshots first: their pages are immutable from here on, so a page
-        // marked as seen keeps the contents it was seen with. The guard keeps
-        // them from being dropped, the pin keeps freed page ids from returning.
+        self.scan_l2p_reachable(threads, f, true)
+    }
+
+    /// The same without keeping anybody waiting: the units that are mapped when this
+    /// is called and stay mapped at the same LBA, or in a snapshot, until it returns.
+    /// Of what is mapped later, or moves to another LBA meanwhile, only some.
+    ///
+    /// A walk of a volume of 13 TiB takes up to 40 s for each shard on nvme-box. With
+    /// the shard's lock held all writes stopped for 35 s when a snapshot came.
+    pub fn scan_l2p_reachable_now<F>(&self, threads: usize, f: F) -> Result<()>
+    where
+        F: Fn(L2pValue) -> Result<()> + Sync,
+    {
+        self.scan_l2p_reachable(threads, f, false)
+    }
+
+    fn scan_l2p_reachable<F>(&self, threads: usize, f: F, holds_shards: bool) -> Result<()>
+    where
+        F: Fn(L2pValue) -> Result<()> + Sync,
+    {
+        // The guard keeps snapshots from being dropped, the pin keeps freed page
+        // ids from returning.
         let _views = self.snapshot_views.read();
         let _pin = self.page_store.epoch().pin();
-        let snapshots = self.snapshots();
+        #[cfg(test)]
+        test_scan_step();
         let seen = SeenPages::new(self.page_store.high_water());
         let walk = |view: &crate::paged::ReadView, from: Lba| {
             let parents = view.leaf_parents(from)?;
@@ -725,21 +761,33 @@ impl Db {
                 })
             })
         };
-        for volume in self.volumes.read().values().cloned().collect::<Vec<_>>() {
-            for shard in volume.shards.iter() {
-                let _tree_guard = shard.tree.read();
-                let (view, _active_read) = acquire_l2p_read_view(shard);
+        let volumes: Vec<_> = self.volumes.read().values().cloned().collect();
+        let mut views = Vec::new();
+        for shard in volumes.iter().flat_map(|volume| volume.shards.iter()) {
+            let _tree_guard = shard.tree.read();
+            let (view, active_read) = acquire_l2p_read_view(shard);
+            if holds_shards {
                 walk(&view, 0)?;
-                if shard.use_buffer {
-                    let mut result = Ok(());
-                    shard.l2p_buffer.for_each_live(|_, value| {
-                        if result.is_ok() {
-                            result = f(value);
-                        }
-                    });
-                    result?;
-                }
+            } else {
+                views.push((view, active_read));
             }
+            if shard.use_buffer {
+                let mut result = Ok(());
+                shard.l2p_buffer.for_each_live(|_, value| {
+                    if result.is_ok() {
+                        result = f(value);
+                    }
+                });
+                result?;
+            }
+        }
+        #[cfg(test)]
+        test_scan_step();
+        // Only now: what a volume had when this began and has no more when its turn
+        // comes may be in a snapshot that was taken in between.
+        let snapshots = self.snapshots();
+        while let Some((view, _active_read)) = views.pop() {
+            walk(&view, 0)?;
         }
         for snapshot in &snapshots {
             for &root in snapshot.l2p_shard_roots.iter() {
