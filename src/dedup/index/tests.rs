@@ -800,6 +800,43 @@ fn has_room_stops_before_the_table_starts_dropping_puts() {
     assert!(idx.has_room());
 }
 
+/// While the table grows an entry is in both for a while. Counted twice, a table that is
+/// getting room looks full.
+#[test]
+fn a_growing_table_counts_an_entry_once() {
+    let (_dir, idx) = make_index();
+    let mut stored = 0u64;
+    let put = |n: u64| {
+        idx.stage_put(1, n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes(), dv(1), n).unwrap();
+    };
+    while idx.has_room() {
+        put(stored);
+        stored += 1;
+    }
+    checkpoint(&idx, 1);
+    begin_grow(&idx, idx.bucket_count() * 3 / 2, 3, 4).unwrap();
+    let mut page = 0;
+    loop {
+        let counted = idx.approx_len();
+        assert!(counted.abs_diff(stored) <= stored / 50, "{counted} of {stored} at page {page}");
+        assert!(idx.has_room());
+        assert_eq!(idx.tier_sizes().entries, counted);
+        // Also new ones, which only the new table has.
+        put(stored);
+        stored += 1;
+        checkpoint(&idx, 1);
+        let step = idx.migrate_step(page, 7, 9).unwrap();
+        assert_eq!(step.dropped, 0);
+        page = step.next_page;
+        if step.wrapped {
+            break;
+        }
+    }
+    assert_eq!(idx.approx_len(), stored);
+    idx.finish_swap_standalone().unwrap();
+    assert_eq!((idx.approx_len(), idx.recount().unwrap()), (stored, stored));
+}
+
 /// A walk finds how far the copying had come, and it goes on from there; pages
 /// copied behind the first one with something left do not count.
 #[test]

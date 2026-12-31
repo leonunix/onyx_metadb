@@ -121,6 +121,21 @@ struct DedupState {
     /// Every entry on OLD's pages below this one was seen in NEW, so the walker
     /// may start here. In memory only: the walk at open finds it again.
     copied_pages: usize,
+    /// The walker has been on OLD's pages below this one: what is there is in
+    /// NEW too, and counted there.
+    walked_pages: usize,
+}
+
+impl DedupState {
+    /// Entries in both tables, each once. OLD's are spread evenly over its pages.
+    fn approx_len(&self) -> u64 {
+        let only_in_old = self.old.as_ref().map_or(0, |old| {
+            let pages = old.page_count().max(1) as u64;
+            let left = pages.saturating_sub(self.walked_pages as u64);
+            (old.approx_len() * left).div_ceil(pages)
+        });
+        self.new.approx_len() + only_in_old
+    }
 }
 
 /// The hashes in a table, to ask for each hash of another table of the same
@@ -241,6 +256,7 @@ impl DedupIndex {
                 new: Arc::new(cuckoo),
                 old: None,
                 copied_pages: 0,
+                walked_pages: 0,
             },
             l1_capacity,
             staging_shards,
@@ -288,6 +304,7 @@ impl DedupIndex {
                 new: Arc::new(cuckoo),
                 old: None,
                 copied_pages: 0,
+                walked_pages: 0,
             },
             l1_capacity,
             staging_shards,
@@ -322,6 +339,7 @@ impl DedupIndex {
                 new: Arc::new(new_table),
                 old: Some(Arc::new(old_table)),
                 copied_pages: 0,
+                walked_pages: 0,
             },
             l1_capacity,
             staging_shards,
@@ -883,6 +901,7 @@ impl DedupIndex {
         let mut st = self.state.write();
         if st.old.as_ref().is_some_and(|now| Arc::ptr_eq(now, old)) {
             st.copied_pages = st.copied_pages.max(pages.min(old.page_count()));
+            st.walked_pages = st.walked_pages.max(st.copied_pages);
             tracing::info!(
                 copied_pages = st.copied_pages,
                 pages = old.page_count(),
@@ -1004,11 +1023,9 @@ impl DedupIndex {
         ids
     }
 
-    /// Approximate live entry count (sums both tables during a resize, so an
-    /// upper bound there).
+    /// Approximate live entry count, during a resize what NEW will have at its end.
     pub fn approx_len(&self) -> u64 {
-        let (_, new, old) = self.snapshot();
-        new.approx_len() + old.as_ref().map(|o| o.approx_len()).unwrap_or(0)
+        self.state.read().approx_len()
     }
 
     pub fn recount(&self) -> Result<u64> {
@@ -1061,6 +1078,7 @@ impl DedupIndex {
         let demoted = st.new.clone();
         st.old = Some(demoted);
         st.copied_pages = 0;
+        st.walked_pages = 0;
         st.new = Arc::new(new_table);
         // Deliberately KEEP the existing sketch: it covers OLD's fingerprints
         // and the front end keeps inserting NEW's, so reads stay correct (a
@@ -1137,6 +1155,7 @@ impl DedupIndex {
         } else {
             start_page.max(copied_pages)
         };
+        let begin = pi;
         let mut acc = MigrateStepStats {
             growing: true,
             ..MigrateStepStats::default()
@@ -1170,6 +1189,12 @@ impl DedupIndex {
             }
             new.install_pages(set);
         }
+        let mut st = self.state.write();
+        if begin <= st.walked_pages {
+            let end = if wrapped { page_count } else { pi };
+            st.walked_pages = st.walked_pages.max(end);
+        }
+        drop(st);
         acc.next_page = pi;
         acc.wrapped = wrapped;
         Ok(acc)
@@ -1234,12 +1259,12 @@ impl DedupIndex {
             ..TierSizes::default()
         };
         if let Some(st) = self.state.try_read() {
-            let (sketch, new, old) = (st.sketch.clone(), st.new.clone(), st.old.clone());
+            sizes.entries = st.approx_len();
+            sizes.slots = st.new.bucket_count() * ENTRIES_PER_BUCKET as u64;
+            let sketch = st.sketch.clone();
             drop(st);
             sizes.l0_distinct_fps = sketch.try_len().unwrap_or(0);
             sizes.l0_approx_bytes = sketch.try_approx_bytes().unwrap_or(0);
-            sizes.entries = new.approx_len() + old.map_or(0, |old| old.approx_len());
-            sizes.slots = new.bucket_count() * ENTRIES_PER_BUCKET as u64;
         }
         sizes
     }
