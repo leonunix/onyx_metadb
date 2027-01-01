@@ -57,6 +57,9 @@ impl Fixture {
         cfg.livelist_condense_min_segments = 0;
         cfg.l2p_buffer_enabled = true;
         cfg.rc_authoritative_reclaim = authoritative;
+        // Otherwise no test finds a lost page after a crash. Without authoritative
+        // refcounts clones do lose some, see `clone_cow_pinners_from`.
+        cfg.reclaim_orphans_on_open = !authoritative;
         cfg.bfg_threads_enabled = threads;
         // Only forced syncs roll a BFG.
         cfg.bfg_timeout_ms = 600_000;

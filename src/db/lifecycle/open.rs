@@ -140,6 +140,7 @@ impl Db {
             cfg.l2p_buffer_enabled,
             // Bootstrap volume `created_lsn` is 0.
             0,
+            false,
         )?;
         let (refcount_shards, refcount_roots) = create_shards(
             page_store.clone(),
@@ -206,9 +207,7 @@ impl Db {
             promoted_log_tail_pid: crate::types::NULL_PAGE,
         }];
         manifest.next_volume_ord = BOOTSTRAP_VOLUME_ORD + 1;
-        // The new trees keep some pages in reserve, which nobody knows of after a restart.
-        let reserves = l2p_shards.iter().map(|shard| shard.tree.read().unused_allocation_ids());
-        manifest_store.stage_free_after_restart(reserves.flatten().collect());
+        l2p_shards.iter().for_each(|shard| shard.tree.write().is_in_manifest());
         manifest_store.commit(&mut manifest)?;
 
         let lsn_alloc = LsnAllocator::new(manifest.checkpoint_lsn + 1);
@@ -317,6 +316,7 @@ impl Db {
             flush_select_budget: cfg.flush_select_budget,
             async_reclaim: Mutex::new(None),
             livelist_condense: Mutex::new(None),
+            replaced_logs: Default::default(),
             lineage_gc_worker: Mutex::new(None),
             l2p_buffer_enabled: cfg.l2p_buffer_enabled,
             lineage_gc_emit_freepbas: cfg.lineage_gc_emit_freepbas,
@@ -1155,6 +1155,11 @@ impl Db {
             );
         }
 
+        // Every manifest from here on is one of the open Db.
+        for shard in volumes.values().flat_map(|volume| &volume.shards) {
+            shard.tree.write().is_in_manifest();
+        }
+
         // Warm the pinned index-page set across every volume, shards in
         // parallel. Runs after WAL replay so the index shape is final for this
         // open: no later COW has to update the pinned set during bootstrap.
@@ -1338,6 +1343,7 @@ impl Db {
             flush_select_budget: cfg.flush_select_budget,
             async_reclaim: Mutex::new(None),
             livelist_condense: Mutex::new(None),
+            replaced_logs: Default::default(),
             lineage_gc_worker: Mutex::new(None),
             l2p_buffer_enabled: cfg.l2p_buffer_enabled,
             lineage_gc_emit_freepbas: cfg.lineage_gc_emit_freepbas,
@@ -1708,6 +1714,7 @@ fn apply_lifecycle_record_replay(
                     metrics.clone(),
                     l2p_buffer_enabled,
                     lsn,
+                    false,
                 )?;
                 volumes.insert(*ord, Arc::new(Volume::new(*ord, shards, lsn)));
                 let durable_seqs = vec![lsn; *shard_count as usize].into_boxed_slice();
@@ -1756,6 +1763,7 @@ fn apply_lifecycle_record_replay(
                     lsn,
                     metrics.clone(),
                     l2p_buffer_enabled,
+                    false,
                 )?;
                 let shard_count = shards.len() as u32;
                 let branched_at_lsn = manifest

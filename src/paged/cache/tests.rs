@@ -313,27 +313,35 @@ fn cow_clone_invalidates_reused_pinned_index_page() {
     assert_eq!(fresh.read_level(new_leaf).unwrap(), 0);
 }
 
-/// The checkpoint records the pages of the window as free after a restart. One that went
-/// back to the page store may be part of that very checkpoint by then.
+/// The saved free list has the parked pages as free. One that is in a tree the manifest
+/// names must not be among them, nor one that went back and may be anyone's by then.
 #[test]
-fn a_page_given_back_leaves_the_batch_window() {
+fn pages_are_parked_until_the_tree_is_named() {
     let (_d, ps) = mk_store();
+    let parked = || ps.parked_pages();
     let mut buf = PageBuf::new(ps.clone());
-    buf.alloc_leaf(1).unwrap();
-    let window = buf.begin_batch_window();
+    let old = buf.alloc_leaf(1).unwrap();
+    assert_eq!(parked(), 0, "a manifest may name it any time");
+    assert!(buf.name_pages().is_empty());
     let reserved = LOCAL_ALLOC_RUN_PAGES - 1;
-    assert_eq!(window.lock().len(), reserved);
+    assert_eq!(parked(), reserved);
 
-    let pid = buf.alloc_leaf(2).unwrap();
-    assert!(window.lock().contains(&pid));
-    buf.free(pid, 2).unwrap();
-    assert!(!window.lock().contains(&pid));
+    let new = buf.alloc_leaf(2).unwrap();
+    let freed = buf.alloc_leaf(2).unwrap();
+    buf.free(freed, 2).unwrap();
+    buf.free(old, 2).unwrap();
+    assert_eq!(parked(), reserved - 1);
+    let named = buf.name_pages();
+    assert_eq!(named.iter().copied().collect::<Vec<_>>(), [new]);
+    ps.unpark_each(named);
+    assert_eq!(parked(), reserved - 2);
 
-    // A new batch belongs to it as well.
+    // A new batch is parked as well.
     for _ in 0..reserved {
         buf.alloc_leaf(3).unwrap();
     }
-    assert_eq!(window.lock().len(), reserved - 1 + LOCAL_ALLOC_RUN_PAGES);
+    assert_eq!(parked(), reserved - 2 + LOCAL_ALLOC_RUN_PAGES);
     buf.release_unused_allocations(4).unwrap();
-    assert_eq!(window.lock().len(), reserved);
+    assert_eq!(parked(), reserved);
+    assert_eq!(buf.name_pages().len(), reserved);
 }

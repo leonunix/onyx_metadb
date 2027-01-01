@@ -352,10 +352,16 @@ fn exiting_right_after_a_condense_on_open_leaks_nothing() {
     assert!(lost.is_empty(), "open leaked {} pages: {lost:?}", lost.len());
 }
 
+fn orphans(db: &Db) -> usize {
+    let report = db.verify(crate::verify::VerifyOptions::default()).unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
+    report.orphan_pages.len()
+}
+
 /// The offline rebuild returns pages the bitmap lost — `device_free_list_scan_on_open`
 /// one that an older version freed and Free-stamped after the last publish, then a
-/// crash, `reclaim_orphans_on_open` one that nothing on disk says is free — and the
-/// recovered list survives a normal reopen.
+/// crash, or never wrote, `reclaim_orphans_on_open` one that nothing on disk says is free
+/// — and the recovered list survives a normal reopen.
 #[test]
 fn offline_rebuild_recovers_pages_the_bitmap_lost() {
     let dir = TempDir::new().unwrap();
@@ -366,6 +372,7 @@ fn offline_rebuild_recovers_pages_the_bitmap_lost() {
         populate(&db);
         let pid = db.page_store.allocate().unwrap();
         let orphan = db.page_store.allocate().unwrap();
+        db.page_store.allocate_batch(5).unwrap();
         let mut page = crate::page::Page::new(crate::page::PageHeader::new(
             crate::page::PageType::PagedLeaf,
             1,
@@ -386,8 +393,9 @@ fn offline_rebuild_recovers_pages_the_bitmap_lost() {
     };
     {
         let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
-        assert_eq!(free_but_off_list(&db), vec![lost_pid], "self-proof");
+        assert!(free_but_off_list(&db).contains(&lost_pid), "self-proof");
         assert!(!db.page_store.is_on_free_list(orphan), "self-proof");
+        assert_eq!(orphans(&db), 7, "self-proof");
     }
 
     let mut scan_cfg = device_cfg(dir.path());
@@ -404,6 +412,7 @@ fn offline_rebuild_recovers_pages_the_bitmap_lost() {
     }
     let db = open_device(device_cfg(dir.path()), &page_device, &journal_device);
     assert!(free_but_off_list(&db).is_empty(), "the rebuilt list must persist");
+    assert_eq!(orphans(&db), 0);
     assert!(db.page_store.is_on_free_list(orphan));
     assert!(unallocatable_pages(&db).is_empty());
     assert!(db.audit_refcounts(8).unwrap().is_clean());

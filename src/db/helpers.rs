@@ -367,16 +367,16 @@ pub(super) fn create_l2p_shards(
     // The volume's `created_lsn` — stamps each shard root's `birth_lsn`
     // (≤ the volume's first write op).
     root_lsn: Lsn,
+    // The `Db` is open: a checkpoint may be writing a manifest without this volume, so its
+    // pages are parked until one names them. A manifest written while opening names them
+    // all.
+    open: bool,
 ) -> Result<(Vec<L2pShard>, Box<[PageId]>)> {
     let mut shards = Vec::with_capacity(shard_count);
     let mut roots = Vec::with_capacity(shard_count);
     for shard_idx in 0..shard_count {
-        let tree = PagedL2p::create_with_cache(
-            page_store.clone(),
-            page_cache.clone(),
-            L2pKeys::new(shard_idx, shard_count),
-            root_lsn,
-        )?;
+        let keys = L2pKeys::new(shard_idx, shard_count);
+        let tree = create_l2p_tree(&page_store, &page_cache, keys, root_lsn, open)?;
         roots.push(tree.root());
         shards.push(make_l2p_shard(
             tree,
@@ -388,6 +388,22 @@ pub(super) fn create_l2p_shards(
         ));
     }
     Ok((shards, roots.into_boxed_slice()))
+}
+
+/// An empty tree. `open`: see [`create_l2p_shards`].
+pub(super) fn create_l2p_tree(
+    page_store: &Arc<PageStore>,
+    page_cache: &Arc<PageCache>,
+    keys: L2pKeys,
+    root_lsn: Lsn,
+    open: bool,
+) -> Result<PagedL2p> {
+    let (page_store, page_cache) = (page_store.clone(), page_cache.clone());
+    if open {
+        PagedL2p::create_unnamed(page_store, page_cache, keys, root_lsn)
+    } else {
+        PagedL2p::create_with_cache(page_store, page_cache, keys, root_lsn)
+    }
 }
 
 /// The tree at `root`, which must have been created for `keys`.

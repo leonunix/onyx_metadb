@@ -643,6 +643,7 @@ impl Db {
             self.manifest_state.clone(),
             self.apply_gate.clone(),
             self.volumes.clone(),
+            self.replaced_logs.clone(),
             self.faults.clone(),
             params,
         );

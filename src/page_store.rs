@@ -105,10 +105,10 @@ pub struct PageStore {
     /// into large hole-punch extents instead of random single pages.
     /// idempotent / replay path cannot push the same pid twice).
     deferred_free: Mutex<BTreeMap<PageId, DeferredFree>>,
-    /// Allocated pages that no published manifest names, held back from reuse
-    /// until their owner calls [`Self::free_parked`]. The persisted bitmap
-    /// lists them free, so a crash leaks none of them. Lock order: before
-    /// `deferred_free` and `inner`.
+    /// Allocated pages that no manifest names, neither the last one nor the
+    /// next, until their owner calls [`Self::free_parked`] or
+    /// [`Self::unpark`]. The persisted bitmap lists them free, so a crash
+    /// leaks none of them. Lock order: before `deferred_free` and `inner`.
     parked: Mutex<PageSet>,
     /// Background page writes take the read side. Checkpoint manifest
     /// publication takes the write side before entering `apply_gate`, so a
@@ -124,6 +124,23 @@ pub struct PageStore {
 }
 
 impl PageStore {
+    /// As long as this lives, a checkpoint stops when it is about to write its manifest.
+    #[cfg(test)]
+    pub(crate) fn hold_manifests(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.publish_io_barrier.read()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked_pages(&self) -> usize {
+        self.parked.lock().len()
+    }
+
+    /// Whether none is there yet.
+    #[cfg(test)]
+    pub(crate) fn may_publish(&self) -> bool {
+        self.publish_io_barrier.try_read().is_some()
+    }
+
     /// Quiesce background page writes for a checkpoint manifest stage and
     /// publish. Callers must acquire this before `apply_gate.write()` so any
     /// outstanding background IO is waited for outside the data-plane gate.

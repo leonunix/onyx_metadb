@@ -508,6 +508,12 @@ impl ManifestStore {
             // after it is durable): reusable after any restart, and never
             // referenced by this manifest, so a crash after the publish loses
             // none of them (see `snapshot_persistable_free_bitmap`).
+            // A volume made since the last checkpoint may be named here with the roots
+            // it was made with.
+            let roots = (manifest.volumes.iter().map(|v| &v.l2p_shard_roots))
+                .chain(manifest.snapshots.iter().map(|s| &s.l2p_shard_roots));
+            self.page_store
+                .unpark_each(roots.flat_map(|roots| roots.iter().copied()));
             let mut superseded = std::mem::take(&mut self.next_commit_restart_free);
             superseded.extend(vol_free.iter().chain(&snap_free).chain(&fl_free).copied());
             let (h2, bitmap) = self

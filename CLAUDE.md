@@ -155,12 +155,19 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
 - **持久 free-list bitmap（device 后端）= free ∪ deferred_free ∪ 本次 commit 不再引用、发布后才
   释放的页**（`PageStore::snapshot_persistable_free_bitmap` + `ManifestStore::stage_free_after_restart`）：
   checkpoint 收集 L2P retired 快照、rc `pending_superseded`、dedup `checkpoint_superseded`、segment
-  页、L2P 未用预留 + sample 之后取的分配批次（PageBuf `batch_log`）；cold-path commit（open 恢复 /
-  condense-on-open、restore）在 commit 前调
+  页；cold-path commit（open 恢复 / condense-on-open、restore）在 commit 前调
   `helpers::stage_cold_commit_restart_free`。**新增"commit 之后才 free"的路径必须同样登记**，否则每次
   崩溃（或离线工具 open 完就退出）都会永久漏页——bitmap 读入后没有任何东西会再找回它们
   （`metadb-rebuild-free-list` = `Config::device_free_list_scan_on_open` + `reclaim_orphans_on_open` 是唯一的
-  离线回收）。device 后端的页释放时**不写盘**（`PageDevice::needs_free_stamps`）：盘上看不出一页是不是空闲，只有
+  离线回收）。
+- **还没有哪个 manifest 提到的页一律 parked**（2027-01-01 起，`PageBuf::name_pages`、`allocate_parked_*`）：树手里的预留、
+  sample 之后取的批次、运行中新建的卷（根页也算，`create_unnamed`）、condense 新写的段。parked 的页在每个 manifest 的
+  bitmap 里都算空闲，所以谁在什么时候写 manifest、崩溃在哪一刻都不漏页。checkpoint 提到它们之前 unpark；不是 checkpoint 写的
+  manifest（dedup 扩表、lineage GC）可能先提到新卷的根页，由 `ManifestStore::prepare_commit` unpark。两个方向代价不同：
+  多 park 一会儿什么事都没有，少 park 只是漏页，**该 unpark 的没 unpark 会在崩溃后把在用的页分给别人**。
+  改这里要跑 `db::tests::snapshot_refcounts` 里名字带 `no_pages` / `between_checkpoints` 的（随机的两个多跑几十遍）。
+  clone 的页日志 condense 不自己写 manifest，只改内存里的，由下一个 checkpoint 一起发布。
+- device 后端的页释放时**不写盘**（`PageDevice::needs_free_stamps`）：盘上看不出一页是不是空闲，只有
   bitmap 知道；file 后端仍写 Free 戳。
 - **一起写的页要一起分配**（`PageStore::allocate_batch`）：`FreePages` 先给整段 64 页都空闲的字，再给空闲页最多的字，
   整字用完后 device 宁可先往高水位以上取（`prefers_new_space`，最多到"空闲页占一半"）。逐页 `allocate()` 会让一次

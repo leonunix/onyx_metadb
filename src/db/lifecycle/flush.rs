@@ -851,7 +851,11 @@ impl Db {
                 page_provenance: Vec::new(),
             });
         }
-        if selected.is_empty() && drained_deadlists.is_empty() && dedup_guard.ckpt().is_noop() {
+        let is_idle = selected.is_empty()
+            && drained_deadlists.is_empty()
+            && dedup_guard.ckpt().is_noop()
+            && self.replaced_logs.lock().is_empty();
+        if is_idle {
             // Nothing dirty enough to flush this round. Bail out
             // before locking any shards (the no-op dedup checkpoint
             // drops with its guard).
@@ -894,14 +898,6 @@ impl Db {
         // are sampled from, so it is consistent with the roots.
         let mut snapshot_watermarks: std::collections::HashMap<VolumeOrdinal, Lsn> =
             std::collections::HashMap::new();
-        // Ids the sampled trees have reserved but not used, and the batches they take
-        // from here on, feed only post-sample COWs, which this manifest does not name.
-        // Read at manifest time, the published bitmap records them free (a crash would
-        // otherwise leak up to a pool batch per shard).
-        let l2p_batch_windows: Vec<_> = l2p_guards
-            .iter()
-            .map(|tree| tree.begin_batch_window())
-            .collect();
         let mut guard_iter = l2p_guards.drain(..);
         for (v_idx, volume) in volumes.iter().enumerate() {
             let mut per_volume: Vec<Option<crate::paged::tree::Checkpoint>> =
@@ -999,6 +995,9 @@ impl Db {
         // reconciliation below mutates `volumes` to prune mid-cycle drops.
         drop(guard_iter);
         drop(l2p_guards);
+        for checkpoint in l2p_checkpoints.iter_mut().flatten().flatten() {
+            self.page_store.unpark_each(std::mem::take(&mut checkpoint.named));
+        }
         let l2p_walk_elapsed = l2p_walk_started.elapsed();
         trace.sample_l2p_walk_us = micros(l2p_walk_elapsed);
         // Refcount sample: threads-OFF keeps the legacy in-memory-only fold.
@@ -2135,12 +2134,10 @@ impl Db {
             .record_flush_gate_hold(gate_hold_started.elapsed());
         let reservation = apply_guard.suspend();
         // Every pid this manifest stops naming is freed only after it is
-        // durable; record them free in its persisted bitmap (with the unused
-        // pool reserves) so a crash right after the publish leaks none of them.
+        // durable; record them free in its persisted bitmap so a crash right
+        // after the publish leaks none of them. (What the trees took since they
+        // were sampled, or have in reserve, is parked and gets there by itself.)
         let mut superseded: Vec<PageId> = dedup_guard.superseded();
-        for window in &l2p_batch_windows {
-            superseded.extend(window.lock().iter().copied());
-        }
         for vol_checkpoints in &l2p_checkpoints {
             for ckpt in vol_checkpoints.iter().flatten() {
                 superseded.extend(ckpt.retired_page_ids());
@@ -2348,12 +2345,25 @@ impl Db {
         // the gate.
         self.finish_pending_snapshots(bfg);
         self.finish_pending_drop(&manifest_state.manifest);
+        // Whoever adds to them needs the gate as well: this manifest names none.
+        let replaced_logs = std::mem::take(&mut *self.replaced_logs.lock());
 
         // End of the narrow `apply_gate.write()` window. Everything
         // below this point (RC meta install, L2P checkpoint install
         // via apply lanes, reclaim, WAL prune) takes its own per-shard
         // locks and does not need the global gate.
         release_apply_guard!();
+
+        if !replaced_logs.is_empty() {
+            let pages: Vec<PageId> = replaced_logs.iter().collect();
+            if let Err(err) = self.page_store.free_parked(&pages, wal_checkpoint) {
+                tracing::warn!(
+                    pages = pages.len(),
+                    error = %err,
+                    "run_sync_cycle_body: failed to free replaced livelist pages (leak only)"
+                );
+            }
+        }
 
         // Release the dedup pids the published state no longer references.
         if !dedup_freed.is_empty()
@@ -2759,8 +2769,8 @@ impl Db {
     ///
     /// - `Live` (per-clone page-livelist): the [`LivelistCondenser`] samples the
     ///   live tail gatelessly, then under the SAME gate this flush now holds it
-    ///   commits a re-anchored (head=tail=condensed) manifest, promotes the
-    ///   in-memory anchors, drops the gate, and frees the OLD chain.
+    ///   re-anchors (head=tail=condensed) the manifest in memory and the atomics.
+    ///   The next checkpoint to sample frees the OLD chain.
     /// - `Pba` (PBA dead-list): the [`LineageGcWorker`]'s
     ///   `advance_head_pid_durable` walks the chain under the gate, commits an
     ///   advanced (or emptied) head, promotes the anchors, drops the gate, and
@@ -2778,7 +2788,7 @@ impl Db {
     /// For each raced plan: restore its records to the accumulator (a later
     /// flush re-drains them off the advanced/condensed anchor), free this
     /// flush's now-orphan `S_flush` segment, drop its override (so
-    /// [`refresh_manifest_from_checkpoints`] keeps the background op's committed
+    /// [`refresh_manifest_from_checkpoints`] keeps the background op's
     /// anchor via the live-atomic fallback) and drop its plan (so the
     /// post-commit promotion loop leaves the atomic at that anchor).
     ///

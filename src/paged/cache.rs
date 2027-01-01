@@ -109,12 +109,10 @@ pub struct PageBuf {
     page_store: Arc<PageStore>,
     page_cache: Arc<PageCache>,
     alloc_pool: Vec<PageId>,
-    /// What the pool had at the last [`Self::begin_batch_window`] (the checkpoint
-    /// sample) and every batch it took since, without what went back to the page
-    /// store. Outside the tree lock so the checkpoint can read it at manifest time:
-    /// those pages feed only post-sample COWs, which the manifest being written
-    /// never references. The ones that went back may be anyone's by then.
-    batch_log: Arc<parking_lot::Mutex<PageIdSet>>,
+    /// The pool and what was taken from it since the last [`Self::name_pages`], without
+    /// what went back to the page store, which has all of them parked: no manifest
+    /// names them, so after a crash they are free. `None` before the first one.
+    unnamed: Option<PageIdSet>,
     pages: PageIdMap<Slot>,
     read_overlay_shards: Vec<Arc<ReadOverlayShard>>,
     read_overlay_updates: PageIdSet,
@@ -146,7 +144,7 @@ impl PageBuf {
             page_store,
             page_cache,
             alloc_pool: Vec::new(),
-            batch_log: Arc::default(),
+            unnamed: None,
             pages: PageIdMap::default(),
             read_overlay_shards: ReadOverlay::empty_shards(),
             read_overlay_updates: PageIdSet::default(),
@@ -253,8 +251,13 @@ impl PageBuf {
         let pid = if let Some(pid) = self.alloc_pool.pop() {
             pid
         } else {
-            self.alloc_pool = self.page_store.allocate_batch(LOCAL_ALLOC_RUN_PAGES)?;
-            self.batch_log.lock().extend(&self.alloc_pool);
+            self.alloc_pool = if let Some(unnamed) = &mut self.unnamed {
+                let batch = self.page_store.allocate_parked_batch(LOCAL_ALLOC_RUN_PAGES)?;
+                unnamed.extend(&batch);
+                batch
+            } else {
+                self.page_store.allocate_batch(LOCAL_ALLOC_RUN_PAGES)?
+            };
             self.alloc_pool.pop().ok_or_else(|| {
                 MetaDbError::Corruption("paged page allocator returned an empty batch".into())
             })?
@@ -281,13 +284,14 @@ impl PageBuf {
         }
 
         let count = self.alloc_pool.len();
-        {
-            let mut log = self.batch_log.lock();
-            self.alloc_pool.iter().for_each(|pid| _ = log.remove(pid));
+        // Clear only after PageStore accepted the whole batch. Both are
+        // validation-first, so an error leaves the pool as it is.
+        if let Some(unnamed) = &mut self.unnamed {
+            self.page_store.free_parked(&self.alloc_pool, generation)?;
+            self.alloc_pool.iter().for_each(|pid| _ = unnamed.remove(pid));
+        } else {
+            self.page_store.free_many(&self.alloc_pool, generation)?;
         }
-        // Clear only after PageStore accepted the whole batch. `free_many` is
-        // validation-first, so an error leaves both owners unchanged.
-        self.page_store.free_many(&self.alloc_pool, generation)?;
         self.alloc_pool.clear();
         Ok(count)
     }
@@ -296,11 +300,21 @@ impl PageBuf {
         self.alloc_pool.clone()
     }
 
-    /// Start a new batch window (the caller holds the tree exclusively, so no
-    /// batch can straddle it) and hand out the log it fills.
-    pub(crate) fn begin_batch_window(&self) -> Arc<parking_lot::Mutex<PageIdSet>> {
-        *self.batch_log.lock() = self.alloc_pool.iter().copied().collect();
-        self.batch_log.clone()
+    /// The next manifest names the tree as it is now, or the last one did. Returns the
+    /// pages that must be unparked before the next one is written. None at the first
+    /// call, which every tree of an open `Db` gets: only then are its pages parked, as
+    /// a manifest written while opening names what the tree took before.
+    #[must_use]
+    pub(crate) fn name_pages(&mut self) -> PageIdSet {
+        let pool = self.alloc_pool.iter().copied();
+        let Some(mut named) = self.unnamed.replace(pool.clone().collect()) else {
+            self.page_store.park_each(pool);
+            return PageIdSet::default();
+        };
+        for pid in pool {
+            named.remove(&pid);
+        }
+        named
     }
 
     /// Underlying page store handle.
@@ -421,9 +435,11 @@ impl PageBuf {
     pub fn free(&mut self, pid: PageId, generation: Lsn) -> Result<()> {
         self.pages_remove(pid);
         self.page_cache.invalidate(pid);
-        self.batch_log.lock().remove(&pid);
-        self.page_store.free(pid, generation)?;
-        Ok(())
+        if self.unnamed.as_mut().is_some_and(|unnamed| unnamed.remove(&pid)) {
+            self.page_store.free_parked(&[pid], generation)
+        } else {
+            self.page_store.free(pid, generation)
+        }
     }
 
     /// Remove a page from this tree-local buffer because the caller is

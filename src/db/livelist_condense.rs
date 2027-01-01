@@ -18,19 +18,23 @@
 //! (`start` / `notify` / `stop` / `Drop`) and gated by its own
 //! `Config::livelist_condense_min_segments`.
 //!
-//! ## Atomicity (mirrors `async_reclaim::advance_head_pid_durable`)
+//! ## Who writes the manifest
 //!
-//! All IO — chain read, new-segment build, sync — happens OUTSIDE any gate.
-//! The re-anchor takes `apply_gate.write()`, which `flush_with_gate` also
-//! holds for its livelist-tail store + manifest commit, so condense excludes
-//! both that and the publication of a `drop_volume`, which happens in there
-//! and only if the chains are still the ones the drop was planned with.
-//! Under the gate it re-reads the tail atomic and BAILS if a flush appended
-//! since the read (the condensed segment would be missing those records). A
-//! missing manifest entry => `drop_volume` raced and removed the clone =>
-//! clean abort, NOT corruption. Crash between segment-write and commit leaves
-//! the new segment an orphan; crash between commit and free leaves the old
-//! chain orphans — both swept by `reclaim_orphan_pages` on the next open.
+//! Not the worker: it points the manifest in memory at the new segment, and the next
+//! checkpoint publishes that. Only a checkpoint knows which pages are taken but named
+//! by no manifest, and has the saved free list count them as free. Until 2027-01 the
+//! worker published by itself, and a crash before the next checkpoint lost all of
+//! them: 140 MB at a time on a pool with 14 volumes.
+//!
+//! All IO (chain read, new-segment build, sync) happens outside any gate. The new
+//! segment is parked until the manifest in memory names it, the old chain from then on
+//! until a manifest without it is durable (`ReplacedLogs`, freed by the checkpoint).
+//!
+//! The re-anchor takes `apply_gate.write()`, as does the checkpoint for its
+//! livelist-tail store and manifest, so each of them sees the other before or after.
+//! A tail that moved since the read means that a checkpoint appended records the
+//! condensed segment lacks: the next scan tries again. A missing manifest entry means
+//! that the clone was dropped.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,9 +49,14 @@ use crate::apply_gate::ApplyGate;
 use crate::cache::PageCache;
 use crate::error::Result;
 use crate::page::Page;
+use crate::page_set::PageSet;
 use crate::page_store::PageStore;
 use crate::testing::faults::{FaultController, FaultPoint};
 use crate::types::{NULL_PAGE, PageId, VolumeOrdinal};
+
+/// Chains the manifest in memory names no longer, parked. The next checkpoint frees them
+/// once its manifest is durable. Changes under `apply_gate.write()` only.
+pub(super) type ReplacedLogs = Arc<Mutex<PageSet>>;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LivelistCondenseParams {
@@ -69,6 +78,7 @@ struct Inner {
     manifest_state: Arc<Mutex<ManifestState>>,
     apply_gate: Arc<ApplyGate>,
     volumes: Arc<RwLock<HashMap<VolumeOrdinal, Arc<Volume>>>>,
+    replaced: ReplacedLogs,
     faults: Arc<FaultController>,
     params: LivelistCondenseParams,
     shutdown: AtomicBool,
@@ -86,6 +96,7 @@ impl LivelistCondenser {
         manifest_state: Arc<Mutex<ManifestState>>,
         apply_gate: Arc<ApplyGate>,
         volumes: Arc<RwLock<HashMap<VolumeOrdinal, Arc<Volume>>>>,
+        replaced: ReplacedLogs,
         faults: Arc<FaultController>,
         params: LivelistCondenseParams,
     ) -> Self {
@@ -95,6 +106,7 @@ impl LivelistCondenser {
             manifest_state,
             apply_gate,
             volumes,
+            replaced,
             faults,
             params,
             shutdown: AtomicBool::new(false),
@@ -189,9 +201,8 @@ fn condense_scan(inner: &Arc<Inner>) -> Result<()> {
 }
 
 /// Rewrite `vol`'s persisted livelist chain (anchored at `tail0`) into one
-/// condensed segment holding only `live_allocs(chain)`. Returns `true` iff a
-/// condense committed; `false` for a clean abort (flush raced / clone
-/// dropped / empty live set already single-segment).
+/// condensed segment holding only `live_allocs(chain)`, for the next checkpoint to
+/// publish. `false`: a checkpoint or drop came first, nothing has changed.
 fn condense_one(
     inner: &Arc<Inner>,
     vol_ord: VolumeOrdinal,
@@ -202,20 +213,22 @@ fn condense_one(
     //    persisted segments [head0..tail0] are immutable once written; a
     //    concurrent flush only appends a NEW tail (caught by the re-check
     //    below), never mutates these.
-    let records = crate::livelist::read_chain_records(tail0, |p| inner.page_store.read_page(p))?;
+    let read = |pid| inner.page_store.read_page(pid);
+    let records = crate::livelist::read_chain_records(tail0, read)?;
+    let old_pages = crate::livelist::walk_chain_pages(tail0, read)?;
     let before = records.len();
     let live = crate::livelist::live_allocs(records)?;
 
     // 2. Build the condensed single segment (prev = NULL) OUTSIDE the gate.
     //    Empty live set => collapse the chain to NULL.
     let checkpoint_lsn = inner.manifest_state.lock().manifest.checkpoint_lsn;
-    let (anchor, new_seg_pids) = if live.is_empty() {
-        (NULL_PAGE, Vec::new())
-    } else {
+    let mut segment = NewSegment { inner, anchor: NULL_PAGE, pages: 0, checkpoint_lsn };
+    if !live.is_empty() {
         let page_count = crate::livelist::segment_pages_for(live.len());
-        let start = inner.page_store.allocate_run(page_count)?;
+        segment.anchor = inner.page_store.allocate_parked_run(page_count)?;
+        segment.pages = page_count as u64;
         let pages = crate::livelist::build_segment_pages(
-            start,
+            segment.anchor,
             &live,
             NULL_PAGE,
             checkpoint_lsn,
@@ -224,75 +237,33 @@ fn condense_one(
         let sealed: Vec<(PageId, Arc<Page>)> =
             pages.into_iter().map(|(p, pg)| (p, Arc::new(pg))).collect();
         inner.page_store.write_sealed_page_runs(sealed)?;
-        // Durable before the not-yet-committed anchor can reference it.
+        // Durable before a manifest can name it.
         inner.page_store.sync()?;
-        let pids: Vec<PageId> = (0..page_count as u64).map(|i| start + i).collect();
-        (start, pids)
-    };
+    }
 
     // 3. Re-anchor under apply_gate.write() — excludes flush + drop_volume.
-    let gate = inner.apply_gate.write();
+    let _gate = inner.apply_gate.write();
     inner
         .faults
         .inject(FaultPoint::LivelistCondensePostSegWriteBeforeManifest)?;
-    let cur_tail = vol.page_live_list_tail_pid.load(Ordering::Acquire);
-    if cur_tail != tail0 {
-        // A flush appended a new tail segment since step 1 — the condensed
-        // segment would be missing its records. Abort and free the new
-        // segment; the next scan retries against the grown chain.
-        drop(gate);
-        free_new_segment(inner, &new_seg_pids, checkpoint_lsn);
+    if vol.page_live_list_tail_pid.load(Ordering::Acquire) != tail0 {
         return Ok(false);
     }
-
-    // 4. Commit the re-anchored manifest. A missing entry means drop_volume
-    //    raced and removed the clone (it leaves the tail atomic untouched, so
-    //    the cur_tail check above passes) — a CLEAN abort, never corruption.
-    let mut manifest_for_commit = {
-        let mut mstate = inner.manifest_state.lock();
-        let entry = match mstate
-            .manifest
-            .volumes
-            .iter_mut()
-            .find(|v| v.ord == vol_ord)
-        {
-            Some(entry) => entry,
-            None => {
-                drop(mstate);
-                drop(gate);
-                free_new_segment(inner, &new_seg_pids, checkpoint_lsn);
-                return Ok(false);
-            }
-        };
-        entry.page_live_list_head_pid = anchor;
-        entry.page_live_list_tail_pid = anchor;
-        mstate.manifest.clone()
-    };
     {
         let mut mstate = inner.manifest_state.lock();
-        mstate.store.commit(&mut manifest_for_commit)?;
-        mstate.manifest = manifest_for_commit;
+        // drop_volume leaves the tail atomic untouched.
+        let mut volumes = mstate.manifest.volumes.iter_mut();
+        let Some(entry) = volumes.find(|v| v.ord == vol_ord) else {
+            return Ok(false);
+        };
+        entry.page_live_list_head_pid = segment.anchor;
+        entry.page_live_list_tail_pid = segment.anchor;
     }
-
-    // 5. Manifest durable — promote the in-memory anchors so the next flush
-    //    links its append off the condensed segment.
-    vol.page_live_list_head_pid.store(anchor, Ordering::Release);
-    vol.page_live_list_tail_pid.store(anchor, Ordering::Release);
-    drop(gate);
-
-    // 6. Free the old chain. Read the free generation AFTER the commit
-    //    (a concurrent flush only raises checkpoint_lsn, keeping it >= the
-    //    old pages' generations). free_idempotent is crash-safe: a crash here
-    //    leaves the old pages as orphans reclaimed on the next open.
-    inner
-        .faults
-        .inject(FaultPoint::LivelistCondensePostManifestBeforeFree)?;
-    let free_gen = inner.manifest_state.lock().manifest.checkpoint_lsn;
-    let old_pids = crate::livelist::walk_chain_pages(tail0, |p| inner.page_store.read_page(p))?;
-    for pid in old_pids {
-        inner.page_store.free_idempotent(pid, free_gen)?;
-        inner.page_cache.invalidate(pid);
-    }
+    vol.page_live_list_head_pid.store(segment.anchor, Ordering::Release);
+    vol.page_live_list_tail_pid.store(segment.anchor, Ordering::Release);
+    segment.is_in_manifest();
+    inner.page_store.park_each(old_pages.iter().copied());
+    inner.replaced.lock().extend(old_pages);
     tracing::debug!(
         vol_ord = vol_ord,
         records_before = before,
@@ -302,15 +273,30 @@ fn condense_one(
     Ok(true)
 }
 
-/// Free the just-written condensed segment on an abort path (flush raced /
-/// clone dropped). Best-effort: a failure here only leaks the new segment as
-/// an orphan that `reclaim_orphan_pages` sweeps on the next open.
-fn free_new_segment(inner: &Arc<Inner>, pids: &[PageId], generation: crate::types::Lsn) {
-    for &pid in pids {
-        if let Err(err) = inner.page_store.free_idempotent(pid, generation) {
-            tracing::warn!(pid = pid, error = %err, "metadb: livelist condense abort free failed");
+/// Gives its pages back unless the manifest came to name them.
+struct NewSegment<'a> {
+    inner: &'a Inner,
+    anchor: PageId,
+    pages: u64,
+    checkpoint_lsn: crate::types::Lsn,
+}
+
+impl NewSegment<'_> {
+    fn is_in_manifest(&mut self) {
+        let pages = std::mem::take(&mut self.pages);
+        self.inner.page_store.unpark_each(self.anchor..self.anchor + pages);
+    }
+}
+
+impl Drop for NewSegment<'_> {
+    fn drop(&mut self) {
+        if self.pages == 0 {
+            return;
         }
-        inner.page_cache.invalidate(pid);
+        let pages: Vec<PageId> = (self.anchor..self.anchor + self.pages).collect();
+        if let Err(err) = self.inner.page_store.free_parked(&pages, self.checkpoint_lsn) {
+            tracing::warn!(error = %err, "metadb: a livelist segment nobody uses was not freed");
+        }
     }
 }
 
@@ -326,6 +312,7 @@ pub(in crate::db) fn run_condense_scan_once(
     manifest_state: Arc<Mutex<ManifestState>>,
     apply_gate: Arc<ApplyGate>,
     volumes: Arc<RwLock<HashMap<VolumeOrdinal, Arc<Volume>>>>,
+    replaced: ReplacedLogs,
     faults: Arc<FaultController>,
     params: LivelistCondenseParams,
 ) -> Result<()> {
@@ -335,6 +322,7 @@ pub(in crate::db) fn run_condense_scan_once(
         manifest_state,
         apply_gate,
         volumes,
+        replaced,
         faults,
         params,
         shutdown: AtomicBool::new(false),

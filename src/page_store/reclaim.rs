@@ -95,9 +95,23 @@ impl PageStore {
         self.parked.lock().union_with(pages);
     }
 
-    /// `pages` are about to be referenced by a manifest.
+    /// `pages` are about to be referenced by a manifest. Whoever forgets this has a
+    /// crash after that manifest free pages in use.
     pub(crate) fn unpark(&self, pages: &PageSet) {
         self.parked.lock().subtract(pages);
+    }
+
+    /// [`Self::park`] for a few.
+    pub(crate) fn park_each(&self, pages: impl IntoIterator<Item = PageId>) {
+        self.parked.lock().extend(pages);
+    }
+
+    /// [`Self::unpark`] for a few.
+    pub(crate) fn unpark_each(&self, pages: impl IntoIterator<Item = PageId>) {
+        let mut parked = self.parked.lock();
+        for pid in pages {
+            parked.remove(pid);
+        }
     }
 
     /// [`Self::free_many`] for parked pages. On error none of them is freed and

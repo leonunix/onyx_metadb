@@ -109,6 +109,24 @@ impl PageStore {
         Ok(pages)
     }
 
+    /// [`allocate_batch`](Self::allocate_batch) of parked pages, for whoever cannot say
+    /// yet which manifest will name them. In one step: a manifest written in between
+    /// would count them as used.
+    pub(crate) fn allocate_parked_batch(&self, count: usize) -> Result<Vec<PageId>> {
+        let mut parked = self.parked.lock();
+        let pages = self.allocate_batch(count)?;
+        parked.extend(pages.iter().copied());
+        Ok(pages)
+    }
+
+    /// The same for [`allocate_run`](Self::allocate_run).
+    pub(crate) fn allocate_parked_run(&self, count: usize) -> Result<PageId> {
+        let mut parked = self.parked.lock();
+        let start = self.allocate_run(count)?;
+        parked.extend(start..start + count as u64);
+        Ok(start)
+    }
+
     /// Whether `count` pages should come from above the high-water mark although
     /// there are free ones below, because those are scattered. Only on a device,
     /// whose space is there anyway, and only so far that the free pages are

@@ -122,20 +122,9 @@ pub enum FaultPoint {
     /// or the worker was killed). No side effect — the GC pass
     /// hadn't yet mutated anything.
     LineageGcMidSegmentRead,
-    /// BFG livelist-condense fault: the condensed single
-    /// segment has been written + synced, but the manifest re-anchor
-    /// commit hasn't fired yet. A crash here leaves the committed anchor
-    /// pointing at the OLD chain (intact) + the new segment as an
-    /// unreferenced orphan that `reclaim_orphan_pages` sweeps on the next
-    /// open. Mirrors [`Self::LineageGcPostFreePbasBeforeManifest`].
+    /// The condensed segment of a clone's page log has been written and synced,
+    /// but the manifest in memory still names the old chain.
     LivelistCondensePostSegWriteBeforeManifest,
-    /// BFG livelist-condense fault: the re-anchor manifest
-    /// commit landed and the atomics were promoted to the condensed
-    /// segment, but the OLD chain pages haven't been `free_idempotent`-ed
-    /// yet. A crash here leaves them allocated-but-unreferenced (orphans);
-    /// the next open reclaims them. Mirrors
-    /// [`Self::LineageGcPostHeadAdvanceBeforeFree`].
-    LivelistCondensePostManifestBeforeFree,
     /// BFG fault: inside the L2P compactor's
     /// step-7 drain of [`crate::db::commit::DeferredOutcomeAggregator`],
     /// after the staged outcomes have been popped from the pending
@@ -240,9 +229,6 @@ impl FaultPoint {
             Self::LineageGcMidSegmentRead => "lineage_gc.mid_segment_read",
             Self::LivelistCondensePostSegWriteBeforeManifest => {
                 "livelist_condense.post_seg_write.before_manifest"
-            }
-            Self::LivelistCondensePostManifestBeforeFree => {
-                "livelist_condense.post_manifest.before_free"
             }
             Self::DeferredOutcomeDrainMidway => "deferred_outcomes.drain.midway",
             Self::BfgSyncMidway => "flush.bfg_sync.midway",

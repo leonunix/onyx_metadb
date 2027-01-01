@@ -136,13 +136,16 @@ pub fn verify_page_store(
     // a restart. Nothing in the pages themselves says so, and one that was never
     // written holds whatever the disk had there. (A live page among them is
     // flagged below as both live and free.)
+    let mut listed_to = FIRST_DATA_PAGE;
     if manifest.manifest.free_list_head != NULL_PAGE {
         match crate::manifest::catalog::read_free_list_run(page_store, manifest.manifest.free_list_head)
         {
-            Ok(bitmap) => free_pages.extend(crate::manifest::catalog::decode_free_list_bitmap(
-                &bitmap,
-                manifest.manifest.page_high_water,
-            )),
+            Ok(bitmap) => {
+                listed_to = manifest.manifest.page_high_water;
+                free_pages.extend(crate::manifest::catalog::decode_free_list_bitmap(
+                    &bitmap, listed_to,
+                ));
+            }
             Err(err) => report
                 .issues
                 .push(format!("persisted free-list bitmap unreadable: {err}")),
@@ -151,7 +154,9 @@ pub fn verify_page_store(
     let scan = walk::scan_pages(page_store, page_store.high_water(), &free_pages, &free_list_reserve)?;
     report.scanned_pages = scan.read;
     report.issues.extend(scan.issues.into_iter().map(|(_, issue)| issue));
-    free_pages.union_with(&scan.free);
+    // Of what the list covers, a page that is not on it never gets used again, even
+    // if it looks free: that is an orphan, too.
+    free_pages.extend(scan.free.iter().filter(|&pid| pid >= listed_to));
     report.free_pages = free_pages.len();
 
     // BFG: per-L2P-page refcounting was DELETED, so there is no

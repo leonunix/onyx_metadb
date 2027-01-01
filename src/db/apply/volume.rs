@@ -2,7 +2,8 @@ use super::*;
 
 /// Allocate a fresh shard group for a `CreateVolume` apply. Delegates
 /// to [`create_l2p_shards`]; kept separate so the Db public API and
-/// the recovery replay closure share one call site.
+/// the recovery replay closure share one call site. `open`: see
+/// [`create_l2p_shards`].
 pub(in crate::db) fn apply_create_volume(
     page_store: &Arc<PageStore>,
     page_cache: &Arc<PageCache>,
@@ -10,6 +11,7 @@ pub(in crate::db) fn apply_create_volume(
     metrics: Arc<MetaMetrics>,
     use_buffer: bool,
     created_lsn: Lsn,
+    open: bool,
 ) -> Result<(Vec<L2pShard>, Box<[PageId]>)> {
     let n = validate_shard_count(shard_count)?;
     create_l2p_shards(
@@ -19,12 +21,14 @@ pub(in crate::db) fn apply_create_volume(
         metrics,
         use_buffer,
         created_lsn,
+        open,
     )
 }
 
 /// Build the new volume's shard group for a clone. Each source root
 /// becomes the initial root of a fresh [`PagedL2p`]; empty source
-/// shards (`NULL_PAGE` root) get an empty tree of their own.
+/// shards (`NULL_PAGE` root) get an empty tree of their own. `open`: see
+/// [`create_l2p_shards`].
 pub(in crate::db) fn build_clone_volume_shards(
     src_shard_roots: &[PageId],
     page_store: &Arc<PageStore>,
@@ -32,15 +36,22 @@ pub(in crate::db) fn build_clone_volume_shards(
     created_lsn: Lsn,
     metrics: Arc<MetaMetrics>,
     use_buffer: bool,
+    open: bool,
 ) -> Result<(Vec<L2pShard>, Box<[PageId]>)> {
     let mut shards = Vec::with_capacity(src_shard_roots.len());
     let mut actual_roots = Vec::with_capacity(src_shard_roots.len());
     for (shard_idx, &root) in src_shard_roots.iter().enumerate() {
         let keys = L2pKeys::new(shard_idx, src_shard_roots.len());
         let tree = if root == crate::types::NULL_PAGE {
-            PagedL2p::create_with_cache(page_store.clone(), page_cache.clone(), keys, created_lsn)?
+            super::helpers::create_l2p_tree(page_store, page_cache, keys, created_lsn, open)?
         } else {
-            super::helpers::open_l2p_tree(page_store, page_cache, root, keys, created_lsn + 1)?
+            let mut tree =
+                super::helpers::open_l2p_tree(page_store, page_cache, root, keys, created_lsn + 1)?;
+            if open {
+                // All it has are the pages of the source.
+                tree.is_in_manifest();
+            }
+            tree
         };
         actual_roots.push(tree.root());
         shards.push(super::helpers::make_l2p_shard(

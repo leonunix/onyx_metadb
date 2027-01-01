@@ -610,6 +610,9 @@ fn crashes_under_concurrent_operations(rc_async: bool) {
 fn lost_pages(db: &Db) -> usize {
     let report = db.verify(crate::verify::VerifyOptions::default()).unwrap();
     assert!(report.is_clean(), "{:?}", report.issues);
+    if !report.orphan_pages.is_empty() {
+        eprintln!("lost: {:?}, which say {:?}", report.orphan_pages, report.orphan_page_types);
+    }
     report.orphan_pages.len()
 }
 
@@ -698,6 +701,111 @@ fn clones_read_what_the_others_overwrote() {
     }
 }
 
+/// A volume, a clone of it, and some checkpoints of writes to both.
+fn clone_with_a_page_log(db: &Db, checkpoints: u64) -> VolumeOrdinal {
+    let (vol, _, clone) = volume_with_clone(db);
+    for round in 0..checkpoints {
+        for vol in [vol, clone] {
+            let mappings: Vec<(Lba, Pba)> = (0..9).map(|i| (i * 600 + round, round)).collect();
+            write(db, vol, &mappings, 3);
+        }
+        db.flush().unwrap();
+    }
+    clone
+}
+
+#[test]
+fn a_crash_after_a_page_log_was_condensed_loses_no_pages() {
+    let (f, db) = Fixture::new(true, 64);
+    let clone = clone_with_a_page_log(&db, 4);
+    // The trees hold pages in reserve, and some that no checkpoint has seen yet.
+    write(&db, clone, &[(0, 1), (5_000, 2), (70_000, 3)], 4);
+    db.test_run_livelist_condense(2).unwrap();
+    assert_eq!(lost_pages(&f.open_crashed_copy()), 0, "not in a checkpoint yet");
+    // Twice, with no checkpoint in between that frees what the first one replaced.
+    db.test_run_livelist_condense(1).unwrap();
+    assert_eq!(lost_pages(&f.open_crashed_copy()), 0, "condensed again");
+    db.flush().unwrap();
+    assert_eq!(lost_pages(&f.open_crashed_copy()), 0, "in a checkpoint");
+    wipe_and_drop(&db, clone);
+    assert_eq!(lost_pages(&db), 0, "without a crash");
+}
+
+/// Some background thread may still have the volume in its hands.
+#[test]
+fn a_crash_after_a_volume_was_dropped_loses_no_pages() {
+    let (f, db) = Fixture::new(true, 64);
+    let clone = clone_with_a_page_log(&db, 2);
+    let held = db.volume(clone).unwrap();
+    wipe_and_drop(&db, clone);
+    for _ in 0..3 {
+        assert_eq!(lost_pages(&f.open_crashed_copy()), 0);
+        db.flush().unwrap();
+    }
+    drop(held);
+    assert_eq!(lost_pages(&db), 0, "without a crash");
+}
+
+/// The checkpoint has looked at all trees when the clone comes, and names it in its manifest.
+#[test]
+fn a_clone_written_while_a_checkpoint_runs_loses_no_pages() {
+    a_volume_that_comes_while_a_checkpoint_runs(|db, snapshot| {
+        let clone = db.clone_volume(snapshot).unwrap();
+        let mappings: Vec<(Lba, Pba)> = (0..40).map(|i| (i * 600, i)).collect();
+        write(db, clone, &mappings, 3);
+    });
+}
+
+/// The same for a new one, which that manifest does not name.
+#[test]
+fn a_volume_made_while_a_checkpoint_runs_loses_no_pages() {
+    a_volume_that_comes_while_a_checkpoint_runs(|db, _| _ = db.add_volume().unwrap());
+}
+
+/// The growing dedup table has manifests of its own, which name a new volume before any
+/// checkpoint does.
+#[test]
+fn a_manifest_between_checkpoints_keeps_the_pages_of_a_new_volume() {
+    let (f, db) = Fixture::new(true, 64);
+    let vol = db.create_volume().unwrap();
+    db.dedup_resize_begin(f.cfg.dedup_cuckoo_buckets * 2).unwrap();
+    let crashed = f.open_crashed_copy();
+    assert_eq!(lost_pages(&crashed), 0);
+    write(&crashed, vol, &[(0, 1)], 1);
+    crashed.flush().unwrap();
+    assert_eq!(lost_pages(&crashed), 0, "after a checkpoint");
+}
+
+fn a_volume_that_comes_while_a_checkpoint_runs(comes: impl Fn(&Db, SnapshotId)) {
+    let (mut f, db) = Fixture::new(true, 64);
+    drop(db);
+    // So that a write changes the tree at once.
+    f.cfg.l2p_buffer_enabled = false;
+    f.cfg.rc_authoritative_reclaim = false;
+    f.pages = Arc::new(crate::page_store::MemDevice::new(16_384));
+    f.journal = Arc::new(crate::lifecycle_log::MemJournalDevice::new(64));
+    let (cfg, faults) = (f.cfg.clone(), f.faults.clone());
+    let db = Db::create_on_device_with_faults(cfg, faults, f.pages.clone(), f.journal.clone());
+    let db = db.unwrap();
+    let (vol, snapshot, _) = volume_with_clone(&db);
+    db.flush().unwrap();
+    write(&db, vol, &[(0, 20)], 2);
+    std::thread::scope(|scope| {
+        let publishing = db.page_store.hold_manifests();
+        let checkpoint = scope.spawn(|| db.flush().unwrap());
+        while db.page_store.may_publish() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        comes(&db, snapshot);
+        drop(publishing);
+        checkpoint.join().unwrap();
+    });
+    assert_eq!(lost_pages(&f.open_crashed_copy()), 0);
+    db.flush().unwrap();
+    assert_eq!(lost_pages(&f.open_crashed_copy()), 0, "after the next one");
+    assert_eq!(lost_pages(&db), 0, "without a crash");
+}
+
 #[test]
 fn a_crash_loses_no_pages() {
     crashes_under_snapshots_and_clones(false);
@@ -711,6 +819,8 @@ fn a_crash_loses_no_pages_with_the_settings_of_onyx() {
 fn crashes_under_snapshots_and_clones(as_onyx: bool) {
     let (mut f, db) = Fixture::new(true, 256);
     drop(db);
+    f.cfg.livelist_condense_min_segments = 3;
+    f.cfg.livelist_condense_idle_interval_ms = 1;
     if as_onyx {
         f.cfg.async_reclaim_enabled = true;
         f.cfg.l2p_writeback_enabled = true;
@@ -757,8 +867,11 @@ fn crashes_under_snapshots_and_clones(as_onyx: bool) {
             scope.spawn(move || come_and_go(vol, &mut StdRng::seed_from_u64(seed)));
             scope.spawn(move || {
                 let mut rng = StdRng::seed_from_u64(100 + seed);
+                // This one stays, so that its page log grows.
+                let clone = db.clone_volume(db.take_snapshot(vol).unwrap()).unwrap();
                 while running() {
                     write_some(vol, &mut rng);
+                    write_some(clone, &mut rng);
                     if rng.gen_bool(0.1) {
                         let start = rng.gen_range(0..400) * 600;
                         db.range_delete(vol, start, start + rng.gen_range(1..2000)).unwrap();

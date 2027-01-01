@@ -283,6 +283,7 @@ pub struct Db {
     /// `async_reclaim`'s `Mutex<Option<…>>` so `Drop` can take + stop it
     /// from a `&self` context. Independent of `async_reclaim_enabled`.
     livelist_condense: Mutex<Option<livelist_condense::LivelistCondenser>>,
+    replaced_logs: livelist_condense::ReplacedLogs,
     /// Background Lineage GC driver — the sole production trigger for
     /// FreePbas-emitting PBA reclaim. Mirrors `async_reclaim` /
     /// `bfg_sync`: wrapped in `Mutex` so `Drop` can take + stop it from a
@@ -2114,6 +2115,7 @@ impl Db {
             self.manifest_state.clone(),
             self.apply_gate.clone(),
             self.volumes.clone(),
+            self.replaced_logs.clone(),
             self.faults.clone(),
             livelist_condense::LivelistCondenseParams {
                 min_segments,

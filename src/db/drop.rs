@@ -622,10 +622,8 @@ impl Db {
             return Ok(());
         }
         let page_count = crate::deadlist::segment_pages_for(records.len());
-        let start = self.page_store.allocate_run(page_count)?;
-        let run: PageSet = (start..start + page_count as PageId).collect();
-        self.page_store.park(&run);
-        plan.keeps.union_with(&run);
+        let start = self.page_store.allocate_parked_run(page_count)?;
+        plan.keeps.extend(start..start + page_count as PageId);
         let generation = *self.last_applied_lsn.lock();
         let pages = crate::deadlist::build_segment_pages(
             start,

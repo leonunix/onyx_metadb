@@ -40,6 +40,11 @@ impl Db {
         // required (no whole-page rc RMW happens here) but kept so the
         // lifecycle API has a uniform shape.
         self.flush_with_gate(crate::metrics::FlushKind::Forced)?;
+        self.add_volume()
+    }
+
+    /// The next checkpoint may be under way already. The caller holds `drop_gate.write`.
+    pub(super) fn add_volume(&self) -> Result<VolumeOrdinal> {
         // gate-shrink: record this lifecycle op's WAL LSN into
         // `slot_max_lsn(open_bfg)` so `run_sync_cycle_body`'s
         // `wal_checkpoint = slot_max_lsn(bfg)` watermark reflects it.
@@ -116,6 +121,7 @@ impl Db {
             self.metrics.clone(),
             self.l2p_buffer_enabled,
             lsn,
+            true,
         )?;
         self.faults
             .inject(FaultPoint::CommitPostApplyBeforeLsnBump)?;
@@ -324,6 +330,7 @@ impl Db {
             lsn,
             self.metrics.clone(),
             self.l2p_buffer_enabled,
+            true,
         )?;
         let shard_count = shards.len() as u32;
 

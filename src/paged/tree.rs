@@ -114,6 +114,8 @@ pub(crate) struct Checkpoint {
     dirty: DirtySnapshot,
     private_pages: PageIdSet,
     retired_pages: PageIdSet,
+    /// To be unparked before a manifest names `root`.
+    pub(crate) named: PageIdSet,
 }
 
 impl Checkpoint {
@@ -188,7 +190,24 @@ impl PagedL2p {
         keys: L2pKeys,
         root_lsn: Lsn,
     ) -> Result<Self> {
+        Self::create_in(PageBuf::with_cache(page_store, page_cache), keys, root_lsn)
+    }
+
+    /// The same while a checkpoint may be writing a manifest without the new tree: all
+    /// its pages are parked until one names them.
+    pub(crate) fn create_unnamed(
+        page_store: Arc<PageStore>,
+        page_cache: Arc<PageCache>,
+        keys: L2pKeys,
+        root_lsn: Lsn,
+    ) -> Result<Self> {
         let mut buf = PageBuf::with_cache(page_store, page_cache);
+        // Nothing yet.
+        let _ = buf.name_pages();
+        Self::create_in(buf, keys, root_lsn)
+    }
+
+    fn create_in(mut buf: PageBuf, keys: L2pKeys, root_lsn: Lsn) -> Result<Self> {
         let root = buf.alloc_index(root_lsn, 1, keys)?;
         buf.flush()?;
         Ok(Self {
@@ -710,6 +729,7 @@ impl PagedL2p {
             dirty: self.buf.dirty_snapshot(),
             private_pages,
             retired_pages,
+            named: self.buf.name_pages(),
         }
     }
 
@@ -791,9 +811,12 @@ impl PagedL2p {
         self.buf.unused_allocation_ids()
     }
 
-    /// See [`crate::paged::cache::PageBuf::begin_batch_window`].
-    pub(crate) fn begin_batch_window(&self) -> std::sync::Arc<parking_lot::Mutex<PageIdSet>> {
-        self.buf.begin_batch_window()
+    /// The manifest in memory names the tree as it is now: one just opened, or that of a
+    /// clone which has no page of its own yet. See
+    /// [`crate::paged::cache::PageBuf::name_pages`].
+    pub(crate) fn is_in_manifest(&mut self) {
+        let named = self.buf.name_pages();
+        self.buf.page_store().unpark_each(named);
     }
 
     pub(crate) fn checkpoint_retired_page_committed(&mut self, pid: PageId) -> Option<PageId> {

@@ -420,40 +420,31 @@ fn livelist_condense_fault_post_seg_write_is_recoverable() {
     assert_livelist_clean(dir.path());
 }
 
-/// Crash between condense's re-anchor commit and the old-chain free: the chain
-/// is already condensed (commit landed + atomics promoted), the OLD chain is
-/// an orphan reclaimed on the next open, and the equality audit stays clean.
+/// The next checkpoint publishes the condensed chain: a crash before it finds the old
+/// one as it was, a crash after it the new one.
 #[test]
-fn livelist_condense_fault_post_manifest_is_recoverable() {
-    let (dir, db, faults, clone) = multi_segment_clone();
-    let before = db.test_clone_live_allocs(clone).unwrap();
+fn a_checkpoint_publishes_the_condensed_livelist() {
+    for checkpoint in [false, true] {
+        let (dir, db, _faults, clone) = multi_segment_clone();
+        let before = db.test_clone_live_allocs(clone).unwrap();
+        let old = db.test_page_live_list_anchors(clone).unwrap();
+        db.test_run_livelist_condense(2).unwrap();
+        let condensed = db.test_page_live_list_anchors(clone).unwrap();
+        assert_eq!(condensed.0, condensed.1);
+        if checkpoint {
+            db.flush().unwrap();
+            assert!(db.replaced_logs.lock().is_empty());
+        }
+        drop(db);
+        assert_livelist_clean(dir.path());
 
-    faults.install(
-        FaultPoint::LivelistCondensePostManifestBeforeFree,
-        1,
-        FaultAction::Error,
-    );
-    db.test_run_livelist_condense(2).unwrap();
-    assert!(
-        faults.fired(FaultPoint::LivelistCondensePostManifestBeforeFree),
-        "condense did not reach the post-manifest fault"
-    );
-    faults.clear();
-
-    // Commit landed → chain re-anchored to one segment; old chain orphaned.
-    let (head2, tail2) = db.test_page_live_list_anchors(clone).unwrap();
-    assert_eq!(
-        head2, tail2,
-        "condense commit did not re-anchor to one segment"
-    );
-    assert_eq!(db.test_clone_live_allocs(clone).unwrap(), before);
-    drop(db);
-
-    // Reopen reclaims the orphaned old chain; audit clean, set preserved.
-    let db = Db::open(dir.path()).unwrap();
-    assert_eq!(db.test_clone_live_allocs(clone).unwrap(), before);
-    drop(db);
-    assert_livelist_clean(dir.path());
+        let db = Db::open(dir.path()).unwrap();
+        let expected = if checkpoint { condensed } else { old };
+        assert_eq!(db.test_page_live_list_anchors(clone).unwrap(), expected);
+        assert_eq!(db.test_clone_live_allocs(clone).unwrap(), before);
+        drop(db);
+        assert_livelist_clean(dir.path());
+    }
 }
 
 /// BFG — Bug 3 regression: the flush-seal ↔ `LivelistCondenser`
