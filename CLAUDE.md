@@ -167,6 +167,9 @@ cargo test -- --ignored  # 长跑 proptest + 故障注入，发布前必跑 ，�
   多 park 一会儿什么事都没有，少 park 只是漏页，**该 unpark 的没 unpark 会在崩溃后把在用的页分给别人**。
   改这里要跑 `db::tests::snapshot_refcounts` 里名字带 `no_pages` / `between_checkpoints` 的（随机的两个多跑几十遍）。
   clone 的页日志 condense 不自己写 manifest，只改内存里的，由下一个 checkpoint 一起发布。
+- **一页从 `deferred_free` 到 free list 必须一步完成**（两把锁一起拿，先 `deferred_free` 后 `inner`；2027-01-01 长程验收发现，
+  有延迟释放以来就有的错）：进了 free list 马上会有人拿去用。这时它还在 `deferred_free` 里的话，新的 manifest 会把在用的页记成空闲
+  （之后崩溃，这页会分给别人），再释放一次会被当成重复释放、停掉所有写入。测试是 `a_page_taken_again_waits_for_no_reclaim`。
 - device 后端的页释放时**不写盘**（`PageDevice::needs_free_stamps`）：盘上看不出一页是不是空闲，只有
   bitmap 知道；file 后端仍写 Free 戳。
 - **一起写的页要一起分配**（`PageStore::allocate_batch`）：`FreePages` 先给整段 64 页都空闲的字，再给空闲页最多的字，

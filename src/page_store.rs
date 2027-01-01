@@ -71,6 +71,8 @@ use raw_io::is_zero_page;
 pub use submitter::{DEFAULT_IO_SUBMITTER_POOL_SIZE, IoLaneClass};
 
 const MAX_RECLAIM_RUN_PAGES: usize = 1024;
+/// Pages that go to the free list in one step, with its lock held: well under 1 ms.
+const RECLAIM_STEP_PAGES: usize = 4096;
 const MIN_PUNCH_HOLE_RUN_PAGES: usize = 16;
 
 /// Default pre-extension chunk if the caller uses [`PageStore::create`]

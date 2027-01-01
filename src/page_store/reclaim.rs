@@ -143,9 +143,6 @@ impl PageStore {
             )));
         }
         self.check_in_range(page_id)?;
-        if self.is_on_free_list(page_id) {
-            return Ok(false);
-        }
         // Disk Free / zero check: a crash + replay path may already have
         // physically freed this pid in an earlier attempt.
         if self.device.needs_free_stamps()
@@ -162,7 +159,7 @@ impl PageStore {
         }
         let tag = self.epoch.advance();
         let mut deferred = self.deferred_free.lock();
-        if deferred.contains_key(&page_id) {
+        if deferred.contains_key(&page_id) || self.is_on_free_list(page_id) {
             return Ok(false);
         }
         deferred.insert(
@@ -238,23 +235,17 @@ impl PageStore {
             Ok(reclaimed) => reclaimed,
             Err(err) => {
                 let mut deferred = self.deferred_free.lock();
-                for (pid, _) in &selected {
-                    if let Some(entry) = deferred.get_mut(pid) {
+                for (pid, selected) in &selected {
+                    // Some may be done, and freed once more by who took them since.
+                    if let Some(entry) = deferred.get_mut(pid)
+                        && entry.epoch == selected.epoch
+                    {
                         entry.in_flight = false;
                     }
                 }
                 return Err(err);
             }
         };
-        let mut deferred = self.deferred_free.lock();
-        for (pid, _) in &selected {
-            deferred.remove(pid);
-        }
-        if !selected.is_empty() {
-            self.deferred_free_pages
-                .fetch_sub(selected.len(), Ordering::Relaxed);
-        }
-        drop(deferred);
         Ok(ReclaimOutcome {
             safe_below,
             selected: selected.len(),
@@ -276,19 +267,28 @@ impl PageStore {
         }
         let reclaimed: Vec<PageId> = pages.iter().map(|(pid, _)| *pid).collect();
 
-        let mut inner = self.inner.lock();
-        for &pid in &reclaimed {
-            if inner.free.contains(pid) {
+        for step in reclaimed.chunks(RECLAIM_STEP_PAGES) {
+            // Both lists in one step. As soon as it is on the free list somebody can take a
+            // page, name it in a manifest and free it. Were it still deferred then, that
+            // manifest would record it free, and a restart give a page in use to somebody
+            // else; freeing it again would look like a mistake and stop all writes.
+            let mut deferred = self.deferred_free.lock();
+            let mut inner = self.inner.lock();
+            if let Some(pid) = step.iter().find(|&&pid| inner.free.contains(pid)) {
                 return Err(MetaDbError::Corruption(format!(
                     "page_store: reclaimed page {pid} is already on the free list",
                 )));
             }
+            for &pid in step {
+                deferred.remove(&pid);
+                inner.free.push(pid);
+            }
+            self.deferred_free_pages
+                .fetch_sub(step.len(), Ordering::Relaxed);
+            self.free_list_pages
+                .store(inner.free.len(), Ordering::Relaxed);
         }
-        for &pid in &reclaimed {
-            inner.free.push(pid);
-        }
-        self.free_list_pages
-            .store(inner.free.len(), Ordering::Relaxed);
+        let mut inner = self.inner.lock();
         self.truncate_free_tail_locked(&mut inner)?;
         self.free_list_pages
             .store(inner.free.len(), Ordering::Relaxed);

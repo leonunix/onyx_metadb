@@ -867,6 +867,42 @@ fn device_pages_are_freed_without_a_write() {
 /// The bounded scan must never touch a prior tenant's garbage sitting above
 /// `page_high_water`: a device is not zeroed on (re)allocation, so stale
 /// but structurally-valid pages can live past the frontier.
+/// A page that was given back and taken again is its new owner's alone: who gives it back
+/// does so for the first time, and no manifest may record it free.
+#[test]
+fn a_page_taken_again_waits_for_no_reclaim() {
+    let device = Arc::new(MemDevice::new(4096));
+    let store = PageStore::create_on_device(device).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let running = || !stop.load(std::sync::atomic::Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while running() {
+                store.try_reclaim().unwrap();
+            }
+        });
+        let owners: [_; 2] = std::array::from_fn(|_| {
+            scope.spawn(|| -> Result<()> {
+                for _ in 0..30_000 {
+                    let pages = store.allocate_batch(8)?;
+                    let (_, free) = store.snapshot_persistable_free_bitmap(&[]);
+                    for &pid in &pages {
+                        let bit = (pid - FIRST_DATA_PAGE) as usize;
+                        assert_eq!(free[bit / 8] >> (bit % 8) & 1, 0, "page {pid} is in use");
+                    }
+                    store.free_many(&pages, 1)?;
+                }
+                Ok(())
+            })
+        });
+        let done = owners.map(|owner| owner.join());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for result in done {
+            result.unwrap().unwrap();
+        }
+    });
+}
+
 #[test]
 fn mem_device_bounded_scan_ignores_garbage_above_frontier() {
     let device: Arc<dyn PageDevice> = Arc::new(MemDevice::new(64));
