@@ -43,7 +43,11 @@ fn check(payload: &[u8], mappings: &[Mapping]) {
         assert_eq!(leaf.get(lba).unwrap(), m.get(), "LBA {lba}");
     }
     let mut blocks: Vec<u64> = Vec::new();
-    leaf.for_each_unit(|m| Ok(blocks.push(m.pba))).unwrap();
+    leaf.for_each_unit(|lba, m| {
+        assert_eq!(leaf.get(lba).unwrap(), Some(m.value()));
+        Ok(blocks.push(m.pba))
+    })
+    .unwrap();
     blocks.sort_unstable();
     blocks.dedup();
     let mut want: Vec<u64> = mappings.iter().filter(|m| m.mapped).map(|m| m.pba).collect();
@@ -206,7 +210,7 @@ fn nonsense_is_an_error() {
                     continue;
                 };
                 let _ = leaf.for_each(|_, _| Ok(()));
-                let _ = leaf.for_each_unit(|_| Ok(()));
+                let _ = leaf.for_each_unit(|_, _| Ok(()));
                 for lba in (0..lbas).step_by(5) {
                     let _ = leaf.get(lba);
                 }

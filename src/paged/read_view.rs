@@ -403,7 +403,8 @@ impl ReadView {
 
     /// Visit every leaf under one [`Self::leaf_parents`] entry that has something
     /// at or after its `from`, except those `wanted` rejects (asked once per page,
-    /// `pid` included). `f` gets the LBAs at the start of the leaf that are below.
+    /// `pid` included). `f` gets the first LBA of the leaf, counted within the shard
+    /// ([`Self::lba_of`]), and how many LBAs at its start are below `from`.
     /// The up to 256 leaves are read as one batch, so a scan's queue depth does not
     /// depend on its thread count; they do not push the ones in use out of the cache.
     ///
@@ -414,7 +415,7 @@ impl ReadView {
         &self,
         parent: &LeafParent,
         wanted: impl Fn(PageId) -> bool,
-        f: impl Fn(&Page, u64) -> Result<()>,
+        f: impl Fn(&Page, u64, u64) -> Result<()>,
     ) -> Result<()> {
         const CONTEXT: &str = "read_view::visit_leaf_parent";
         let below = parent.from.saturating_sub(parent.base);
@@ -423,23 +424,30 @@ impl ReadView {
         }
         let index = self.pages_at_level([parent.pid], 1, CONTEXT)?;
         let mut leaves = Vec::with_capacity(INDEX_FANOUT);
+        let mut starts = Vec::with_capacity(INDEX_FANOUT);
         let mut cut = None;
         for (slots, leaf) in index_children(&index[0]) {
             let [first, end] = [slots.start, slots.end].map(|slot| slot as u64 * slot_lbas(1));
             if first >= below {
                 if wanted(leaf) {
                     leaves.push(leaf);
+                    starts.push(parent.base + first);
                 }
             } else if end > below {
-                cut = Some((leaf, below - first));
+                cut = Some((leaf, parent.base + first, below - first));
             }
         }
         let leaves = self.load_pages(leaves, 0, CONTEXT, PageCache::get_many_for_scan)?;
-        leaves.iter().try_for_each(|leaf| f(leaf, 0))?;
-        if let Some((leaf, below)) = cut {
-            f(&self.pages_at_level([leaf], 0, CONTEXT)?[0], below)?;
+        leaves.iter().zip(starts).try_for_each(|(leaf, start)| f(leaf, start, 0))?;
+        if let Some((leaf, start, below)) = cut {
+            f(&self.pages_at_level([leaf], 0, CONTEXT)?[0], start, below)?;
         }
         Ok(())
+    }
+
+    /// The LBA of the volume that is `local` counted within the shard.
+    pub(crate) fn lba_of(&self, local: u64) -> u64 {
+        self.keys.global(local)
     }
 
     /// Visit every mapping of `range` that no tree in `others` maps at the same

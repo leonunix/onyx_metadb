@@ -59,7 +59,7 @@ pub use db::{
     Db, DbDedupIter, DbRangeIter, DbRefcountIter, DedupScanBatch, DedupScanCursor,
     DeferredOutcomeHandle, DropReport, DropVolumeReport, FreedPbasSink, PendingState, RcAsyncStats,
     RcFreedSink, RefcountAudit, RefcountRepair, ReadBatchStats, RestoreReport, SnapshotView,
-    rc_async_enabled, read_batch_enabled, read_batch_stats, set_rc_async_enabled,
+    Tree, rc_async_enabled, read_batch_enabled, read_batch_stats, set_rc_async_enabled,
     set_read_batch_enabled,
 };
 pub use dedup_types::{DEDUP_VALUE_SIZE, DedupValue, HASH_SIZE, Hash8, LsmStats};

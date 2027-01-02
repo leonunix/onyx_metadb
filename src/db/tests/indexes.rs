@@ -322,7 +322,7 @@ fn scan_l2p_reachable_now_keeps_nobody_waiting() {
     let seen = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         let scan = scope.spawn(|| {
-            db.scan_l2p_reachable_now(3, |value| {
+            db.scan_l2p_reachable_now(3, |_, _, value| {
                 if let Some(may_go_on) = may_go_on.lock().unwrap().take() {
                     began.send(()).unwrap();
                     may_go_on.recv_timeout(within).expect("something waits for the scan");
@@ -377,7 +377,7 @@ fn scan_l2p_reachable_finds_what_goes_into_a_snapshot_meanwhile() {
             if holds_shards {
                 db.scan_l2p_reachable_parallel(1, note).unwrap();
             } else {
-                db.scan_l2p_reachable_now(1, note).unwrap();
+                db.scan_l2p_reachable_now(1, |_, _, value| note(value)).unwrap();
             }
             TEST_SCAN_STEP.set(None);
             let seen = seen.into_inner().unwrap();
@@ -385,6 +385,67 @@ fn scan_l2p_reachable_finds_what_goes_into_a_snapshot_meanwhile() {
             assert_eq!(missing, 0, "step {when}, holds_shards {holds_shards}");
         }
     }
+}
+
+/// What the scan says about where a value is can be asked again, also of a snapshot, of a clone
+/// and of what is not folded yet, and there is an answer when the tree is gone.
+#[test]
+fn scan_l2p_reachable_now_tells_where_it_found_something() {
+    let val = |n: u64| {
+        let mut value = L2pValue::ZERO;
+        value.0[..8].copy_from_slice(&n.to_be_bytes());
+        value
+    };
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::new(dir.path());
+    cfg.l2p_buffer_enabled = true;
+    let db = Db::create_with_config(cfg).unwrap();
+    let volume = db.create_volume().unwrap();
+    let lbas: Vec<u64> = (0..3_000).chain((0..200).map(|i| 40_000 + i * 997)).collect();
+    let write = |volume, round: u64, every: usize| {
+        for &lba in lbas.iter().step_by(every) {
+            db.insert(volume, lba, val(round * 1_000_000 + lba)).unwrap();
+        }
+    };
+    write(volume, 1, 1);
+    let snapshot = db.take_snapshot(volume).unwrap();
+    let clone = db.clone_volume(snapshot).unwrap();
+    write(volume, 2, 2);
+    write(clone, 3, 3);
+    db.flush().unwrap();
+    write(volume, 4, 5);
+
+    let found = std::sync::Mutex::new(std::collections::HashMap::new());
+    db.scan_l2p_reachable_now(3, |tree, lba, value| {
+        assert_eq!(value.head_pba() % 1_000_000, lba);
+        found.lock().unwrap().insert(value.head_pba(), (tree, lba));
+        Ok(())
+    })
+    .unwrap();
+    let found = found.into_inner().unwrap();
+    let mut trees = std::collections::HashSet::new();
+    let mut same = 0;
+    for (&pba, &(tree, lba)) in &found {
+        trees.insert(tree);
+        let now = db.get_in(tree, &[lba, lba + 100_000_000]).unwrap().unwrap();
+        let now: Vec<_> = now.iter().map(|value| value.map(|value| value.head_pba())).collect();
+        assert_eq!(now[1], None);
+        same += usize::from(now[0] == Some(pba));
+        // The buffer may have something newer than what the scan found in the tree.
+        let is_newer = now[0] > Some(pba) && !matches!(tree, Tree::Snapshot(_));
+        assert!(now[0] == Some(pba) || is_newer, "{tree:?} {pba}: {now:?}");
+    }
+    assert!(same >= lbas.len(), "{same}");
+    assert!(trees.contains(&Tree::Head(volume)) && trees.contains(&Tree::Head(clone)), "{trees:?}");
+    for tree in [Tree::Head(volume), Tree::Snapshot(snapshot), Tree::Head(clone)] {
+        let all = db.get_in(tree, &lbas).unwrap().unwrap();
+        assert!(all.iter().all(|value| found.contains_key(&value.unwrap().head_pba())));
+    }
+
+    db.drop_volume(clone).unwrap().unwrap();
+    db.drop_snapshot(snapshot).unwrap().unwrap();
+    assert_eq!(db.get_in(Tree::Head(clone), &[0]).unwrap(), None);
+    assert_eq!(db.get_in(Tree::Snapshot(snapshot), &[0]).unwrap(), None);
 }
 
 /// An error from the visitor stops the scan and is returned.

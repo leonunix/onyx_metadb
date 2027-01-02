@@ -323,9 +323,12 @@ pub fn leaf_for_each(page: &Page, mut f: impl FnMut(L2pValue) -> Result<()>) -> 
 }
 
 /// Visit at least one value of each unit the leaf maps, for a walk that asks
-/// which blocks are in use and not which LBA maps where.
-pub fn leaf_for_each_unit(page: &Page, mut f: impl FnMut(L2pValue) -> Result<()>) -> Result<()> {
-    leaf_reader(page)?.for_each_unit(|mapping| f(mapping.value()))
+/// which blocks are in use and not which LBAs map to them.
+pub(crate) fn leaf_for_each_unit(
+    page: &Page,
+    mut f: impl FnMut(u64, L2pValue) -> Result<()>,
+) -> Result<()> {
+    leaf_reader(page)?.for_each_unit(|lba, mapping| f(lba as u64, mapping.value()))
 }
 
 /// Number of mapped LBAs, from the page header.

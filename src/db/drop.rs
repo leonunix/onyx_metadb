@@ -83,8 +83,9 @@ enum PublishState {
 }
 
 /// An L2P tree the manifest names.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Tree {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tree {
+    /// What the volume has now.
     Head(VolumeOrdinal),
     Snapshot(SnapshotId),
 }

@@ -723,25 +723,43 @@ impl Db {
     where
         F: Fn(L2pValue) -> Result<()> + Sync,
     {
-        self.scan_l2p_reachable(threads, f, true)
+        self.scan_l2p_reachable(threads, |_, _, value| f(value), true)
     }
 
     /// The same without keeping anybody waiting: the units that are mapped when this
     /// is called and stay mapped at the same LBA, or in a snapshot, until it returns.
     /// Of what is mapped later, or moves to another LBA meanwhile, only some.
     ///
+    /// `f` is also told where it is mapped, in one place of maybe many. It takes minutes, so
+    /// whoever needs to know whether it still is asks [`get_in`](Self::get_in) again.
+    ///
     /// A walk of a volume of 13 TiB takes up to 40 s for each shard on nvme-box. With
     /// the shard's lock held all writes stopped for 35 s when a snapshot came.
     pub fn scan_l2p_reachable_now<F>(&self, threads: usize, f: F) -> Result<()>
     where
-        F: Fn(L2pValue) -> Result<()> + Sync,
+        F: Fn(Tree, Lba, L2pValue) -> Result<()> + Sync,
     {
         self.scan_l2p_reachable(threads, f, false)
     }
 
+    /// Every mapping of these LBAs in the tree, as [`multi_get`](Self::multi_get) has them.
+    /// `None` if there is no such tree any more, or if it is being dropped.
+    pub fn get_in(&self, tree: Tree, lbas: &[Lba]) -> Result<Option<Vec<Option<L2pValue>>>> {
+        match tree {
+            Tree::Head(volume) => match self.multi_get(volume, lbas) {
+                Err(_) if !self.volumes.read().contains_key(&volume) => Ok(None),
+                found => found.map(Some),
+            },
+            Tree::Snapshot(snapshot) => {
+                let view = self.snapshot_view(snapshot);
+                view.map(|view| lbas.iter().map(|lba| view.get(*lba)).collect()).transpose()
+            }
+        }
+    }
+
     fn scan_l2p_reachable<F>(&self, threads: usize, f: F, holds_shards: bool) -> Result<()>
     where
-        F: Fn(L2pValue) -> Result<()> + Sync,
+        F: Fn(Tree, Lba, L2pValue) -> Result<()> + Sync,
     {
         // The guard keeps snapshots from being dropped, the pin keeps freed page
         // ids from returning.
@@ -750,32 +768,35 @@ impl Db {
         #[cfg(test)]
         test_scan_step();
         let seen = SeenPages::new(self.page_store.high_water());
-        let walk = |view: &crate::paged::ReadView, from: Lba| {
+        let walk = |tree: Tree, view: &crate::paged::ReadView, from: Lba| {
             let parents = view.leaf_parents(from)?;
             crate::par::for_each_index(threads, parents.len(), |i| {
-                view.visit_leaf_parent(&parents[i], |pid| seen.insert(pid), |leaf, below| {
+                view.visit_leaf_parent(&parents[i], |pid| seen.insert(pid), |leaf, start, below| {
+                    let found = |lba, value| f(tree, view.lba_of(start + lba), value);
                     if below == 0 {
-                        return leaf_for_each_unit(leaf, &f);
+                        return leaf_for_each_unit(leaf, found);
                     }
-                    leaf_for_each_at(leaf, |lba, value| if lba < below { Ok(()) } else { f(value) })
+                    leaf_for_each_at(leaf, |lba, value| if lba < below { Ok(()) } else { found(lba, value) })
                 })
             })
         };
         let volumes: Vec<_> = self.volumes.read().values().cloned().collect();
         let mut views = Vec::new();
-        for shard in volumes.iter().flat_map(|volume| volume.shards.iter()) {
+        let shards = volumes.iter().flat_map(|volume| volume.shards.iter().map(|shard| (volume.ord, shard)));
+        for (volume, shard) in shards {
+            let tree = Tree::Head(volume);
             let _tree_guard = shard.tree.read();
             let (view, active_read) = acquire_l2p_read_view(shard);
             if holds_shards {
-                walk(&view, 0)?;
+                walk(tree, &view, 0)?;
             } else {
-                views.push((view, active_read));
+                views.push((tree, view, active_read));
             }
             if shard.use_buffer {
                 let mut result = Ok(());
-                shard.l2p_buffer.for_each_live(|_, value| {
+                shard.l2p_buffer.for_each_live(|lba, value| {
                     if result.is_ok() {
-                        result = f(value);
+                        result = f(tree, lba, value);
                     }
                 });
                 result?;
@@ -786,13 +807,13 @@ impl Db {
         // Only now: what a volume had when this began and has no more when its turn
         // comes may be in a snapshot that was taken in between.
         let snapshots = self.snapshots();
-        while let Some((view, _active_read)) = views.pop() {
-            walk(&view, 0)?;
+        while let Some((tree, view, _active_read)) = views.pop() {
+            walk(tree, &view, 0)?;
         }
         for snapshot in &snapshots {
             for &root in snapshot.l2p_shard_roots.iter() {
                 let view = crate::paged::ReadView::of_durable_root(root, &self.page_cache)?;
-                walk(&view, snapshot.released_below)?;
+                walk(Tree::Snapshot(snapshot.id), &view, snapshot.released_below)?;
             }
         }
         Ok(())

@@ -138,7 +138,7 @@ impl Db {
                 let view = crate::paged::ReadView::of_durable_root(root, &self.page_cache)?;
                 let parents = view.leaf_parents(snapshot.released_below)?;
                 crate::par::for_each_index(AUDIT_THREADS, parents.len(), |i| {
-                    view.visit_leaf_parent(&parents[i], |pid| seen.insert(pid), |leaf, below| {
+                    view.visit_leaf_parent(&parents[i], |pid| seen.insert(pid), |leaf, _, below| {
                         crate::paged::format::leaf_for_each_at(leaf, |lba, value| {
                             if lba >= below {
                                 claimed(&value).into_iter().for_each(|pba| claims.add(pba, 1));
@@ -165,7 +165,7 @@ fn count_l2p_claims(volume: &Volume, claims: &Counts) -> Result<()> {
         let (view, _active_read) = super::l2p::acquire_l2p_read_view(shard);
         let parents = view.leaf_parents(0)?;
         crate::par::for_each_index(AUDIT_THREADS, parents.len(), |i| {
-            view.visit_leaf_parent(&parents[i], |_| true, |leaf, _| {
+            view.visit_leaf_parent(&parents[i], |_| true, |leaf, _, _| {
                 crate::paged::format::leaf_for_each(leaf, |value| {
                     claimed(&value).into_iter().for_each(|pba| claims.add(pba, 1));
                     Ok(())

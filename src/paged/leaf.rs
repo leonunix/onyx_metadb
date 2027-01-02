@@ -569,12 +569,12 @@ impl<'a> Reader<'a> {
     }
 
     /// At least one mapping of every unit, for a walk that asks which blocks are
-    /// in use and not which LBA maps where.
-    pub(crate) fn for_each_unit(&self, mut f: impl FnMut(&Mapping) -> Result<()>) -> Result<()> {
+    /// in use and not which LBAs map to them.
+    pub(crate) fn for_each_unit(&self, mut f: impl FnMut(usize, &Mapping) -> Result<()>) -> Result<()> {
         self.for_each_run(|run| match run.kind {
             HOLE => Ok(()),
-            RAW => (run.first..run.end).try_for_each(|lba| f(&run.at(lba))),
-            _ => f(&run.mapping),
+            RAW => (run.first..run.end).try_for_each(|lba| f(lba, &run.at(lba))),
+            _ => f(run.first, &run.mapping),
         })
     }
 

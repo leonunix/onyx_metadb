@@ -1784,6 +1784,7 @@ pub use verify_audit::{RefcountAudit, RefcountRepair};
 mod volume;
 
 pub use commit::DeferredOutcomeHandle;
+pub use drop::Tree;
 pub use commit::{RcAsyncStats, rc_async_enabled, set_rc_async_enabled};
 pub use l2p::{ReadBatchStats, read_batch_enabled, read_batch_stats, set_read_batch_enabled};
 pub use snapshot::{DropReport, RestoreReport, SnapshotView};
